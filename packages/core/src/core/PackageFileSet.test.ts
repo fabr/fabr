@@ -24,18 +24,19 @@ import { FileSet, IFile } from "./FileSet";
 import {
   assertSamePackageNode,
   flattenFileSetArray,
+  PackageContent,
   PackageFileSet,
   PackageGraphBuilder,
   packageNodeSignature,
   ResolvedNode,
 } from "./PackageFileSet";
 import { Computable } from "./Computable";
-import { dependenciesOn } from "./Repository";
+import { dependenciesOn } from "./ResolvableRef";
 
 describe("PackageFileSet metadata", () => {
   it("keeps the metadata of the package it is made from, unless given its own", () => {
     const metadata = new Map([["description", ["A library"]]]);
-    const pkg = new PackageFileSet(new Map([["a.txt", MemoryFile.from("a")]]), "lib", "1.0.0", [], undefined, undefined, metadata);
+    const pkg = new PackageFileSet(new Map([["a.txt", MemoryFile.from("a")]]), "lib", "1.0.0", [], undefined, metadata);
     expect(pkg.withPackageName("alias").metadata).to.equal(metadata);
     const builder = new PackageGraphBuilder();
     expect(builder.node(pkg, "lib", "1.0.0").metadata).to.equal(metadata);
@@ -44,19 +45,16 @@ describe("PackageFileSet metadata", () => {
 });
 
 describe("ResolvedNode.withPackageName", () => {
-  const node = (declared?: "files" | { package: string }): ResolvedNode =>
-    new ResolvedNode(
-      { key: "k", files: () => Computable.resolve(new FileSet(new Map())), ...(declared === undefined ? {} : { declared }) },
-      "lib"
-    );
+  const node = (content: Partial<Pick<PackageContent, "declared" | "plain">> = {}): ResolvedNode =>
+    new ResolvedNode({ key: "k", files: () => Computable.resolve(new FileSet(new Map())), ...content }, "lib");
 
-  it("declares a renamed node whose rule declares nothing the package of its new name", () => {
-    expect(node().withPackageName("alias").content.declared).to.deep.equal({ package: "alias" });
+  it("declares a renamed node whose rule declares nothing a package", () => {
+    expect(node().withPackageName("alias").content.declared).to.deep.equal({});
   });
 
-  it("renames what the rule declares, unless it is files", () => {
-    expect(node({ package: "lib" }).withPackageName("alias").content.declared).to.deep.equal({ package: "alias" });
-    expect(node("files").withPackageName("alias").content.declared).to.equal("files");
+  it("keeps what the rule declares, and a node known to build files as it is", () => {
+    expect(node({ declared: {} }).withPackageName("alias").content.declared).to.deep.equal({});
+    expect(node({ plain: true }).withPackageName("alias").content.declared).to.equal(undefined);
   });
 });
 

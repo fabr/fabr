@@ -38,13 +38,14 @@ import {
   openUrlStream,
   packToTarball,
   parseName,
-  PartialRepositoryRef,
-  RepositoryRef,
+  IncompleteRef,
+  TargetRef,
   ResolvedNode,
   SecureString,
   SILENT_REPORT,
   SymlinkFile,
   TargetContext,
+  holdsNodes,
 } from "@fabr-build/core";
 import { ILayerRecord, ImageFileSet } from "./ImageFileSet";
 import { indexLayer } from "./LayerIndex";
@@ -336,7 +337,13 @@ function fetchingContext(triple: string, options: Array<FetchOptions | undefined
         })
       );
     },
+    ...holdsNodes(),
   } as unknown as TargetContext;
+}
+
+/** Resolve `name`, written after the repository's own name, in `repository` to the node it names. */
+function resolvedOf(repository: OciRepository, name: string): Computable<ResolvedNode> {
+  return repository.resolvedTarget((repository.lookup(parseName(name)) as TargetRef).name);
 }
 
 describe("OciRepository", () => {
@@ -362,8 +369,7 @@ describe("OciRepository", () => {
       ),
       "library"
     );
-    const reference = repository.getRepositoryRef(parseName(name)) as RepositoryRef;
-    return Promise.resolve(repository.resolve(reference)).then(node => {
+    return Promise.resolve(resolvedOf(repository, name)).then(node => {
       expect(node).to.be.instanceOf(ResolvedNode);
       expect(node.packageName).to.equal("demo");
       expect(node.version).to.match(/^sha256:[0-9a-f]{64}$/);
@@ -408,7 +414,7 @@ describe("OciRepository", () => {
       ),
       "library"
     );
-    const node = await Promise.resolve(repository.resolve(repository.getRepositoryRef(parseName("demo:1.0")) as RepositoryRef));
+    const node = await Promise.resolve(resolvedOf(repository, "demo:1.0"));
     const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
     const destination = repository.getRepositoryPublishRef(parseName("myorg/copy:2"));
     const [carrier] = await Promise.resolve(repository.package([{ destination, content: image }]));
@@ -446,7 +452,7 @@ describe("OciRepository", () => {
     expect(mounts).to.have.lengthOf(2);
     expect(registry.requests).to.include("PUT /v2/myorg/copy/manifests/2");
 
-    const copied = await Promise.resolve(repository.resolve(repository.getRepositoryRef(parseName("myorg/copy:2")) as RepositoryRef));
+    const copied = await Promise.resolve(resolvedOf(repository, "myorg/copy:2"));
     const pulled = (await Promise.resolve(copied.content.files())) as ImageFileSet;
     expect(await pulled.readFile("app/server")).to.equal("srv");
     expect(await Promise.resolve(repository.publish(carrier, SILENT_REPORT))).to.equal("already-synced");
@@ -485,7 +491,7 @@ describe("OciRepository", () => {
 
     expect(await Promise.resolve(repository.publish(carrier, SILENT_REPORT))).to.equal("published");
     expect(registry.requests.some(request => request.startsWith("PUT /v2/myorg/app/blobs/uploads/"))).to.equal(true);
-    const pushed = await Promise.resolve(repository.resolve(repository.getRepositoryRef(parseName("myorg/app:1")) as RepositoryRef));
+    const pushed = await Promise.resolve(resolvedOf(repository, "myorg/app:1"));
     expect(pushed.version).to.equal(index.manifests[0].digest);
   });
 
@@ -502,7 +508,7 @@ describe("OciRepository", () => {
         ),
         "library"
       );
-      const node = await Promise.resolve(repository.resolve(repository.getRepositoryRef(parseName("demo:1.0")) as RepositoryRef));
+      const node = await Promise.resolve(resolvedOf(repository, "demo:1.0"));
       const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
       const [carrier] = await Promise.resolve(
         repository.package([{ destination: repository.getRepositoryPublishRef(parseName("myorg/copy:2")), content: image }])
@@ -534,7 +540,7 @@ describe("OciRepository", () => {
         "library",
         "https://login.example/v1/"
       );
-      const node = await Promise.resolve(source.resolve(source.getRepositoryRef(parseName("demo:1.0")) as RepositoryRef));
+      const node = await Promise.resolve(resolvedOf(source, "demo:1.0"));
       const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
       expect(image.layers.map(layer => layer.published?.loginUrl)).to.deep.equal([
         "https://login.example/v1/",
@@ -553,9 +559,7 @@ describe("OciRepository", () => {
       );
       expect(await Promise.resolve(destination.publish(carrier, SILENT_REPORT))).to.equal("published");
       expect(logins).to.include("https://login.example/v1/");
-      const copied = await Promise.resolve(
-        destination.resolve(destination.getRepositoryRef(parseName("myorg/copy:2")) as RepositoryRef)
-      );
+      const copied = await Promise.resolve(resolvedOf(destination, "myorg/copy:2"));
       expect(await ((await Promise.resolve(copied.content.files())) as ImageFileSet).readFile("app/server")).to.equal("srv");
     } finally {
       await target.close();
@@ -574,21 +578,19 @@ describe("OciRepository", () => {
       "library"
     );
     for (const tag of ["2.0", "1.1", "0.9"]) {
-      const node = await Promise.resolve(repository.resolve(repository.getRepositoryRef(parseName("demo:1.0")) as RepositoryRef));
+      const node = await Promise.resolve(resolvedOf(repository, "demo:1.0"));
       const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
       const [carrier] = await Promise.resolve(
         repository.package([{ destination: repository.getRepositoryPublishRef(parseName(`demo:${tag}`)), content: image }])
       );
       await Promise.resolve(repository.publish(carrier, SILENT_REPORT));
     }
-    const listed = await Promise.resolve(repository.children(repository.getRepositoryRef(parseName("demo")) as PartialRepositoryRef));
+    const listed = await Promise.resolve(repository.children("demo"));
     expect([...listed.keys()]).to.deep.equal(["0.9", "1.0", "1.1", "2.0"]);
-    const ref = listed.get("1.1") as RepositoryRef;
-    expect([ref.name, ref.versionConstraint]).to.deep.equal(["demo", "1.1"]);
+    const ref = listed.get("1.1") as TargetRef;
+    expect(ref.name).to.equal("demo:1.1");
     expect(registry.requests.filter(request => request.startsWith("GET /v2/library/demo/tags/list"))).to.have.lengthOf(2);
-    const missing = await Promise.resolve(
-      repository.children(repository.getRepositoryRef(parseName("absent")) as PartialRepositoryRef)
-    ).catch((err: Error) => err);
+    const missing = await Promise.resolve(repository.children("absent")).catch((err: Error) => err);
     expect((missing as Error).message).to.match(/has no image absent/);
   });
 
@@ -600,9 +602,7 @@ describe("OciRepository", () => {
       new Registry(context, url, new RegistrySignIn(url, () => Computable.resolve(undefined))),
       "library"
     );
-    const missing = await Promise.resolve(
-      repository.children(repository.getRepositoryRef(parseName("absent")) as PartialRepositoryRef)
-    ).catch((err: Error) => err);
+    const missing = await Promise.resolve(repository.children("absent")).catch((err: Error) => err);
     expect((missing as Error).message).to.match(/^\$\{ENV\.REGISTRY\}.* has no image absent/);
     expect((missing as Error).message).not.to.contain(registry.url);
   });
@@ -662,10 +662,9 @@ describe("OciRepository", () => {
       ),
       "library"
     );
-    expect(repository.getRepositoryRef(parseName("demo")).constructor.name).to.equal("PartialRepositoryRef");
-    const projected = repository.getRepositoryRef(parseName("demo:1.0:etc/*")) as RepositoryRef;
-    expect(projected.name).to.equal("demo");
-    expect(projected.versionConstraint).to.equal("1.0");
+    expect(repository.lookup(parseName("demo"))).to.be.instanceOf(IncompleteRef);
+    const projected = repository.lookup(parseName("demo:1.0:etc/*")) as TargetRef;
+    expect(projected.name).to.equal("demo:1.0");
     expect(projected.projections).to.have.lengthOf(1);
   });
 });

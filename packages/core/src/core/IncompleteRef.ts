@@ -21,65 +21,86 @@ import { Computable } from "./Computable";
 import { FabrError } from "./Errors";
 import { NO_REFERENCE_FIELDS, Reference, ReferenceFields } from "./Reference";
 import type { Name } from "./Name";
-import type { Repository, RepositoryPublishRef, RepositoryRef } from "./Repository";
+import type { TargetRef } from "./TargetRef";
+import type { Namespace } from "./Namespace";
+import type { RepositoryPublishRef } from "./RepositoryWriter";
+import type { ResolvableRef } from "./ResolvableRef";
+import type { NamespaceRef } from "./NamespaceRef";
 
 /**
- * A reference to a repository named on its own (`@npm`, `@fabr-home`), or to a
- * name in it that is not yet a complete reference (`@fabr-home:@fabr-build`, a
- * scope; `@npm:glob`, a package with no version): what a name declared as a
- * repository finds, or what a repository vends for such a name. It names no
- * package and no files, so a collection point refuses it. A name written after
- * it is completed into the reference the repository vends for the whole name
+ * A reference to a name in a repository that is not yet a complete reference
+ * (`@fabr-home:@fabr-build`, a scope; `@npm:glob`, a package with no
+ * version): what a repository answers such a name with. It names no package
+ * and no files, so a collection point refuses it. A name written after it is
+ * completed into the reference the repository answers the whole name with
  * (`A:4.17.21` with `A = @npm:lodash;` is `@npm:lodash:4.17.21`), or the
- * publish ref; a `repository_group` route takes the repository from it. Where
- * the repository can list it, its {@link children} are what `fabr ls` shows.
+ * publish ref. Where the repository can list it, its {@link children} are what
+ * `fabr ls` shows.
  */
-export class PartialRepositoryRef extends Reference {
-  /** A repository answers no requirement on a package. */
-  public readonly requiresPackage = false;
+export class IncompleteRef extends Reference {
+  public override namesNamespace(): this is IncompleteRef | NamespaceRef {
+    return true;
+  }
 
   constructor(
     /** The repository named. */
-    public readonly repository: Repository,
+    public readonly repository: Namespace,
     /** The name in the repository this reference names, which a name written
      * after it is completed from; empty for the whole repository. */
     public readonly name: string = "",
     fields: ReferenceFields = NO_REFERENCE_FIELDS,
-    /** The repository's name as written, as on a {@link RepositoryRef}:
+    /** The repository's name as written, as on a {@link ResolvableRef}:
      *  display only. */
     public readonly repositoryName?: string
   ) {
     super(fields);
   }
 
-  /** Vend the read reference for this name completed by `name`, written after
-   *  `separator` (`:` or `/`; see {@link Repository.getRepositoryRef}),
-   *  carrying the repository's written name. */
-  public getRepositoryRef(name: Name, separator: string, repositoryName = this.repositoryName): RepositoryRef | PartialRepositoryRef {
-    const ref = this.repository.getRepositoryRef(this.completedBy(name, separator));
-    return repositoryName === undefined ? ref : ref.withRepositoryName(repositoryName);
+  /** Look up this name completed by `name`, written after `separator` (`:` or
+   *  `/`; see {@link Namespace.lookup}), carrying the repository's written
+   *  name. */
+  public lookup(
+    name: Name,
+    separator: string,
+    repositoryName = this.repositoryName
+  ): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return Computable.resolve(undefined)
+      .then(() => this.repository.lookup(this.completedBy(name, separator), `${this.toString()}${separator}`))
+      .then(ref => (repositoryName === undefined ? ref : ref.withRepositoryName(repositoryName)));
   }
 
   /** Vend the publish ref for this name completed by `name`, written after
-   *  `separator` (see {@link Repository.getRepositoryPublishRef}), carrying
-   *  the repository's written name. */
+   *  `separator` (see {@link Namespace.getRepositoryPublishRef}), carrying
+   *  the repository's written name. Throws where the repository is not a
+   *  publish destination. */
   public getRepositoryPublishRef(name: Name, separator: string, repositoryName = this.repositoryName): RepositoryPublishRef {
-    const ref = this.repository.getRepositoryPublishRef(this.completedBy(name, separator));
+    const completed = this.completedBy(name, separator);
+    if (this.repository.getRepositoryPublishRef === undefined) {
+      const written = repositoryName ?? this.toString();
+      throw new FabrError(
+        `'${written}' is not a publish destination (cannot sync to '${written}${separator}${name.toDisplayString()}')`
+      );
+    }
+    const ref = this.repository.getRepositoryPublishRef(completed);
     return repositoryName === undefined ? ref : ref.withRepositoryName(repositoryName);
   }
 
-  /** @return a copy carrying the written repository name (see repositoryName). */
-  public withRepositoryName(repositoryName: string): PartialRepositoryRef {
-    return new PartialRepositoryRef(this.repository, this.name, this.fields, repositoryName);
+  /** @return a copy carrying the written repository name (see
+   *  repositoryName); with `replacing` false, this reference itself where it
+   *  already carries one. */
+  public override withRepositoryName(repositoryName: string, replacing = true): this {
+    return !replacing && this.repositoryName !== undefined
+      ? this
+      : (new IncompleteRef(this.repository, this.name, this.fields, repositoryName) as this);
   }
 
   /**
    * List this name's children, as the repository lists them (see {@link
-   * Repository.children}). Rejects, attributed to this reference, where the
+   * Namespace.children}). Rejects, attributed to this reference, where the
    * repository cannot list it.
    */
   public children(): Computable<Map<string, Reference>> {
-    return this.listedChildren(this.repository.children?.(this));
+    return this.listedChildren(this.repository.children?.(this.name, this.toString()));
   }
 
   public toString(): string {
@@ -122,6 +143,6 @@ export class PartialRepositoryRef extends Reference {
   }
 
   protected withFields(fields: ReferenceFields): this {
-    return new PartialRepositoryRef(this.repository, this.name, fields, this.repositoryName) as this;
+    return new IncompleteRef(this.repository, this.name, fields, this.repositoryName) as this;
   }
 }

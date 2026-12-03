@@ -30,6 +30,7 @@ import {
   Computable,
   ConflictError,
   Constraints,
+  Dependency,
   derivedFrom,
   EMPTY_FILESET,
   FabrError,
@@ -45,10 +46,9 @@ import {
   PackageFileSet,
   parseJson,
   readJsonFile,
-  ResolutionContext,
   RunnableArgument,
   RunnableFileSet,
-  SubTargetInputs,
+  SyntheticTargetInputs,
   SymlinkFile,
   TargetContext,
   toJsonObject,
@@ -762,7 +762,7 @@ export function compileJsSources(
   if (srcs === undefined) {
     return undefined;
   }
-  const inputs: SubTargetInputs = {
+  const inputs: SyntheticTargetInputs = {
     srcs,
     deps: mountedDeps(directDeps),
     ...(options.packageName ? { package_name: options.packageName } : {}),
@@ -927,7 +927,7 @@ export const NODE_GLOBAL = "NODE";
  * its `bin` is invalid ({@link binOf}).
  */
 export function makeNpmRunnable(
-  context: ResolutionContext,
+  context: Pick<TargetContext, "launchedBy">,
   entry: PackageFileSet | FileSetRef,
   extras: FileSet[] = [],
   args: readonly RunnableArgument[] = [],
@@ -1017,4 +1017,28 @@ export function binOf(pkg: PackageFileSet): Computable<Map<string, string>> {
       return new Map<string, string>();
     });
   });
+}
+
+/** Make the target's package: `files` under its name at `version`, requiring
+ * the packages `edges.dependencies`, `edges.provided` and
+ * `edges.optional_provided` lead to, those of `provided` named as expected
+ * provided requirements and those of `optional_provided` as optional ones. */
+export function packageOf(
+  context: TargetContext,
+  files: Iterable<[string, IFile]>,
+  version: string | undefined,
+  edges: PackageEdges
+): PackageFileSet {
+  return new PackageFileSet(files, context.name, version, [
+    ...edges.dependencies,
+    ...edges.provided.map((dep): Dependency<PackageFileSet> => ({ ...dep, provided: "expected" })),
+    ...edges.optional_provided.map((dep): Dependency<PackageFileSet> => ({ ...dep, provided: "optional" })),
+  ]);
+}
+
+/** The edges to the packages among the requirements a package passes on. */
+export interface PackageEdges {
+  dependencies: ReadonlyArray<Dependency<PackageFileSet>>;
+  provided: ReadonlyArray<Dependency<PackageFileSet>>;
+  optional_provided: ReadonlyArray<Dependency<PackageFileSet>>;
 }

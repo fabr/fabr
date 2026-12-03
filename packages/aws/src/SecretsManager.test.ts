@@ -26,10 +26,12 @@ import {
   ISecretRecord,
   NamespaceRef,
   parseName,
-  RepositoryRef,
+  TargetRef,
   SecretFile,
   SecureString,
   TargetContext,
+  FileSet,
+  holdsNodes,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { SecretsManagerSecrets, secretValueRequest, toSecretValue } from "./SecretsManager";
@@ -111,6 +113,7 @@ function fetchingContext(keys: string[]): TargetContext {
       keys.push(immutable ? `${cacheKey} (immutable)` : cacheKey);
       return fetch();
     },
+    ...holdsNodes(),
   } as unknown as TargetContext;
 }
 
@@ -126,18 +129,19 @@ function accountAt(service: IFakeSecretsManager, keys: string[] = []): AwsAccoun
   });
 }
 
-/** Vend the reference `name`, written after `@aws:secretsmanager:`, makes. */
-function refOf(account: AwsAccount, name: string): Computable<RepositoryRef> {
-  return new NamespaceRef(account, "@aws")
-    .get("secretsmanager", ":")
-    .then(member =>
-      (member as { getRepositoryRef(name: unknown, separator: string): RepositoryRef }).getRepositoryRef(parseName(name), ":")
-    );
+/** Look up the reference `name`, written after `@aws:secretsmanager:`, names. */
+function refOf(account: AwsAccount, name: string): Computable<TargetRef> {
+  return new NamespaceRef(account, "@aws").lookup(parseName(`secretsmanager:${name}`), ":").then(ref => ref as TargetRef);
+}
+
+/** Read the files of the target `ref` names, before its projections select among them. */
+function filesOf(ref: TargetRef): Computable<FileSet> {
+  return (ref.source as SecretsManagerSecrets).resolvedTarget(ref.name).then(node => node.content.files() as Computable<FileSet>);
 }
 
 /** Read the secret `name`, written after `@aws:secretsmanager:`, names. */
 function read(account: AwsAccount, name: string): Computable<Map<string, unknown>> {
-  return refOf(account, name).then(ref => (ref.source as SecretsManagerSecrets).resolve(ref).then(files => new Map([...files])));
+  return refOf(account, name).then(ref => filesOf(ref).then(files => new Map([...files])));
 }
 
 /** @return the error `outcome` rejects with, or undefined where it resolves. */
@@ -214,9 +218,8 @@ describe("the Secrets Manager secrets of an AWS account", () => {
 
   it("selects a version's file through the reference's projection, renamed where it says so", async () => {
     const ref = await refOf(accountAt(service), "prod/db/password:11111111-aaaa-bbbb-cccc-222222222222 -> password");
-    expect(ref.name).to.equal("prod/db/password");
-    expect(ref.versionConstraint).to.equal("11111111-aaaa-bbbb-cccc-222222222222");
-    const files = await (ref.source as SecretsManagerSecrets).resolve(ref);
+    expect(ref.name).to.equal("prod/db/password:11111111-aaaa-bbbb-cccc-222222222222");
+    const files = await filesOf(ref);
     const projected = await files.find(ref.projections[0].pattern);
     expect([...projected].map(([name]) => name)).to.deep.equal(["password"]);
   });

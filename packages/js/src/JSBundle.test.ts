@@ -26,7 +26,7 @@ import {
   PackageFileSet,
   parseName,
   RefSource,
-  RepositoryRef,
+  ResolvableRef,
   RewriteFn,
   SecureString,
 } from "@fabr-build/core";
@@ -93,7 +93,7 @@ describe("computeExternalNames", () => {
   it("externalizes an unbound renamed edge under the name the code imports it by", () => {
     /* A dep still carried as a reference, written `@npm:wrap-ansi:^7 -> wrap-ansi-cjs`:
      * the host's code requires the local name, so that is what must stay external. */
-    const renamed = new RepositoryRef({} as RefSource, { name: "wrap-ansi", versionConstraint: "^7.0.0", renameTo: "wrap-ansi-cjs" });
+    const renamed = new ResolvableRef({} as RefSource, { name: "wrap-ansi", versionConstraint: "^7.0.0", renameTo: "wrap-ansi-cjs" });
     const host = new PackageFileSet(new Map<string, IFile>([["index.js", MemoryFile.from("// host")]]), "host", "1.0.0", [
       { reference: renamed },
     ]);

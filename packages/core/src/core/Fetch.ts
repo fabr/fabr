@@ -73,7 +73,7 @@ const MAX_REQUESTS_PER_ORIGIN: Readonly<Record<FetchRole, number>> = {
 const STREAM_WINDOW_BYTES = 4 * 1024 * 1024;
 const CONNECTION_WINDOW_BYTES = (MAX_REQUESTS_PER_ORIGIN.index + MAX_REQUESTS_PER_ORIGIN.content) * STREAM_WINDOW_BYTES;
 
-/** What a request is for: reading a registry's index (a packument,
+/** What a request is for: reading a repository's index (a packument,
  *  per-version metadata) or transferring content the build uses. Each role
  *  has its own limit per origin. */
 export type FetchRole = "content" | "index";
@@ -253,7 +253,7 @@ export interface HttpResponse {
 /**
  * Send one HTTP(S) request to `written`, a URL (its masked text kept out of
  * what output shows), and return its response, whatever its status: the
- * caller reads `statusCode` and the body (where a registry's publish states
+ * caller reads `statusCode` and the body (where a repository's publish states
  * its error detail). The whole response is read into memory, so this is for
  * small exchanges such as a publish or a dist-tag; {@link openUrlStream}
  * streams a download. The request is admitted under the `content` role, and

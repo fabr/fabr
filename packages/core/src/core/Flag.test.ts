@@ -18,7 +18,6 @@
  */
 
 import { expect } from "chai";
-import { SecureString } from "./SecureString";
 import { SILENT_REPORT } from "../support/Execute";
 import { Computable } from "./Computable";
 import { FileSet } from "./FileSet";
@@ -51,12 +50,11 @@ describe("Flag", () => {
       collectLists(
         {
           name: "test",
-          operation: "build",
-          getGlobalString: () => Computable.resolve(SecureString.of("build")),
-          launchedBy: (_runnable, name) => Computable.reject(new Error(`no global '${name}' in this test`)),
+          usage: "build",
           memoize: (_t, _k, create) => create("unused"),
           reshape: (_t, file, convert) => file.readString().then(convert),
           runTask: (_task, run) => run(SILENT_REPORT),
+          project: sources => sources,
         },
         [[flag]]
       )

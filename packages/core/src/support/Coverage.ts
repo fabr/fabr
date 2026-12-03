@@ -24,7 +24,7 @@
 
 import { Computable } from "../core/Computable";
 import { FileSet, IFile } from "../core/FileSet";
-import { SourceRef } from "../core/Repository";
+import { SourceRef } from "../core/Namespace";
 import { COVERAGE_REPORT_FILENAME } from "./TestResult";
 
 /** One source's coverage. */

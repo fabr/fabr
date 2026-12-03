@@ -88,6 +88,34 @@ default flag java/werror { }
 ####################### Target types #######################
 
 #
+# A Maven package made from its files as they are, such as a vendored jar and
+# its POM:
+#
+#     maven_package com.example/legacy {
+#       srcs = vendor:legacy-1.2.jar vendor:legacy-1.2.pom;
+#       deps = @mvn:org.slf4j:slf4j-api:1.7.36;
+#     }
+#
+# Its requirements are the packages written here, never its POM's; its version
+# is its POM's. `fabr build` produces the package, and `fabr run` starts the
+# class its jar's manifest names (`Main-Class`).
+#
+targetdef maven_package {
+    # The package's files: its jar, and its POM where it has one.
+    srcs = FILES;
+    # The packages it requires.
+    deps = PACKAGES;
+    # The packages it requires that whatever runs it provides.
+    provided_deps = PACKAGES;
+    # As `provided_deps`, for packages whatever runs it may leave out.
+    optional_provided_deps = PACKAGES;
+    # The packages its API names, passed on to what compiles against it.
+    compile_api_deps = PACKAGES;
+    # The packages it needs only when it runs, passed on to what runs it.
+    runtime_deps = PACKAGES;
+}
+
+#
 # Build a jar from Java sources and resources:
 #
 #     jar_package com.example/app {
@@ -108,7 +136,7 @@ default flag java/werror { }
 # sources.
 #
 
-targetdef jar_package {
+targetdef jar_package extends maven_package {
     # The Java sources.
     srcs = FILES;
     # The packages the sources use, and `java<release>` flags. A BOM here gives
@@ -517,6 +545,8 @@ default jdk_distribution @jdk {
 #
 # How the Java target types are built, and the Maven and JDK repository types made.
 #
+rule maven_package pkg<BUILD_OPERATION=build> = @fabr-build/java:rules/BuildMavenPackage;
+rule maven_package pkg<BUILD_OPERATION=run> = @fabr-build/java:rules/RunMavenPackage;
 rule jar_package pkg<BUILD_OPERATION=build> = @fabr-build/java:rules/BuildJarPackage;
 rule jar_package pkg<BUILD_OPERATION=run> = @fabr-build/java:rules/RunJarPackage;
 rule jar_package pkg<BUILD_OPERATION=test> = @fabr-build/java:rules/TestJarPackage;

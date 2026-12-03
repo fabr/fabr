@@ -391,7 +391,7 @@ export interface IBuildFileContents {
   targets: ITargetDecl[];
   targetdefs: ITargetDefDecl[];
   properties: IPropertyDecl[];
-  defaults: IResolvableDecl[];
+  defaults: ILookupDecl[];
   includes: IIncludeDecl[];
   plugins: IPluginDecl[];
   rules: IRuleDecl[];
@@ -403,21 +403,21 @@ export interface IBuildFileContents {
 export type IDecl = ITargetDecl | IPropertyDecl | IIncludeDecl | IPluginDecl | IValue;
 
 /**
- * A declaration a reference resolves to, which a configuration can vary: it
+ * A declaration a name is looked up to, which a configuration can vary: it
  * may be written `default` (used only where no ordinary declaration of the name
  * applies), and its `name` is a {@link Name} whose constraints guard it.
  */
-export type IResolvableDecl = IPropertyDecl | ITargetDecl;
+export type ILookupDecl = IPropertyDecl | ITargetDecl;
 
 /** A declaration named by a plain identifier path, which introduces a type:
  * it is never guarded and never written `default`. */
 export type IPlainNamedDecl = ITargetDefDecl;
 
-export type INamedDecl = IResolvableDecl | IPlainNamedDecl;
+export type INamedDecl = ILookupDecl | IPlainNamedDecl;
 
 /** Get a declaration's name as a plain string, whichever kind it is, as the
- * namespace indexes it: a resolvable decl's guard and rename are left off
- * ({@link Name.toBaseString}). */
+ * namespace indexes it: an {@link ILookupDecl}'s guard and rename are left
+ * off ({@link Name.toBaseString}). */
 export function declName(decl: INamedDecl): string {
   return typeof decl.name === "string" ? decl.name : decl.name.toBaseString();
 }

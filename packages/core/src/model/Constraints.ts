@@ -134,18 +134,18 @@ export const COVERAGE_ON = "on";
 /**
  * The `files` operation: a target's output files, and nothing more. The
  * default `files` rule answers it with the target's `build` result as plain
- * files; a registry answers it with a package's own files, its dependencies
+ * files; a reader answers it with a package's own files, its dependencies
  * neither resolved nor fetched. The driver's `ls`, `cat` and `cp` resolve under
  * it.
  */
 export const FILES_OPERATION = "files";
 
 /** The `doc` operation: a target's documentation, generated from its sources,
- * or the documentation a registry publishes beside a package. */
+ * or the documentation a repository publishes beside a package. */
 export const DOC_OPERATION = "doc";
 
 /** The `sources` operation: the source tree a target is built from, or the
- * sources a registry publishes beside a package. */
+ * sources a repository publishes beside a package. */
 export const SOURCES_OPERATION = "sources";
 
 /**
@@ -158,7 +158,7 @@ export const SOURCES_OPERATION = "sources";
 export const COMPATIBILITY_OPERATION = "compatibility";
 
 /**
- * @return true if a registry's reference under `operation` is answered with
+ * @return true if a reader's reference under `operation` is answered with
  * files alone, fetched at its lower bound with no closure and no joint
  * resolution (`files`, `doc`, `sources`), otherwise false.
  */

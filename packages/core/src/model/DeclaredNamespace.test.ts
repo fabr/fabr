@@ -20,7 +20,7 @@
 import { expect } from "chai";
 import { DeclKind, IBuildFile, ITargetDecl } from "./AST";
 import { Name } from "../core/Name";
-import { Namespace, newNamespaceNode } from "./Namespace";
+import { DeclaredNamespace, newNamespaceNode } from "./DeclaredNamespace";
 import { parseBuildString, parseName } from "./Parser";
 import { toBuildModel } from "./ModelBuilder";
 import { BuildModel } from "./BuildModel";
@@ -41,10 +41,10 @@ function targetDecl(name: string): ITargetDecl {
   };
 }
 
-describe("Namespace.getPrefixMatch", () => {
+describe("DeclaredNamespace.getPrefixMatch", () => {
   const node = newNamespaceNode();
   node.content.set("pkg", targetDecl("pkg"));
-  const ns = Namespace.of(node);
+  const ns = DeclaredNamespace.of(node);
 
   it("strips everything before ':' (glob immediately after the target)", () => {
     /* `pkg:*.js` — colon projection: result names retain nothing of the prefix. */
@@ -70,7 +70,7 @@ describe("Namespace.getPrefixMatch", () => {
   });
 });
 
-describe("Namespace, read as declarations are added", () => {
+describe("DeclaredNamespace, read as declarations are added", () => {
   /** @return the model of `input`, failing on any error it reports. */
   function modelOf(input: string): BuildModel {
     const errors: string[] = [];

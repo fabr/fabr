@@ -27,7 +27,7 @@ import {
   CommandList,
   declName,
   ICommandStage,
-  IResolvableDecl,
+  ILookupDecl,
   IMapItemDecl,
   IPropertyDecl,
   isPropertyDecl,
@@ -155,7 +155,7 @@ function targetSummary(target: ITargetDecl): Record<string, unknown> {
 
 /** Defaults hold either kind of declaration, each summarized as its own kind is
  * elsewhere: a property by its values, a target by its type and properties. */
-function defaultValues(decls: IResolvableDecl[]): Record<string, unknown> {
+function defaultValues(decls: ILookupDecl[]): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const decl of decls) {
     result[decl.name.toUnmaskedString()] =

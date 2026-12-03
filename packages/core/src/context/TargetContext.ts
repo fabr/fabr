@@ -21,20 +21,23 @@ import { FetchOptions, IFetchRequest, ISecretRecord } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
 import { ITaskReport } from "../support/Execute";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
-import { RepositoryPublishRef, Repository, SourceRef } from "../core/Repository";
-import { collectLists, ResolutionOptions, withOperation } from "./CollectionPoint";
+import { RepositoryPublishRef } from "../core/RepositoryWriter";
+import { Namespace, SourceRef } from "../core/Namespace";
+import { ResolvableRef } from "../core/ResolvableRef";
+import { TargetRef, Unbuilt } from "../core/TargetRef";
+import { parseName } from "../model/Parser";
+import { collectLists, ResolutionOptions, withUsage } from "./CollectionPoint";
 import { FileSetRef } from "../core/FileSetRef";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
+import type { IProjection, Miss, Reference } from "../core/Reference";
+import { IncompleteRef } from "../core/IncompleteRef";
 import { NamespaceRef } from "../core/NamespaceRef";
-import { IProjection, Miss } from "../core/Reference";
-import { materializeTargets } from "../core/TargetRef";
 import { RunnableArgument, RunnableFileSet } from "../core/RunnableFileSet";
-import { Dependency, PackageFileSet } from "../core/PackageFileSet";
+import { Dependency, Package, PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { Requirement } from "../resolver/Types";
 import type { PackageFormat } from "../resolver/PackageFormat";
 import { declaredRequirement } from "../resolver/PackageResolver";
 import { Flag } from "../core/Flag";
-import { RuleBlockDefinition, SubTargetInputs } from "../rules/Types";
+import { RuleBlockDefinition } from "../rules/Types";
 import { Constraints, operationOf } from "../model/Constraints";
 import { ITargetBuildTask, TaskDescription } from "../model/BuildEvents";
 import { IFetchReport } from "../support/Tasks";
@@ -61,7 +64,7 @@ import { FabrError } from "../core/Errors";
 import { Name } from "../core/Name";
 import { SecureString } from "../core/SecureString";
 import { Property } from "../model/Property";
-import { writtenSeparator } from "../model/Namespace";
+import { writtenSeparator } from "../model/DeclaredNamespace";
 import { IDependencyStack, requestingTargets, useSiteOf } from "./Stack";
 import { ReferenceLabel } from "../model/Errors";
 import {
@@ -76,7 +79,6 @@ import {
 import { ContainedSources, PackageSources } from "./Collection";
 import type { InternalBuildContext, IRepositoryMember, ISplicedEntry } from "./BuildContext";
 import { validatePropertyShape } from "../model/Validate";
-import type { ResolvedTarget } from "./ResolvedTarget";
 import type { PropertyMap } from "./PropertyMap";
 
 /**
@@ -109,6 +111,11 @@ export abstract class TargetContext {
     this.stack = stack;
   }
 
+  /** The target's type. */
+  public get type(): string {
+    return this.targetDef.name;
+  }
+
   private readonly ruleStates = new Map<object, unknown>();
 
   /**
@@ -134,17 +141,17 @@ export abstract class TargetContext {
   }
 
   /** The name of the target being built, as messages name it: for an
-   * anonymous sub-target, its declared owner's name. */
+   * unnamed sub-target, its declared owner's name. */
   public abstract get name(): string;
 
   /** The name the target is declared under in its configuration: what its own configuration resolves it by. */
-  protected get declaredName(): string {
+  public get declaredName(): string {
     return this.name;
   }
 
   /** Get the configuration this target's own name is resolved in: its own,
    *  as the file declaring it sees it. */
-  protected get ownConfiguration(): InternalBuildContext {
+  public get ownConfiguration(): InternalBuildContext {
     return this.context.inFile(this.getDeclaredContext().target.source.file);
   }
 
@@ -369,7 +376,7 @@ export abstract class TargetContext {
     }
     return this.context
       .lookupFileValue(stdin.name, this.stack, { relativeTo: stdin.ref })
-      .then(sources => collectLists(this, [sources], undefined, [true]))
+      .then(sources => collectLists(withUsage(this, "run"), [sources], undefined, [true]))
       .then(([resolved]) => this.context.applyProjections(resolved))
       .then(resolved => {
         const set = FileSet.unionAll(...resolved.filter((source): source is FileSet => source instanceof FileSet));
@@ -387,10 +394,12 @@ export abstract class TargetContext {
       .labelled(site && new ReferenceLabel({ value: stdin.ref, ...site }));
   }
 
-  /** @return true if the target declared as `name` has a rule for `operation`, otherwise false. */
-  public hasTargetRule(name: string, operation: string): boolean {
+  /** Resolve whether a rule builds the target declared as `name` under `operation`: true where its type has one, or the type of what it is made from has one; otherwise false. */
+  public hasTargetRule(name: string, operation: string): Computable<boolean> {
     const operations = this.getTargetOperations(name);
-    return operations.includes(operation) || operations.includes("*");
+    return operations.includes(operation) || operations.includes("*")
+      ? Computable.resolve(true)
+      : this.context.hasRuleFor(name, operation, this.stack);
   }
 
   /** @return the operations the target declared as `name` has rules for, as their guards write them (`*` for any). */
@@ -456,18 +465,14 @@ export abstract class TargetContext {
    * Materialize sources as {@link getFileProperty} returns them: targets among
    * them are built, references resolved and fetched, and pending projections
    * applied (descending into archives); content passes through. The sources
-   * are resolved as a collection of their own, for `operation` (this target's
-   * own unless given), strictly unless `options` says otherwise. Rejects where
+   * are resolved as a collection of their own, for the `run` usage, strictly
+   * unless `options` says otherwise. Rejects where
    * a strict collection's versions conflict, or a source fails to resolve or
    * build. A `repository_group` content route reads the source it serves this
    * way, while it is resolved.
    */
-  public materializeSources(
-    sources: SourceRef[],
-    options?: ResolutionOptions,
-    operation: string = this.operation
-  ): Computable<(FileSource | Repository | FileSet)[]> {
-    return collectLists(withOperation(this, operation), [sources], options, [true]).then(([delivered]) =>
+  public materializeSources(sources: SourceRef[], options?: ResolutionOptions): Computable<(FileSource | Namespace | FileSet)[]> {
+    return collectLists(withUsage(this, "run"), [sources], options, [true]).then(([delivered]) =>
       this.context.applyProjections(delivered)
     );
   }
@@ -546,12 +551,6 @@ export abstract class TargetContext {
     return this.getFileProperty(name, overrides).then(sources => sources.filter(source => source instanceof Flag) as Flag[]);
   }
 
-  /** Apply `projection` to `sources`, what this target built (see
-   * {@link InternalBuildContext.projectSources}). */
-  public projectSources(sources: SourceRef[], projection: IProjection, miss: Miss | undefined): SourceRef[] | Computable<SourceRef[]> {
-    return this.context.projectSources(sources, projection, miss) as SourceRef[] | Computable<SourceRef[]>;
-  }
-
   /**
    * Apply the projections still pending on `sources`, for a rule that read a
    * requirement contained and wants the files it selects after all.
@@ -580,7 +579,7 @@ export abstract class TargetContext {
    */
   public subTarget(
     type: string,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     options?: { label?: string; constraints?: Constraints }
   ): Computable<FileSet> {
     return this.context.buildSubTarget(this, type, inputs, options).then(result => {
@@ -591,6 +590,54 @@ export abstract class TargetContext {
     });
   }
 
+  /** Apply `projection` to `sources`, as a reference selecting their files
+   * does (see {@link ResolutionContext.project}). */
+  public project(
+    sources: Array<SourceRef | Unbuilt | FileSetRef>,
+    projection: IProjection,
+    miss: Miss | undefined
+  ): Array<SourceRef | Unbuilt | FileSetRef> | Computable<Array<SourceRef | Unbuilt | FileSetRef>> {
+    return this.context.project(sources, projection, miss);
+  }
+
+  /**
+   * Look `reference` up again in this target's own scope by the name it was
+   * written as (its repository's written name, then its name within it,
+   * without projection, rename or marker), and @return what it names here. A
+   * reference to a configuration's target is returned as it is. Resolves to
+   * an empty list for a repository's reference that carries no written
+   * repository name.
+   */
+  public lookupReference(reference: Reference): Computable<SourceRef[]> {
+    if (reference instanceof TargetRef && reference.repositoryName === undefined) {
+      return Computable.resolve([reference]);
+    }
+    const written = writtenName(reference);
+    return written === undefined ? Computable.resolve([]) : this.ownConfiguration.lookupFileValue(parseName(written), this.stack);
+  }
+
+  /**
+   * Get the node of the target `name`, a target this target's namespace
+   * answers with, named in full (`@aws:s3:acme`): the node `make` gives, made
+   * the first time any reference to it is resolved and kept by this target's
+   * own configuration (its declaring file's, which holds its private names).
+   */
+  public resolvedTarget(name: string, make: () => Computable<ResolvedNode>): Computable<ResolvedNode> {
+    return this.ownConfiguration.resolvedTarget(name, make);
+  }
+
+  /**
+   * Make a reference to `name`, a target of this target's configuration that
+   * this target's namespace states. `target` gives what it is: a synthetic
+   * target, or a reference to the target it is resolved as, under `name`. It
+   * is called once, when the name is first resolved, and a later call for the
+   * same name keeps the first `target`. The target's work is reported as this
+   * target's.
+   */
+  public getTargetRef(name: string, target: () => Computable<SyntheticTarget | TargetRef>): TargetRef {
+    return this.ownConfiguration.getTargetRef(this, name, target);
+  }
+
   /**
    * Describe the sub-target {@link subTarget} would build (see
    * {@link RuleImplementation.describe}): the description's files, or
@@ -598,7 +645,7 @@ export abstract class TargetContext {
    */
   public describeSubTarget(
     type: string,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     options?: { label?: string; constraints?: Constraints }
   ): Computable<FileSet | undefined> {
     return this.context.describeSubTarget(this, type, inputs, options);
@@ -613,7 +660,7 @@ export abstract class TargetContext {
    * Named `<this>:<member>` in messages. Rejects where no plugin in use
    * defines `type`.
    */
-  public makeRepository(type: string, member: IRepositoryMember): Computable<Repository> {
+  public makeRepository(type: string, member: IRepositoryMember): Computable<Namespace> {
     return this.context.makeRepository(this, type, member);
   }
 
@@ -648,22 +695,32 @@ export abstract class TargetContext {
   }
 
   /**
-   * Build this same target under `overrides` and return what it builds: how an
-   * operation-specific rule gets its own target's result under another
-   * operation (the `files` rule asking for `[build]`). The request carries
-   * this target's `stack`, so this target is named as the requester.
+   * Resolve this same target, by its name, under `overrides`, building nothing:
+   * how an operation-specific rule reaches its own target under another
+   * operation (`npm_package[run]` stating its own `[build]`, the `files` rule
+   * building it). The request carries this target's `stack`, so this target is
+   * named as the requester.
    */
-  public buildSelfWithOverrides(overrides: Constraints): Computable<SourceRef[]> {
-    return this.ownConfiguration.resolveTarget(this.declaredName, this.stack, overrides).then(materializeTargets);
+  public resolveSelfWithOverrides(overrides: Constraints): Computable<SourceRef[]> {
+    return this.ownConfiguration.resolveTarget(this.declaredName, this.stack, overrides);
   }
 
   /**
-   * Resolve this same target under `overrides`, building nothing, for a rule's
-   * `requirements` to name (`js_package[run]` stating its own `[build]`). It is
-   * read as packages ({@link PackageSources}).
+   * Read this same target under `overrides` as a package
+   * ({@link PackageSources}), for a rule's `requirements` to return: what an
+   * operation-specific rule requires of its own target under another
+   * operation (`npm_package[run]` of its `build`). Where `format` is given, a
+   * package of another known format is refused when the requirements are
+   * resolved.
    */
-  public resolveSelfWithOverrides(overrides: Constraints): Computable<PackageSources> {
-    return this.ownConfiguration.resolveTarget(this.declaredName, this.stack, overrides).then(sources => new PackageSources(sources));
+  public getPackageSelf(overrides: Constraints, format?: PackageFormat<unknown, unknown>): Computable<PackageSources> {
+    return this.resolveSelfWithOverrides(overrides).then(sources => new PackageSources(sources, format));
+  }
+
+  /** Read this same target under `overrides` for its files, as
+   * {@link getFileProperty} reads a property: its build, handed back as files. */
+  public getFileSelf(overrides: Constraints): Computable<SourceRef[]> {
+    return this.resolveSelfWithOverrides(overrides);
   }
 
   /**
@@ -733,7 +790,20 @@ export class DeclaredTargetContext extends TargetContext {
   /** The body as spliced, collated by name; made when first read. */
   private body?: Computable<ITargetBody>;
 
-  constructor(target: ITargetDecl, targetDef: ITargetDefDecl, context: InternalBuildContext, stack?: IDependencyStack) {
+  /**
+   * Make the context of the target `target` declares. Where `named` is given,
+   * the target is another made from it: its properties read from `target`,
+   * itself resolved by `named.name` in `named.scope`, and its work reported,
+   * kept and forced as `declared`'s.
+   */
+  constructor(
+    target: ITargetDecl,
+    targetDef: ITargetDefDecl,
+    context: InternalBuildContext,
+    stack?: IDependencyStack,
+    private readonly named?: Named,
+    private readonly declared?: DeclaredTargetContext
+  ) {
     super(context, targetDef, stack);
     this.target = target;
   }
@@ -822,11 +892,15 @@ export class DeclaredTargetContext extends TargetContext {
   }
 
   public get name(): string {
-    return declName(this.target);
+    return this.named?.name ?? declName(this.target);
   }
 
-  protected get declaredName(): string {
-    return declName(this.target);
+  public get ownConfiguration(): InternalBuildContext {
+    return this.named?.scope ?? super.ownConfiguration;
+  }
+
+  public get declaredName(): string {
+    return this.named?.name ?? declName(this.target);
   }
 
   /**
@@ -878,7 +952,7 @@ export class DeclaredTargetContext extends TargetContext {
   }
 
   public getDeclaredContext(): DeclaredTargetContext {
-    return this;
+    return this.declared ?? this;
   }
 
   /**
@@ -934,7 +1008,7 @@ export class DeclaredTargetContext extends TargetContext {
   }
 
   /** Resolve this target where it is built, and @return it resolved. */
-  public resolvedSelf(): Computable<ResolvedTarget> {
+  public resolvedSelf(): Computable<ResolvedNode> {
     const own = this.ownConfiguration;
     return own.resolveTarget(this.declaredName, this.stack).then(() => own.resolvedTarget(this.declaredName));
   }
@@ -995,54 +1069,97 @@ export class DeclaredTargetContext extends TargetContext {
   }
 
   public stampProvenance(result: FileSet): FileSet {
-    const step: ITargetOrigin = { kind: TARGET_PROVENANCE, decl: this.target, parent: result.origin };
+    const step: ITargetOrigin = { kind: TARGET_PROVENANCE, decl: this.getDeclaredContext().target, parent: result.origin };
     return result.withOrigin(step);
   }
 
   public failure(err: Error): DependencyFailedError {
-    return new DependencyFailedError(this.target, err);
+    return new DependencyFailedError(this.getDeclaredContext().target, err, undefined, this.taskDescription().subtargetNames);
   }
 
   public taskDescription(): ITargetBuildTask {
+    const { target } = this.getDeclaredContext();
+    /* Made from this target as another of a different name (a catalog's member), named as that. */
+    const named = this.named === undefined || this.named.name === declName(target) ? undefined : this.named.name;
     return {
       kind: "target-build",
-      target: this.target,
+      target,
       constraints: this.context.getConstraints(),
-      requiredBy: requestingTargets(this.target, this.stack),
+      requiredBy: requestingTargets(target, this.stack),
+      ...(named === undefined ? {} : { subtargetNames: [named] }),
     };
   }
 }
 
+/** The name a target made from another is resolved by, and the scope it is
+ * resolved in: its creator's own configuration. */
+export interface Named {
+  readonly name: string;
+  readonly scope: InternalBuildContext;
+}
+
 /**
- * An anonymous target's context. It has no declaration: its properties are
- * the inputs its creator supplied, already content where they are files. It
- * carries the declared owner it was built for and an optional action-verb
- * `label` ("Compiling"). Its failures are attributed to the owner with that
- * label, the owner's stamp covers its provenance, and its tasks are described
- * as the owner's, with the label where it has one. A sub-target without a
- * label is the owner's own work, and reports as such.
+ * One input of a target no declaration states (a sub-target, {@link
+ * TargetContext.subTarget}, or a {@link SyntheticTarget}): a value of one of
+ * its type's properties, read by its rule through the same accessors a
+ * declared target's properties are. It may be any source a property holds,
+ * a `Flag` included (read back with `getFlags`). The inputs are not themselves
+ * cache-key material: only the actions the target's rule yields are keyed.
  */
-export class AnonymousTargetContext extends TargetContext {
-  private readonly inputs: SubTargetInputs;
+export type SyntheticTargetInput =
+  string | string[] | SecureString | SecureString[] | Name | Name[] | FileSource | FileSource[] | PropertyMap | CommandValue;
+/** A synthetic target's inputs, by property name. */
+export type SyntheticTargetInputs = Record<string, SyntheticTargetInput>;
+
+/**
+ * A target no declaration states: of `type`, resolved by `name` in its
+ * configuration, with `properties` read as a sub-target's inputs are. A
+ * repository states one for a name that is a target of it: a reader's version
+ * under `run` ({@link RepositoryReader.getTarget}).
+ */
+export interface SyntheticTarget {
+  readonly type: string;
+  readonly name: string;
+  readonly properties: SyntheticTargetInputs;
+}
+
+/**
+ * The context of a target no declaration states: a sub-target a rule makes,
+ * or a target a repository answers a name with ({@link SyntheticTarget}). Its
+ * properties are the inputs it was made from, already content where they are
+ * files. A sub-target carries the declared owner it was built for and an
+ * optional action-verb `label` ("Compiling"): its failures are attributed to
+ * the owner with that label, the owner's stamp covers its provenance, and its
+ * tasks are described as the owner's, with the label where it has one; a
+ * sub-target without a label is the owner's own work, and reports as such.
+ * One made with a name (`named`) is resolved by that name in `named.scope`,
+ * and its failures and tasks name it beside the owner where the two differ.
+ */
+export class SyntheticTargetContext extends TargetContext {
+  private readonly inputs: SyntheticTargetInputs;
   private readonly declared: DeclaredTargetContext;
   private readonly label: string | undefined;
-  /** The context of the target whose rule made this one. */
+  /** The context of the target whose rule or namespace made this one. */
   public readonly creator?: TargetContext;
+  /** The name it is resolved by, and the scope it is resolved in, where it has one. */
+  private readonly named?: Named;
 
   constructor(
     context: InternalBuildContext,
     targetDef: ITargetDefDecl,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     declared: DeclaredTargetContext,
     label: string | undefined,
     stack?: IDependencyStack,
-    creator?: TargetContext
+    creator?: TargetContext,
+    named?: Named
   ) {
     super(context, targetDef, stack);
     this.inputs = inputs;
     this.declared = declared;
     this.label = label;
     this.creator = creator;
+    this.named = named;
     this.given = new Set(
       Object.values(inputs)
         .flatMap((value): unknown[] => (Array.isArray(value) ? value : [value]))
@@ -1050,12 +1167,32 @@ export class AnonymousTargetContext extends TargetContext {
     );
   }
 
-  /** The packages among the inputs: bound by the creating rule's collection
-   * point, so a collection here takes them as they stand. */
-  public readonly given: ReadonlySet<PackageFileSet>;
+  /** The packages among the inputs: bound by the creator, so a collection
+   * here takes them as they stand. */
+  public readonly given: ReadonlySet<Package>;
 
+  /** Its name, else its declared owner's. */
   public get name(): string {
-    return this.declared.name;
+    return this.named?.name ?? this.declared.name;
+  }
+
+  /** The name that tells its build apart: its own, else its owner's and its
+   * label. */
+  public get scopedName(): string {
+    return this.named?.name ?? `${this.declared.scopedName}/${this.label ?? ""}`;
+  }
+
+  public get ownConfiguration(): InternalBuildContext {
+    return this.named?.scope ?? super.ownConfiguration;
+  }
+
+  /** Resolve this target by its name under `overrides`. Throws for a
+   * sub-target, which has no name of its own. */
+  public resolveSelfWithOverrides(overrides: Constraints): Computable<SourceRef[]> {
+    if (this.named === undefined) {
+      throw new FabrError(`internal: a sub-target of '${this.declared.name}' has no name to be resolved by`);
+    }
+    return super.resolveSelfWithOverrides(overrides);
   }
 
   public getPropertyNames(): Computable<string[]> {
@@ -1153,18 +1290,22 @@ export class AnonymousTargetContext extends TargetContext {
   }
 
   /**
-   * Describe an action as the owner's, under this sub-target's own constraints,
+   * Describe an action as the owner's, under this target's own constraints,
    * with its action-verb `label` ("Compiling X"). Without a label it reads as
-   * the owner's own work ("Testing X").
+   * the owner's own work ("Testing X"); with a name other than the owner's,
+   * as that name for the owner ("Running @npm:foo:1.0.0 for @npm").
    */
   public taskDescription(): ITargetBuildTask {
+    /* Its creator's, which names the target of a rule's block it is made for.
+     * This evaluation's own constraints (operation included) may differ from
+     * the owner's (a test compile forced to `build`). */
+    const described = (this.creator ?? this.declared).taskDescription();
+    const named = this.named === undefined || this.named.name === declName(described.target) ? undefined : this.named.name;
     return {
-      /* Its creator's, which names the target of a rule's block it is made for. */
-      ...(this.creator ?? this.declared).taskDescription(),
-      /* This evaluation's own constraints (operation included), which may
-       * differ from the owner's (a test compile forced to `build`). */
+      ...described,
       constraints: this.context.getConstraints(),
       label: this.label,
+      ...(named === undefined ? {} : { subtargetNames: [named, ...(described.subtargetNames ?? [])] }),
     };
   }
 }
@@ -1190,7 +1331,7 @@ export class ScopedTargetContext extends DeclaredTargetContext {
       /** Get the state `rule` keeps for the block's target `name` in the configuration of `constraints`, however looked up there. */
       ruleState<T>(name: string, constraints: Constraints, rule: object, make: () => T): T;
       /** Resolve the block's target `name` where it is built in the configuration of `constraints`, and @return it resolved. */
-      resolvedTarget(name: string, constraints: Constraints, stack?: IDependencyStack): Computable<ResolvedTarget>;
+      resolvedTarget(name: string, constraints: Constraints, stack?: IDependencyStack): Computable<ResolvedNode>;
     }
   ) {
     super(target, targetDef, context, stack);
@@ -1200,7 +1341,7 @@ export class ScopedTargetContext extends DeclaredTargetContext {
     return this.scope.ruleState(this.declaredName, this.context.getConstraints(), rule, make);
   }
 
-  public resolvedSelf(): Computable<ResolvedTarget> {
+  public resolvedSelf(): Computable<ResolvedNode> {
     return this.scope.resolvedTarget(this.declaredName, this.context.getConstraints(), this.stack);
   }
 
@@ -1260,7 +1401,7 @@ export function enclosingRules(context: TargetContext): RuleBlockDefinition[] {
     if (at instanceof ScopedTargetContext) {
       rules.push(at.scope.rule);
       at = at.scope.matched;
-    } else if (at instanceof AnonymousTargetContext) {
+    } else if (at instanceof SyntheticTargetContext) {
       at = at.creator;
     } else {
       at = undefined;
@@ -1269,12 +1410,12 @@ export function enclosingRules(context: TargetContext): RuleBlockDefinition[] {
   return rules;
 }
 
-/** The context of a repository a namespace holds as a member (see {@link TargetContext.makeRepository}): an anonymous target's, named under the namespace. */
-export class MemberTargetContext extends AnonymousTargetContext {
+/** The context of a repository a namespace holds as a member (see {@link TargetContext.makeRepository}): a synthetic target's, named under the namespace. */
+export class MemberTargetContext extends SyntheticTargetContext {
   constructor(
     context: InternalBuildContext,
     targetDef: ITargetDefDecl,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     declared: DeclaredTargetContext,
     private readonly member: string,
     stack?: IDependencyStack,
@@ -1301,7 +1442,7 @@ function publishRefIn(
   written: string,
   name: Name
 ): RepositoryPublishRef | Computable<RepositoryPublishRef> {
-  const repository = sources.find((source): source is PartialRepositoryRef => source instanceof PartialRepositoryRef);
+  const repository = sources.find((source): source is IncompleteRef => source instanceof IncompleteRef);
   if (repository !== undefined) {
     return repository.getRepositoryPublishRef(rest, separator, written);
   }
@@ -1309,16 +1450,7 @@ function publishRefIn(
   if (namespace === undefined) {
     throw new FabrError(`'${name.toDisplayString()}' does not name a repository`);
   }
-  const literal = rest.getLiteralPrefix();
-  const end = literal.search(/[:/]/);
-  if (end <= 0) {
-    throw new FabrError(`'${name.toDisplayString()}' names a namespace, not an address in a repository to publish to`);
-  }
-  const first = literal.substring(0, end);
-  const next = literal[end] as ":" | "/";
-  return namespace
-    .get(first, separator)
-    .then(member => publishRefIn([member], rest.substring(end + 1), next, `${namespace.name}${separator}${first}`, name));
+  return namespace.getRepositoryPublishRef(rest, separator);
 }
 
 /** @return `names`, with those of the properties `targetDef` gives a default added. */
@@ -1360,4 +1492,22 @@ function collateBody(items: IMapItemDecl[], supplied: ISplicedEntry[][]): ITarge
     }
   }
   return { written, spliced };
+}
+
+/** @return the name `reference` was written as, without projection, rename or
+ * marker: its repository's written name, then its name within it. Undefined
+ * for a reference that carries no written repository name. */
+function writtenName(reference: Reference): string | undefined {
+  if (reference instanceof TargetRef) {
+    return reference.repositoryName === undefined ? undefined : `${reference.repositoryName}:${reference.name}`;
+  }
+  if (reference instanceof ResolvableRef && reference.repositoryName !== undefined) {
+    const identity = new ResolvableRef(reference.source, {
+      name: reference.name,
+      versionConstraint: reference.versionConstraint,
+      ...(reference.variant === undefined ? {} : { variant: reference.variant }),
+    });
+    return `${reference.repositoryName}:${identity.toString()}`;
+  }
+  return undefined;
 }

@@ -22,7 +22,7 @@ import { FabrError, toError } from "../core/Errors";
 import type { IFile } from "../core/FileSet";
 
 /**
- * Reading JSON that fabr did not write: a registry document, a package.json, a
+ * Reading JSON that fabr did not write: a repository's metadata, a package.json, a
  * report another tool wrote. Read each through a {@link JsonConverter}
  * (`toJsonObject` where nothing more is needed, a domain converter such as
  * `toTestReport` where the document becomes a domain value), never with

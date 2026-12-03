@@ -22,18 +22,14 @@ import { Computable } from "../core/Computable";
 import type { BuildAction } from "../core/BuildAction";
 import { FileSource } from "../core/FileSet";
 import { SecureString } from "../core/SecureString";
-import { Name } from "../core/Name";
-import { Repository } from "../core/Repository";
-import type { Namespace } from "../core/NamespaceRef";
+import type { Namespace } from "../core/Namespace";
 import type { IBuildFileContents, IPropertyDecl, IRuleBlock, IRuleDecl, ITargetDecl } from "../model/AST";
-import type { IPropertyEntry } from "../model/Namespace";
+import type { IPropertyEntry } from "../model/DeclaredNamespace";
 import type { FileSet } from "../core/FileSet";
 import {
-  CommandValue,
   MaterializedRequirements,
   NoRequirements,
   ResolutionSpec,
-  PropertyMap,
   RequiredSources,
   ResolvedRequirements,
   TargetContext,
@@ -48,18 +44,6 @@ export enum PropertyType {
   OutputFileSet,
   Rewrite,
 }
-
-/**
- * One input of a sub-target ({@link TargetContext.subTarget}), a value of one
- * of its type's properties, read by its rule through the same accessors a
- * declared target's properties are. It may be any source a property holds,
- * a `Flag` included (read back with `getFlags`). The inputs are not themselves
- * cache-key material: only the actions the sub-target's rule yields are keyed.
- */
-export type SubTargetInput =
-  string | string[] | SecureString | SecureString[] | Name | Name[] | FileSource | FileSource[] | PropertyMap | CommandValue;
-/** A sub-target's inputs, by property name. */
-export type SubTargetInputs = Record<string, SubTargetInput>;
 
 /**
  * The result of a rule's `evaluate`, one of:
@@ -80,11 +64,9 @@ export type RuleResult = FileSource | FileSource[] | BuildAction;
  * Make what a declaration of a repository type names, from the declaration's
  * `context` (its properties, read in its configuration). Called when the
  * declaration's name is first looked up in a configuration, or when a namespace
- * makes a member of the type. It returns:
- * - a {@link Repository}, which vends references to what it holds;
- * - a {@link Namespace}, whose members it makes on demand (an AWS account);
- * - or a plain {@link FileSource}, for a declaration with nothing to resolve
- *   (a `fetch` table).
+ * makes a member of the type. It returns a {@link Namespace}: a repository,
+ * which answers its names with references, or a namespace whose members it
+ * makes on demand (an AWS account).
  *
  * `url` and `credential` are given only to a repository a namespace makes
  * ({@link TargetContext.makeRepository}), each where the namespace has one; a
@@ -98,7 +80,7 @@ export type RepositoryProvider = (
   url: SecureString | undefined,
   credential: Credential | undefined,
   requirements: ResolvedRequirements
-) => Computable<Repository | Namespace | FileSource>;
+) => Computable<Namespace>;
 
 /**
  * A rule: how to build targets of `type` where its guards match, with its

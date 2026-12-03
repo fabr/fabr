@@ -22,11 +22,10 @@ import { Computable } from "../core/Computable";
 import { FabrError, toError, VersionNotFoundError } from "../core/Errors";
 import { FileSet } from "../core/FileSet";
 import { PackageFileSet } from "../core/PackageFileSet";
-import { SourceRef } from "../core/Repository";
+import { SourceRef } from "../core/Namespace";
 import { TargetContext } from "../context/index";
 import { IContentPackage, PackageFormat } from "../resolver/PackageFormat";
-import { resolveBarePackage } from "../resolver/PackageResolver";
-import { RepositoryReader } from "../core/Repository";
+import { RepositoryReader } from "../core/RepositoryReader";
 
 /**
  * Make the {@link RepositoryReader} for a `repository_group` content route:
@@ -98,8 +97,6 @@ export function contentPackageMember<V, C>(
 
     /* The operation of the configuration the route was declared in. */
     operation: context.operation,
-
-    fetchFiles: (reference): Computable<FileSet> => Computable.resolve(undefined).then(() => resolveBarePackage(member, reference)),
 
     environmentKey: (): Computable<string> =>
       load().then(({ content }) => {

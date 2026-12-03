@@ -53,7 +53,7 @@ import {
   relativeKey,
 } from "../model/AST";
 import { BuildModel } from "../model/BuildModel";
-import { IPropertyEntry } from "../model/Namespace";
+import { IPropertyEntry } from "../model/DeclaredNamespace";
 import { FileSet } from "../core/FileSet";
 
 /** A span of a build file. */

@@ -807,7 +807,7 @@ export function describeTests(
   requirements: Unmaterialized<TestRequirements>
 ): Computable<RuleResult> {
   /* A target that names no tests has no test run to describe. */
-  if ((requirements.resolved.sources.get("tests") ?? []).length === 0) {
+  if (requirements.resolved.getSources("tests").length === 0) {
     return Computable.resolve(EMPTY_FILESET);
   }
   return requirements
@@ -1199,8 +1199,8 @@ function withStagedSources(compiled: FileSet, compileSrcs: FileSet): Computable<
  * compiled script of the compile but the tests, the setup script and what the
  * build derived from another file (a css module's shim), by its name in the
  * install, and of every package built in the project but those
- * made from a registry's package (a `patched` one, whose provenance holds the
- * registry's resolution), as the package's route and the script's path within
+ * made from a package a reader chose (a `patched` one, whose provenance holds the
+ * reader's resolution), as the package's route and the script's path within
  * it, which the step places under the layout it stages.
  */
 function measuredRun(

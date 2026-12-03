@@ -27,11 +27,13 @@ import {
   PublishableFileSet,
   PublishStatus,
   readZipMembers,
-  RepositoryCollection,
   RepositoryReader,
-  RepositoryRef,
+  ResolvableRef,
+  ResolvedNode,
   RepositoryWriter,
   TargetContext,
+  TargetRef,
+  TargetSource,
 } from "@fabr-build/core";
 import { MAVEN_FORMAT } from "./MavenProtocol";
 import { defaultKeyPath, KEY_VARIABLE, loadSigner, PASSPHRASE_VARIABLE, signerFor } from "./MavenSigning";
@@ -300,25 +302,17 @@ describe("classified members", () => {
       identity: "test",
       operation: "build",
       getRequirements: () => Computable.resolve([]),
-      fetchFiles: () => Computable.resolve(new FileSet(new Map())),
       fetch: () => Computable.reject(new Error("not fetched")),
     } as unknown as RepositoryReader<unknown, unknown>;
-    const edge = (name: string): { reference: RepositoryRef } => ({
-      reference: new RepositoryRef(reader, { name, versionConstraint: "1.0" }),
+    const edge = (name: string, usage?: "build" | "run"): { reference: ResolvableRef; usage?: "build" | "run" } => ({
+      reference: new ResolvableRef(reader, { name, versionConstraint: "1.0" }),
+      ...(usage === undefined ? {} : { usage }),
     });
-    const pkg = new PackageFileSet(
-      files({ "app.jar": "JAR" }),
-      "com.example/app",
-      "1.0.0",
-      [edge("com.example/lib"), edge("com.example/driver"), edge("com.example/annotations")],
-      undefined,
-      undefined,
-      undefined,
-      new Map([
-        ["com.example/driver", "run"],
-        ["com.example/annotations", "build"],
-      ])
-    );
+    const pkg = new PackageFileSet(files({ "app.jar": "JAR" }), "com.example/app", "1.0.0", [
+      edge("com.example/lib"),
+      edge("com.example/driver", "run"),
+      edge("com.example/annotations", "build"),
+    ]);
     const member = await packageMavenMember({ destination: ref(), content: pkg }, new Map(), new Set(), [ref()]);
     const pom = await (await member.get("com/example/app/1.0.0/app-1.0.0.pom"))!.readString();
     expect(pom).to.contain("<artifactId>driver</artifactId>\n      <version>1.0</version>\n      <scope>runtime</scope>\n");
@@ -326,12 +320,22 @@ describe("classified members", () => {
     expect(pom).to.contain("<artifactId>lib</artifactId>\n      <version>1.0</version>\n    </dependency>");
   });
 
-  it("record a dependency a catalog states as the requirement the catalog declares for it", async () => {
-    const catalog = {
-      declaredRequirement: () => Computable.resolve({ name: "com.example/lib", versionConstraint: "2.0" }),
-    } as unknown as RepositoryCollection;
+  it("record a dependency on a version a resolution chose as the reference it was chosen for declares", async () => {
+    const reader = { format: MAVEN_FORMAT } as unknown as RepositoryReader<unknown, unknown>;
+    const entry = new ResolvableRef(reader, { name: "com.example/lib", versionConstraint: "2.0" });
+    const node = new ResolvedNode(
+      {
+        key: "lib",
+        selection: new ResolvableRef(reader, { name: "com.example/lib", versionConstraint: "[2.0.1]" }),
+        resolution: { getRootReference: () => entry } as unknown as NonNullable<ResolvedNode["content"]["resolution"]>,
+        files: () => Computable.reject(new Error("not fetched")),
+      },
+      "com.example/lib",
+      "2.0.1"
+    );
+    const catalog: TargetSource = { resolvedTarget: () => Computable.resolve(node) };
     const pkg = new PackageFileSet(files({ "app.jar": "JAR" }), "com.example/app", "1.0.0", [
-      { reference: new RepositoryRef(catalog, { name: "com.example/lib", versionConstraint: undefined }) },
+      { reference: new TargetRef(catalog, "com.example/lib") },
     ]);
     const member = await packageMavenMember({ destination: ref(), content: pkg }, new Map(), new Set(), [ref()]);
     const pom = await (await member.get("com/example/app/1.0.0/app-1.0.0.pom"))!.readString();

@@ -48,7 +48,7 @@ export interface IndexedReading {
 /**
  * A FileSource over a directory on disk whose files' hashes are kept in an
  * index: a stat cache whose rows pair a file's hash with the stat it was read
- * under, persisted in the cache's projects registry. A file whose stat matches
+ * under, persisted under the cache's `projects/` directory. A file whose stat matches
  * its row exactly, once two reads agreed, is served from the row with no read
  * and no hash. Builds are identical with the index present, absent or damaged.
  */

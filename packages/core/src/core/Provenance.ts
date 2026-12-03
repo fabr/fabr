@@ -350,7 +350,7 @@ export function namingDigest(kind: string, own: string, below: string): string {
 /**
  * The kind of step a content's provenance carries where a reference names the
  * content whole: each file's source path is `<sourcePath>:<its name>`, where
- * nothing beneath names it otherwise. A registry's package carries one, naming
+ * nothing beneath names it otherwise. A reader's package carries one, naming
  * the package as `@npm:react:18.2.0` names it.
  */
 export const SOURCE_PATH_PROVENANCE = "source-path";

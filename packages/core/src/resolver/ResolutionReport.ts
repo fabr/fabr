@@ -21,8 +21,8 @@
  * The errors for a failed or refused resolution, and the repairs they
  * suggest, for any ecosystem. A repository supplies how a reference is written
  * in its grammar ({@link RefRenderer}, so a suggestion can be pasted) and how
- * to reach its registry ({@link SuggestSources}). A sanction, throughout, is a
- * `?` reference naming a version allowed to ship.
+ * to ask its reader for versions and resolutions ({@link SuggestSources}). A
+ * sanction, throughout, is a `?` reference naming a version allowed to ship.
  */
 
 import { Computable } from "../core/Computable";
@@ -70,7 +70,7 @@ function identityOf<V>(selections: readonly Selected<V>[], name: string): Packag
 export type ResolvedTree<V> = Pick<MVSResolution<V>, "selections" | "violations" | "requirements">;
 
 /** The repository's side of the suggestions: its version domain, how it
- * writes a reference, the registry's published versions of a package, and a
+ * writes a reference, the reader's published versions of a package, and a
  * memoized resolve. `resolve` rejects with {@link ResolutionWalkError} where
  * the walk reports errors, and reports nothing of its own; it is always given
  * roots in canonical (`requirementKey`-sorted) order, so a memo may key on
@@ -323,7 +323,7 @@ export function unrepairableError<V>(root: string, violations: Violation<V>[], g
 }
 
 /** Find the latest published version of `pkg` that the domain counts as
- * stable, or undefined where there is none or the registry fails to answer. */
+ * stable, or undefined where there is none or the reader fails to answer. */
 function latestStable<V, C>(sources: SuggestSources<V, C>, pkg: PackageIdentity): Computable<V | undefined> {
   const { domain } = sources;
   return sources.availableVersions(pkg).then(
@@ -388,7 +388,7 @@ export function sanctionHelp(entries: string[]): string[] {
  * references to the versions shipped that `written` does not already name (a
  * package with no forks gets none). The pins are checked by resolving
  * `demanded` with them added; where that resolution leaves a violation or
- * fails, every package gets its sanction line instead. A registry failure
+ * fails, every package gets its sanction line instead. A reader failure
  * while looking for a pin leaves that package without one.
  */
 export function suggestSanctions<V, C>(

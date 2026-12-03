@@ -251,7 +251,7 @@ interface ICoverageTools {
 function coverageTools(context: TargetContext): Computable<ICoverageTools> {
   const analysis = context
     .getGlobalFileProperty("JACOCO", BUILD_OVERRIDE)
-    .then(found => context.materializeSources(found, PERMISSIVE_RESOLUTION, "run"))
+    .then(found => context.materializeSources(found, PERMISSIVE_RESOLUTION))
     .then(found => classpathOf(found.filter((source): source is FileSet => source instanceof FileSet)));
   return Computable.forAll([singleJar(context, "JACOCO_AGENT"), analysis], (agent, jars) => ({ agent, analysis: jars }));
 }

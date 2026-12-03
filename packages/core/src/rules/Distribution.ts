@@ -23,9 +23,10 @@ import { FabrError } from "../core/Errors";
 import { CANONICAL, FileSet, IFile } from "../core/FileSet";
 import { Name } from "../core/Name";
 import { PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
+import { IncompleteRef } from "../core/IncompleteRef";
 import { Reference } from "../core/Reference";
-import { Repository, RepositoryLookup, RepositoryPublishRef, RepositoryRef } from "../core/Repository";
+import { Namespace } from "../core/Namespace";
+import { TargetRef, TargetSource } from "../core/TargetRef";
 import { RunnableFileSet } from "../core/RunnableFileSet";
 import { SymlinkFile } from "../core/SymlinkFile";
 import { TargetContext } from "../context/index";
@@ -55,7 +56,7 @@ const EXE = ".exe";
  * where each release's archive is, each for the target platform as a triple
  * (`TARGET`), which it names in its own vocabulary as it needs to.
  */
-export abstract class Distribution<V, C> implements Repository, RepositoryLookup {
+export abstract class Distribution<V, C> implements Namespace, TargetSource {
   /** The package every release is (`node`). */
   protected abstract readonly packageName: string;
   /** What a release is called in messages (`Node.js`). */
@@ -106,9 +107,10 @@ export abstract class Distribution<V, C> implements Repository, RepositoryLookup
     return new FabrError(`${this.title} releases are not available for '${target}'`).withHelp(this.unavailableHelp);
   }
 
-  /** Vend the reference to the release `name` names (`24.22.1`, `22`), with
-   *  any projection after it, or the namespace of every release. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  /** Look `name` up: a release (`24.22.1`, `22`) as a target of this
+   *  repository, with any projection after it, or, for an empty name, an
+   *  {@link IncompleteRef} naming every release. Throws on an override marker. */
+  public lookup(name: Name): TargetRef | IncompleteRef {
     if (name.getMarker() !== undefined) {
       throw new FabrError(
         `'${name.toDisplayString()}' names a ${this.title} release, which is looked up, not resolved, so an override marker means nothing on it`
@@ -116,28 +118,26 @@ export abstract class Distribution<V, C> implements Repository, RepositoryLookup
     }
     const written = name.toBaseString();
     if (written === "") {
-      return new PartialRepositoryRef(this, "");
+      return new IncompleteRef(this, "");
     }
     const colon = written.indexOf(":");
     const slash = written.indexOf("/");
     const boundary = colon === -1 ? slash : slash === -1 ? colon : Math.min(colon, slash);
     if (boundary === -1) {
-      return new RepositoryRef(this, {
-        name: this.packageName,
-        versionConstraint: written,
-        renameTo: name.getRenameTo()?.toUnmaskedString(),
-      });
+      const renameTo = name.getRenameTo()?.toUnmaskedString();
+      return renameTo === undefined ? this.releaseRef(written) : this.releaseRef(written).withRenameTo(renameTo);
     }
     const version = written.substring(0, boundary);
     if (version.endsWith("?") || version.endsWith("!")) {
       throw markerOnProjection(name);
     }
     const prefix = written[boundary] === "/" ? version + "/" : "";
-    return new RepositoryRef(this, { name: this.packageName, versionConstraint: version }).find(name.substring(boundary + 1), prefix);
+    return this.releaseRef(version).find(name.substring(boundary + 1), prefix);
   }
 
-  public getRepositoryPublishRef(): RepositoryPublishRef {
-    throw new FabrError(`${this.name} cannot be published to`);
+  /** @return the reference to the release `version` names, an exact version or a range. */
+  private releaseRef(version: string): TargetRef {
+    return new TargetRef(this, version);
   }
 
   /** List the releases published for the target platform, newest first. */
@@ -152,24 +152,30 @@ export abstract class Distribution<V, C> implements Repository, RepositoryLookup
               .sort((a, b) => this.domain.compare(b, a))
               .map((version): [string, Reference] => {
                 const text = this.domain.versionToString(version);
-                return [text, new RepositoryRef(this, { name: this.packageName, versionConstraint: text })];
+                return [text, this.releaseRef(text)];
               })
           )
       );
   }
 
   /**
-   * Resolve `reference` to the node of the release it names for the target
-   * platform: a package named {@link packageName} at the version selected,
-   * fetched only when its files are wanted. Under `run` its files are the
-   * release as a program.
+   * Get the node of the release the target `name` names for the target
+   * platform, selected the first time it is asked for: a package named
+   * {@link packageName} at the version selected, fetched only when its files
+   * are wanted. Under `run` its files are the release as a program
+   * ({@link underOperation}).
    */
-  public resolve(reference: RepositoryRef): Computable<ResolvedNode> {
-    return this.context.getGlobalString(TARGET).then(written => {
-      const target = written.toUnmaskedString();
-      return this.select(reference.versionConstraint, target).then(selected => {
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.context.resolvedTarget(`${this.context.name}:${name}`, () => this.release(name));
+  }
+
+  /** Make the node of the release `written` names (see {@link resolvedTarget}). */
+  private release(written: string): Computable<ResolvedNode> {
+    return this.context.getGlobalString(TARGET).then(target => {
+      const platform = target.toUnmaskedString();
+      return this.select(written, platform).then(selected => {
         const version = this.domain.versionToString(selected);
-        return this.archive(version, target).then(source => {
+        return this.archive(version, platform).then(source => {
           const key = source.url.toUnmaskedString();
           const release = (): Computable<FileSet> =>
             fetchArchive(this.context, {
@@ -180,33 +186,38 @@ export abstract class Distribution<V, C> implements Repository, RepositoryLookup
               keep: stripArchiveRoot,
             });
           const pkg = (): Computable<PackageFileSet> => release().then(files => new PackageFileSet(files, this.packageName, version));
-          const content =
-            this.context.operation === "run"
-              ? { key: `runnable ${key}`, plain: true as const, files: () => pkg().then(held => this.makeRunnable(held)) }
-              : { key, files: pkg };
-          return new ResolvedNode(content, this.packageName, version);
+          return this.underOperation(new ResolvedNode({ key, files: pkg }, this.packageName, version));
         });
       });
     });
   }
 
+  /** Resolve what the release `node` is under this instance's operation: under `run`, the
+   *  release as a program; under any other, itself. */
+  private underOperation(node: ResolvedNode): Computable<ResolvedNode> {
+    if (this.context.operation !== "run") {
+      return Computable.resolve(node);
+    }
+    const files = (): Computable<RunnableFileSet> => node.content.files().then(held => this.makeRunnable(held as PackageFileSet));
+    return Computable.resolve(
+      new ResolvedNode({ key: `runnable ${node.content.key}`, plain: true, files }, node.packageName, node.version)
+    );
+  }
+
   /** Make a release runnable (see {@link releaseRunnable}). */
-  public makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
+  protected makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
     return Computable.resolve(releaseRunnable(pkg, this.binDirectories));
   }
 
   /** Select the version `written` names: itself where it is exact, else the
    *  one {@link selectFrom} selects, re-reading a held list that has none. */
-  private select(written: string | undefined, target: string): Computable<V> {
+  private select(written: string, target: string): Computable<V> {
     let constraint: C;
     try {
-      if (written === undefined) {
-        throw new FabrError("no version");
-      }
       constraint = this.domain.parseConstraint(written);
     } catch {
       return Computable.reject(
-        new FabrError(`'${written ?? ""}' is not a ${this.title} version or range`).withHelp(
+        new FabrError(`'${written}' is not a ${this.title} version or range`).withHelp(
           `\`fabr ls ${this.name}\` lists the releases published for the target platform`
         )
       );

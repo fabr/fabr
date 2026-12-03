@@ -30,13 +30,13 @@ import {
   BuildResult,
   Computable,
   Dependency,
-  dependencyName,
   DescribedPackage,
   FabrError,
   FileSet,
   fileSetInput,
   Flag,
   IBuildActionDefinition,
+  MetadataMap,
   IFile,
   isWords,
   ITaskReport,
@@ -48,7 +48,6 @@ import {
   PropertyMap,
   readZipMember,
   readZipMembers,
-  ResolutionContext,
   RunnableArgument,
   RunnableFileSet,
   secure,
@@ -106,7 +105,7 @@ function closureOf(packages: readonly PackageFileSet[], throughProvided = true):
       seen.add(next);
       ordered.push(next);
       const pkg = next;
-      const follows = (dep: Dependency<PackageFileSet>): boolean => throughProvided || !pkg.provided.has(dependencyName(dep));
+      const follows = (dep: Dependency<PackageFileSet>): boolean => throughProvided || dep.provided === undefined;
       queue.push(...pkg.dependencies.flatMap(dep => (dep.package !== undefined && follows(dep) ? [dep.package] : [])));
     }
   }
@@ -167,7 +166,7 @@ export function installationOf(deps: readonly FileSet[], provided: readonly File
 export function processorsOf(context: TargetContext): Computable<FileSet[]> {
   return context
     .getFileProperty("processors", BUILD_OVERRIDE)
-    .then(sources => context.materializeSources(sources, PERMISSIVE_RESOLUTION, "run"))
+    .then(sources => context.materializeSources(sources, PERMISSIVE_RESOLUTION))
     .then(materialized => materialized.filter((source): source is FileSet => source instanceof FileSet));
 }
 
@@ -403,7 +402,7 @@ interface Placement {
  * modules go on the module path, the rest on the launcher's classpath.
  */
 export function makeJarRunnable(
-  context: ResolutionContext,
+  context: Pick<TargetContext, "launchedBy">,
   deps: readonly FileSet[],
   mainClass: string,
   { classes, args = [], jvmArgs = [], agents = [] }: JavaProgramOptions = {}
@@ -497,4 +496,62 @@ export const JAR_ACTION: IBuildActionDefinition = { id: "java:jar", version: 5, 
 /** Make the action writing `files` as the jar `name`. */
 export function createJarAction(files: FileSet, name: string): BuildAction {
   return new BuildAction(JAR_ACTION, { files }, { name });
+}
+
+/** The edges to the packages among the requirements a Maven package passes on. */
+export interface PackageEdges {
+  dependencies: ReadonlyArray<Dependency<PackageFileSet>>;
+  provided: ReadonlyArray<Dependency<PackageFileSet>>;
+  optional_provided: ReadonlyArray<Dependency<PackageFileSet>>;
+  compile: ReadonlyArray<Dependency<PackageFileSet>>;
+  runtime: ReadonlyArray<Dependency<PackageFileSet>>;
+}
+
+/**
+ * Make the target's package: `files`, named as the target, at `version`,
+ * depending on every package in `edges`, the provided ones marked `expected`
+ * or `optional`, the `runtime` and `compile` ones passed on for the `run` and
+ * `build` usage alone, with `metadata` where given.
+ */
+export function packageWithEdges(
+  context: TargetContext,
+  files: FileSet,
+  version: string | undefined,
+  edges: PackageEdges,
+  metadata?: MetadataMap
+): PackageFileSet {
+  return new PackageFileSet(
+    files,
+    context.name,
+    version,
+    [
+      ...edges.dependencies,
+      ...edges.provided.map((dep): Dependency<PackageFileSet> => ({ ...dep, provided: "expected" })),
+      ...edges.optional_provided.map((dep): Dependency<PackageFileSet> => ({ ...dep, provided: "optional" })),
+      ...edges.runtime.map((dep): Dependency<PackageFileSet> => ({ ...dep, usage: "run" })),
+      ...edges.compile.map((dep): Dependency<PackageFileSet> => ({ ...dep, usage: "build" })),
+    ],
+    undefined,
+    metadata
+  );
+}
+
+/**
+ * Make the program the package `pkg` is: its jar started at the `Main-Class`
+ * its manifest names, with every package it requires on the classpath.
+ * Rejects where it has no jar or its manifest names no `Main-Class`.
+ */
+export function manifestProgram(context: Pick<TargetContext, "launchedBy">, pkg: PackageFileSet): Computable<RunnableFileSet> {
+  return jarMainClass(pkg).then(mainClass => {
+    const name = pkg.packageName;
+    if (![...pkg].some(([file]) => file.endsWith(".jar"))) {
+      throw new FabrError(`${name} cannot be run: it publishes no jar`);
+    }
+    if (mainClass === undefined) {
+      throw new FabrError(`${name} cannot be run: its jar's manifest names no Main-Class`).withHelp(
+        "declare a jar_package with a `main_class`, and this package among its deps"
+      );
+    }
+    return makeJarRunnable(context, [pkg], mainClass);
+  });
 }

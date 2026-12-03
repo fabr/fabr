@@ -36,7 +36,7 @@ import {
   PropertyType,
   declName,
 } from "./AST";
-import { IPrefixMatch, IPropertyEntry, Namespace } from "./Namespace";
+import { IPrefixMatch, IPropertyEntry, DeclaredNamespace } from "./DeclaredNamespace";
 import { BuildModel } from "./BuildModel";
 import { NamespaceBuilder } from "./NamespaceBuilder";
 import { BuildContext } from "../context/index";
@@ -260,7 +260,7 @@ function declaredImplementation(decl: IRepositoryDecl, load: LoadImplementation)
 export class ModelBuilder implements BuildModel {
   /** What the files added so far declare, collated; {@link root} reads it. */
   private readonly builder: NamespaceBuilder;
-  private readonly root: Namespace;
+  private readonly root: DeclaredNamespace;
   private configs: BuildContextImpl[] = [];
   /**
    * The rules and repository providers available to this model: those core's
@@ -625,7 +625,7 @@ export class ModelBuilder implements BuildModel {
     return this.root.getDecl(name);
   }
 
-  public getPrivateScope(file: string): Namespace | undefined {
+  public getPrivateScope(file: string): DeclaredNamespace | undefined {
     return this.builder.getScope(file);
   }
 

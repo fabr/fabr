@@ -37,7 +37,9 @@ const PROJECT =
   "DEPS_ALL = deps_lib deps_helper;\n" +
   "targetdef deps_bundle_type { deps = PACKAGES; }\n" +
   "rule deps_bundle_type b = inst { js_installation inst { deps = b.deps deps_helper; } }\n" +
-  "deps_bundle_type deps_bundle { deps = deps_lib; }\n";
+  "deps_bundle_type deps_bundle { deps = deps_lib; }\n" +
+  "npm_package deps_vendored { srcs = vendored:**; deps = deps_base; }\n" +
+  "js_package deps_onvendored { srcs = onvendored:**; deps = deps_vendored; }\n";
 const FILES = {
   ...STUB_TSC,
   /* Type-free "TypeScript": the stub tsc copies it to .js verbatim. */
@@ -48,6 +50,10 @@ const FILES = {
   "app/index.test.ts": 'it("deps e2e", () => {});\n',
   "tool/main.ts": 'process.stdout.write("deps e2e tool\\n");\n',
   "viacat/index.ts": 'exports.viacat = "deps e2e viacat";\n',
+  /* Its manifest lists a requirement its target does not write: the package requires what `deps` writes. */
+  "vendored/package.json": JSON.stringify({ name: "vendored", version: "1.0.0", dependencies: { "deps-unread": "^9.0.0" } }),
+  "vendored/index.js": 'exports.vendored = "deps e2e vendored";\n',
+  "onvendored/index.ts": 'exports.onvendored = "deps e2e onvendored";\n',
 };
 
 function deps(...names: string[]): { stdout: string; stderr: string; status: number } {
@@ -71,6 +77,14 @@ describe("e2e: fabr deps", () => {
       ].join("\n")
     );
     expect(result.stderr, "nothing is compiled, the packages it depends on included").to.not.contain("Compiling");
+  });
+
+  it("shows a package made from its files as requiring what is written for it, not what its manifest says", () => {
+    const result = deps("deps_onvendored");
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout).to.equal(
+      ["deps_onvendored", "deps", "└── deps_vendored<JS_TARGET=es2020>", "    └── deps_base<JS_TARGET=es2020>", ""].join("\n")
+    );
   });
 
   it("asks under the configuration a name requires", () => {

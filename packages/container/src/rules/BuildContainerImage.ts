@@ -33,15 +33,11 @@ import {
   IBuildActionDefinition,
   IFile,
   IOutputHandle,
-  isRepositoryCollection,
-  isRepositoryReader,
   ITaskReport,
   MemoryFile,
   Property,
   PropertyMap,
-  Repository,
-  RepositoryLookup,
-  RepositoryRef,
+  Namespace,
   ResolvedNode,
   RunnableFileSet,
   secure,
@@ -54,6 +50,7 @@ import {
   Unbuilt,
   variableEntry,
   writeTar,
+  isBuild,
 } from "@fabr-build/core";
 import { IImageSettings, imageConfig, stringEntries, unmaskedWords } from "../ImageConfig";
 import { ImageFileSet, ImageLibc, imageOfRecords, layerRecordDir, libcOf, RECORD_CONFIG } from "../ImageFileSet";
@@ -183,7 +180,7 @@ function engineProgram(target: string, engine: RunnableFileSet): FileSet {
 }
 
 /** @return the image `bases` holds, or undefined where it holds none; anything else is an error. */
-function soleImage(target: string, bases: ReadonlyArray<FileSource | Repository | FileSet>): ImageFileSet | undefined {
+function soleImage(target: string, bases: ReadonlyArray<FileSource | Namespace | FileSet>): ImageFileSet | undefined {
   if (bases.length === 0) {
     return undefined;
   }
@@ -212,15 +209,13 @@ function baseLibc(target: string, sources: SourceRef[]): Computable<ImageLibc | 
       ? Computable.reject(new FabrError(`${target}'s base must be one image`))
       : source instanceof TargetRef
         ? source.nodes()
-        : source instanceof RepositoryRef && !isRepositoryReader(source.source) && !isRepositoryCollection(source.source)
-          ? (source.source as RepositoryLookup).resolve(source).then(node => [node])
-          : Computable.resolve([source]);
+        : Computable.resolve([source]);
   return nodes.then(([node]) => libcAlong(node));
 }
 
 /** Follow `node`'s chain of bases to the first that is not built in the project, and read its C library. */
 function libcAlong(node: SourceRef | Unbuilt | undefined): Computable<ImageLibc | undefined> {
-  if (node instanceof ResolvedNode && node.content.builds !== undefined) {
+  if (isBuild(node)) {
     return libcAlong(node.packages[0]);
   }
   const files = node instanceof ResolvedNode ? node.content.files() : Computable.resolve(node);

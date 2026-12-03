@@ -21,9 +21,7 @@ import { Computable } from "../core/Computable";
 import { FileSet } from "../core/FileSet";
 import { IProjection } from "../core/Reference";
 import { Name } from "../core/Name";
-import { PackageFileSet } from "../core/PackageFileSet";
-import { RunnableFileSet } from "../core/RunnableFileSet";
-import { Requirement, ResolutionContext, VersionDomain } from "./Types";
+import { Requirement, VersionDomain } from "./Types";
 
 /** A package as the manifest in its content declares it
  * ({@link PackageFormat.readContentPackage}). */
@@ -37,10 +35,10 @@ export interface IContentPackage<V> {
 
 /**
  * One package ecosystem's versions ({@link VersionDomain}), and how its
- * references, publish coordinates and manifests read and its packages launch.
+ * references, publish coordinates and manifests read.
  *
- * Make one stateless instance per ecosystem and share it among every registry
- * of the ecosystem: a `repository_group` admits two registries only where
+ * Make one stateless instance per ecosystem and share it among every reader
+ * of the ecosystem: a `repository_group` admits two readers only where
  * their formats are the same object.
  */
 export interface PackageFormat<V, C> extends VersionDomain<V, C> {
@@ -64,16 +62,11 @@ export interface PackageFormat<V, C> extends VersionDomain<V, C> {
    * Throws or rejects where there is no usable manifest; the caller
    * attributes the error to what declared the content. */
   readContentPackage(files: FileSet): Computable<IContentPackage<V>>;
-  /** Make a resolved package runnable with the dependencies it carries,
-   * resolving nothing again (npm: its bins, over a `node_modules` tree).
-   * `context` is the consumer's, whose configuration names the tools a launch
-   * needs (npm: `NODE`). */
-  makeRunnable(pkg: PackageFileSet, context: ResolutionContext): Computable<RunnableFileSet>;
   /**
    * Get the package URL (purl) of the package `name` at `version`, as
    * advisory databases name it (`pkg:npm/%40scope/name@1.2.3`,
-   * `pkg:maven/group/artifact@1.2.3`). Absent where the ecosystem has no
-   * purl type.
+   * `pkg:maven/group/artifact@1.2.3`), or of its variant `variant` (see
+   * {@link Requirement.variant}). Absent where the ecosystem has no purl type.
    */
-  purl?(name: string, version: string): string;
+  purl?(name: string, version: string, variant?: string): string;
 }

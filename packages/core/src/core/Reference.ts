@@ -21,6 +21,8 @@ import { Computable } from "./Computable";
 import { FabrError, RequirementResolutionError, toError } from "./Errors";
 import type { Name } from "./Name";
 import type { IProvenanceStep } from "./Provenance";
+import type { IncompleteRef } from "./IncompleteRef";
+import type { NamespaceRef } from "./NamespaceRef";
 
 /**
  * One projection written on a reference: the pattern matched against the
@@ -31,6 +33,9 @@ import type { IProvenanceStep } from "./Provenance";
 export interface IProjection {
   pattern: Name;
   prefix: string;
+  /** The {@link Miss} that makes the error where the projection selects
+   * nothing and that is an error. Set only on a reference's own projections. */
+  miss?: Miss;
 }
 
 /**
@@ -63,16 +68,13 @@ export function jointMiss(miss: Miss): () => Miss {
 /** What a {@link Reference} is made of, beside what it names. */
 export interface ReferenceFields {
   readonly projections: ReadonlyArray<IProjection>;
-  /** For each of `projections`, the error where it selects nothing and that
-   * is an error. */
-  readonly misses: ReadonlyArray<Miss | undefined>;
   readonly renameTo?: string;
   readonly steps: ReadonlyArray<IProvenanceStep>;
   readonly override?: "alternate" | "force";
 }
 
 /** The fields of a reference with nothing written on it beside what it names. */
-export const NO_REFERENCE_FIELDS: ReferenceFields = { projections: [], misses: [], steps: [] };
+export const NO_REFERENCE_FIELDS: ReferenceFields = { projections: [], steps: [] };
 
 /**
  * A name looked up and not yet resolved: what a written reference finds,
@@ -91,8 +93,13 @@ export abstract class Reference {
   /** The name of what this reference names: a package, or a target. */
   public abstract readonly name: string;
 
-  /** Whether what answers this reference must be a package. */
-  public abstract readonly requiresPackage: boolean;
+  /** @return true if this names a namespace, which holds no package and no
+   * files (a {@link NamespaceRef}, or an {@link IncompleteRef}: a name in a
+   * repository that is not yet a complete reference), otherwise false. A
+   * consumer of content refuses it; a listing lists its children. */
+  public namesNamespace(): this is IncompleteRef | NamespaceRef {
+    return false;
+  }
 
   /** The name what this reference names is required as: the rename
    * written on it, or its own. */
@@ -106,12 +113,6 @@ export abstract class Reference {
   /** The projections written on this reference, in order. */
   public get projections(): ReadonlyArray<IProjection> {
     return this.fields.projections;
-  }
-
-  /** For each of {@link projections}, the error where it selects nothing and
-   * that is an error. */
-  public get misses(): ReadonlyArray<Miss | undefined> {
-    return this.fields.misses;
   }
 
   /** The name what this reference names is delivered under, where it was
@@ -135,12 +136,22 @@ export abstract class Reference {
    * resolves to, named as `prefix` says. `miss` is the error where it selects
    * nothing and that is an error. */
   public find(name: Name, prefix = "", miss?: Miss): this {
-    return this.copy({ projections: [...this.projections, { pattern: name, prefix }], misses: [...this.misses, miss] });
+    return this.copy({ projections: [...this.projections, { pattern: name, prefix, ...(miss === undefined ? {} : { miss }) }] });
   }
 
   /** Get this reference with another provenance step (innermost first). */
   public withStep(step: IProvenanceStep): this {
     return this.copy({ steps: [...this.steps, step] });
+  }
+
+  /**
+   * Get this reference carrying `repositoryName` as the written name of the
+   * repository it was reached through (display only), for a kind of reference
+   * that carries one; where `replacing` is false, only where it has none yet.
+   * Here, this reference itself: a reference of this kind carries none.
+   */
+  public withRepositoryName(_repositoryName: string, _replacing = true): this {
+    return this;
   }
 
   /** Get this reference with what it names delivered under `renameTo`. */

@@ -107,6 +107,26 @@ describe("e2e: driver CLI", () => {
     expect(cat.stderr).to.contain("'@fabr-home:@fabr-build' is not a complete reference, so it names no package or files");
   });
 
+  it("reports a repository's target that fails at the reference that names it", () => {
+    /* A target of a repository has no declaration of its own: its failure is
+     * the written reference's, located there with the property requiring it. */
+    const failing = {
+      ...project,
+      "PROJECT.fabr": "script s { entry = src/a.txt; deps = @host:fabr-no-such-program @fabr-home:@fabr-build/no-such; }\n",
+    };
+    const result = runFabr(failing, ["ls", "s"]);
+    expect(result.status).to.equal(1);
+    expect(result.stderr).to.contain("Unable to find 'fabr-no-such-program' in PATH - required by s deps");
+    expect(result.stderr).to.contain("PROJECT.fabr:1:38");
+    expect(result.stderr).to.contain("@fabr-build/no-such is not installed with fabr");
+    expect(result.stderr).not.to.contain("Failed to build s");
+  });
+
+  it("lists a host program in a list read for its files as its one link", () => {
+    const host = { ...project, "PROJECT.fabr": "script s { entry = src/a.txt; deps = @host:sh; }\n" };
+    expect(runFabr(host, ["ls", "s"]).stdout).to.equal("sh\nsrc/a.txt\n");
+  });
+
   it("prefers a declared name over a same-named directory", () => {
     /* Same precedence as anywhere else: the target/property prefix is matched
      * first, and only a name that declares nothing reaches the filesystem. */

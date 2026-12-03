@@ -41,7 +41,7 @@ export default defineRule({
   requirements(context) {
     return {
       run: {
-        pkg: context.resolveSelfWithOverrides(BUILD_OVERRIDE),
+        pkg: context.getPackageSelf(BUILD_OVERRIDE, MAVEN_FORMAT),
         agents: context.getPackageProperty("agents", BUILD_OVERRIDE, MAVEN_FORMAT),
       },
     };

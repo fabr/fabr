@@ -50,7 +50,7 @@ export default defineRule({
   requirements(context: TargetContext): Computable<ResolutionSpec<TestRequirements>> {
     return Computable.forAll(
       [
-        packageBuildOverrides(context, "test_framework").then(overrides => context.resolveSelfWithOverrides(overrides)),
+        packageBuildOverrides(context, "test_framework").then(overrides => context.getPackageSelf(overrides, NPM_FORMAT)),
         context.getFileProperty("srcs", BUILD_OVERRIDE),
         context.getFileProperty("tests", BUILD_OVERRIDE),
         context.getPackageProperty("deps", BUILD_OVERRIDE, NPM_FORMAT),

@@ -20,20 +20,28 @@
 import SPDX_LICENSE_IDS from "spdx-license-ids/index.json";
 import SPDX_DEPRECATED_IDS from "spdx-license-ids/deprecated.json";
 import { Computable } from "./core/Computable";
-import { Package, ResolvedNode } from "./core/PackageFileSet";
-import { ILicense, IVersionMetadata } from "./core/Repository";
-import { ResolvedRequirements, ResolvedTarget } from "./context/index";
-import { madeFrom, nameEdges, namedPackages, ResolvedName, walkedEdges, WalkedEdge, walkReadingFiles } from "./Fabr";
-import { builtInProject } from "./model/Target";
-import { purlOf } from "./resolver/ResolutionProvenance";
+import { hasOwnRequirements, Package, ResolvedNode, isBuild } from "./core/PackageFileSet";
+import { ILicense, IVersionMetadata } from "./core/RepositoryReader";
+import { ResolvedRequirements } from "./context/index";
+import {
+  ChosenVersion,
+  chosenVersionOf,
+  getFixes,
+  nameEdges,
+  namedPackages,
+  ResolvedName,
+  walkedEdges,
+  WalkedEdge,
+  walkReadingFiles,
+} from "./Fabr";
 import { compareText } from "./support/Functional";
 import { ExpectedDigest } from "./support/Integrity";
 
 /*
  * The software bill of materials behind `fabr sbom`, as CycloneDX
  * (https://cyclonedx.org, version 1.6), without its rendering: a driver
- * resolves the name and passes it to {@link sbom}. Nothing is fetched or built
- * but each registry's version metadata.
+ * resolves the name and passes it to {@link sbom}. Nothing is built, and
+ * nothing fetched but each reader's version metadata.
  */
 
 /** A CycloneDX licence entry: one licence, or an SPDX licence expression. */
@@ -101,7 +109,7 @@ export function cycloneDxLicense({ text, url }: ILicense): ICycloneDxLicense {
   return { license: { ...(SPDX_IDS.has(text) ? { id: text } : { name: text }), ...(url === undefined ? {} : { url }) } };
 }
 
-/** The names CycloneDX gives the digest algorithms registries publish. */
+/** The names CycloneDX gives the digest algorithms repositories publish. */
 const HASH_ALGORITHMS = new Map([
   ["sha1", "SHA-1"],
   ["sha256", "SHA-256"],
@@ -133,32 +141,29 @@ export function cycloneDxNaming(purl: string): { group?: string; name: string } 
   return parts.length > 1 ? { group: parts.slice(0, -1).join("/"), name } : { name };
 }
 
-/** @return the bom-ref of `pkg` in the document: its purl, else its name and
- * version, a build's with its configuration where that is not the ambient
- * one. */
+/** @return the bom-ref of `pkg` in the document: its purl where it is a
+ * version a resolution chose and not a build, else its name and version, a
+ * build's with its configuration where that is not the ambient one. */
 function referenceOf(pkg: Package): string {
-  const purl = pkg.version === undefined || builtInProject(pkg.origin) ? undefined : purlOf(pkg.origin, pkg.packageName, pkg.version);
+  const built = isBuild(pkg);
+  const purl = built ? undefined : chosenVersionOf(pkg)?.purl;
   if (purl !== undefined) {
     return purl;
   }
-  const configuration =
-    pkg instanceof ResolvedNode && pkg.content.builds !== undefined && pkg.content.configuration
-      ? `<${pkg.content.configuration}>`
-      : "";
+  const configuration = isBuild(pkg) && pkg.content.configuration ? `<${pkg.content.configuration}>` : "";
   return `${pkg.packageName}${configuration}${pkg.version === undefined ? "" : `@${pkg.version}`}`;
 }
 
-/** Make the pedigree of a component made from the package `from` by a change
- * that fixes the advisories `fixes`. */
-function pedigreeOf(from: Package, fixes: ReadonlyArray<string>): NonNullable<ICycloneDxComponent["pedigree"]> {
-  const ref = referenceOf(from);
+/** Make the pedigree of a component built from the chosen version `from` by
+ * a change that fixes the advisories `fixes`. */
+function pedigreeOf(from: ChosenVersion, fixes: ReadonlyArray<string>): NonNullable<ICycloneDxComponent["pedigree"]> {
   /* Give the ancestor no bom-ref: the package may be a component of the
    * document too, and a bom-ref must be unique. */
   const ancestor: Omit<ICycloneDxComponent, "bom-ref"> = {
     type: "library",
-    ...(ref.startsWith("pkg:") ? cycloneDxNaming(ref) : { name: from.packageName }),
-    ...(from.version === undefined ? {} : { version: from.version }),
-    ...(ref.startsWith("pkg:") ? { purl: ref } : {}),
+    ...cycloneDxNaming(from.purl),
+    version: from.version,
+    purl: from.purl,
   };
   const patch: ICycloneDxPatch = {
     type: "unofficial",
@@ -184,20 +189,21 @@ function pedigreeOf(from: Package, fixes: ReadonlyArray<string>): NonNullable<IC
  * in the document depending on them.
  *
  * Every other package reached is listed once in `components`, sorted by its
- * `bom-ref`: its purl where it is a registry package, otherwise its name, a
- * build's configuration where it is not the ambient one, and its version
- * (`app<BUILD_TYPE=release>@1.0.0`).
+ * `bom-ref`: its purl where it is a version a reader chose, otherwise its
+ * name, a build's configuration where it is not the ambient one, and its
+ * version (`app<BUILD_TYPE=release>@1.0.0`).
  * Each is walked through what it passes on, and a target read for its files
  * (a program a `container_image` holds) through everything it requires.
- * A component carries the licences and digests its registry's version
- * metadata gives, and a target made from a registry package
- * ({@link madeFrom}) a `pedigree` naming that package and the advisories its
- * build fixes. `dependencies` gives each component's direct dependencies.
+ * A version a reader chose carries the licences and digests its reader's
+ * version metadata gives, and a target built from a version a resolution chose
+ * ({@link chosenVersionOf}) a `pedigree` naming that version and the
+ * advisories its build fixes. `dependencies` gives each component's direct
+ * dependencies.
  * The document has no timestamp or serial number; `tool.version` is the
  * version of fabr that wrote it.
  *
  * Throws a FabrError where a name resolves to nothing or to something that is
- * not a package; rejects where reading a registry's metadata fails.
+ * not a package; rejects where a reader fails to give its version metadata.
  */
 export function sbom(names: ReadonlyArray<ResolvedName>, tool: { version: string }): Computable<ICycloneDxBom> {
   const named = names.flatMap(({ title, resolved }): Array<{ title: string; resolved: ResolvedRequirements; pkg?: Package }> => {
@@ -232,7 +238,7 @@ export function sbom(names: ReadonlyArray<ResolvedName>, tool: { version: string
       }
     }
     const dependsOn = named.map(({ resolved, pkg }) =>
-      walk(pkg === undefined ? nameEdges(resolved, readFor) : walkedEdges(pkg, pkg instanceof ResolvedTarget, readFor))
+      walk(pkg === undefined ? nameEdges(resolved, readFor) : walkedEdges(pkg, hasOwnRequirements(pkg), readFor))
     );
     if (single === undefined) {
       named.forEach(({ pkg }, at) => {
@@ -248,9 +254,18 @@ export function sbom(names: ReadonlyArray<ResolvedName>, tool: { version: string
     rootDependsOn: ReadonlySet<string>
   ): Computable<ICycloneDxBom> => {
     const entries = [...reached].sort(([a], [b]) => compareText(a, b));
-    const applications = new Set(named.flatMap(({ pkg }) => (pkg instanceof ResolvedTarget ? [referenceOf(pkg)] : [])));
-    const metadata = (pkg: Package | undefined): Computable<IVersionMetadata | undefined> =>
-      pkg instanceof ResolvedNode && pkg.content.metadata !== undefined ? pkg.content.metadata() : Computable.resolve(undefined);
+    const applications = new Set(named.flatMap(({ pkg }) => (hasOwnRequirements(pkg) ? [referenceOf(pkg)] : [])));
+    /* The version metadata of the reader that chose `pkg`'s selection; none
+     * for a variant (whose metadata is its package's) or for a package built
+     * from the version. */
+    const metadata = (pkg: Package | undefined): Computable<IVersionMetadata | undefined> => {
+      const selection = pkg instanceof ResolvedNode && pkg.content.builds === undefined ? pkg.content.selection : undefined;
+      if (selection === undefined || selection.variant !== undefined || pkg?.version === undefined) {
+        return Computable.resolve(undefined);
+      }
+      const reader = selection.source;
+      return reader.getVersionMetadata?.(selection.name, reader.format.parseVersion(pkg.version)) ?? Computable.resolve(undefined);
+    };
     return Computable.forAll(
       [metadata(single?.pkg), ...entries.map(([, { pkg }]) => metadata(pkg))],
       (...published: Array<IVersionMetadata | undefined>) => {
@@ -264,7 +279,8 @@ export function sbom(names: ReadonlyArray<ResolvedName>, tool: { version: string
             const hash = cycloneDxHash(digest);
             return hash === undefined ? [] : [hash];
           });
-          const made = madeFrom(pkg);
+          const built = isBuild(pkg);
+          const made = built ? chosenVersionOf(pkg) : undefined;
           return {
             type,
             "bom-ref": ref,
@@ -273,7 +289,7 @@ export function sbom(names: ReadonlyArray<ResolvedName>, tool: { version: string
             ...(ref.startsWith("pkg:") ? { purl: ref } : {}),
             ...(meta === undefined || meta.licenses.length === 0 ? {} : { licenses: meta.licenses.map(cycloneDxLicense) }),
             ...(hashes.length === 0 ? {} : { hashes }),
-            ...(made === undefined ? {} : { pedigree: pedigreeOf(made.from, made.fixes) }),
+            ...(made === undefined ? {} : { pedigree: pedigreeOf(made, getFixes(pkg)) }),
           };
         };
         const [singleMeta, ...rest] = published;
@@ -282,7 +298,7 @@ export function sbom(names: ReadonlyArray<ResolvedName>, tool: { version: string
             ? undefined
             : single.pkg === undefined
               ? { type: "application" as const, "bom-ref": singleRef, name: single.title }
-              : component(singleRef, single.pkg, singleMeta, single.pkg instanceof ResolvedTarget ? "application" : "library");
+              : component(singleRef, single.pkg, singleMeta, hasOwnRequirements(single.pkg) ? "application" : "library");
         return {
           bomFormat: "CycloneDX",
           specVersion: "1.6",

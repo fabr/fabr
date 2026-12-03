@@ -138,8 +138,8 @@ export function serializeResolutionDoc<V>(
 /**
  * Make a copy of `doc` with every build version in it renamed by `rename`:
  * wherever a selection's version, a constraint, a selected, declared or
- * raised version, or the version in a node id is a build's key. Registry
- * versions and the positional tables (`edges`, `rootBindings`) are kept.
+ * raised version, or the version in a node id is a build's key. Versions a
+ * reader publishes and the positional tables (`edges`, `rootBindings`) are kept.
  */
 export function renameBuildVersions(doc: IResolutionDoc, rename: (build: string) => string): IResolutionDoc {
   const version = (text: string): string => (isBuildVersion(text) ? rename(text) : text);

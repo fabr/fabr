@@ -20,7 +20,7 @@
 import * as http from "node:http";
 import { AddressInfo } from "node:net";
 import { expect } from "chai";
-import { Computable, Name, NamespaceRef, parseName, PartialRepositoryRef, SecureString, TargetContext } from "@fabr-build/core";
+import { Computable, Name, NamespaceRef, parseName, IncompleteRef, SecureString, TargetContext, holdsNodes } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { EcrSignIn, tokenRequest, toEcrToken } from "./Ecr";
 import { RequestSigner, requestUrl } from "./Signing";
@@ -32,9 +32,9 @@ const TYPES = new Map([
   ["maven", "maven_repository"],
 ]);
 
-/* A registry that vends a reference written as it is asked for, standing in for the container plugin's. */
+/* A repository that answers a lookup with a reference written as it is asked for, standing in for the container plugin's. */
 const STUB_REGISTRY = {
-  getRepositoryRef: (name: Name) => stubRef(name.toUnmaskedString()),
+  lookup: (name: Name) => stubRef(name.toUnmaskedString()),
   getRepositoryPublishRef: (name: Name) => stubRef(name.toUnmaskedString()),
 };
 
@@ -45,18 +45,9 @@ function stubRef(
   return { name, repositoryName, withRepositoryName: (written: string) => stubRef(name, written) };
 }
 
-/** Vend the reference `name`, written after `separator`, makes in `source`, following a namespace's members as looking it up does. */
+/** Look `name`, written after `separator`, up in the namespace `source`. */
 function refIn(source: unknown, name: Name, separator: ":" | "/"): Computable<unknown> {
-  if (source instanceof NamespaceRef) {
-    const literal = name.getLiteralPrefix();
-    const end = literal.search(/[:/]/);
-    const first = end === -1 ? literal : literal.substring(0, end);
-    return source
-      .get(first, separator)
-      .then(member => (end === -1 ? member : refIn(member, name.substring(end + 1), literal[end] as ":" | "/")));
-  }
-  const ref = (source as PartialRepositoryRef).getRepositoryRef(name, separator);
-  return Computable.resolve(ref);
+  return (source as NamespaceRef).lookup(name, separator);
 }
 
 /** Vend the reference `name`, written after `@aws:`, makes in `account`, as looking it up does. */
@@ -158,6 +149,7 @@ describe("signing in to ECR", () => {
         made.push({ type, name: member.name, url: member.url?.toUnmaskedString() });
         return Computable.resolve(STUB_REGISTRY);
       },
+      ...holdsNodes(),
     } as unknown as TargetContext;
     const account = new AwsAccount({
       name: "@aws",
@@ -183,6 +175,7 @@ describe("signing in to ECR", () => {
         made.push(member.url?.toUnmaskedString());
         return Computable.resolve(STUB_REGISTRY);
       },
+      ...holdsNodes(),
     } as unknown as TargetContext;
     const account = new AwsAccount({
       name: "@aws",
@@ -223,7 +216,7 @@ describe("signing in to ECR", () => {
 
 describe("an account's ECR registry", () => {
   it("is refused, naming the plugin to add, where no plugin in use defines oci_repository", async () => {
-    const context = { name: "@aws", hasRepositoryType: () => false } as unknown as TargetContext;
+    const context = { name: "@aws", hasRepositoryType: () => false, ...holdsNodes() } as unknown as TargetContext;
     const account = new AwsAccount({
       name: "@aws",
       repositoryTypes: TYPES,
@@ -248,6 +241,7 @@ describe("an account's ECR registry", () => {
         made.push({ name: member.name, url: member.url?.toUnmaskedString() });
         return Computable.resolve(STUB_REGISTRY);
       },
+      ...holdsNodes(),
     } as unknown as TargetContext;
     const account = new AwsAccount({
       name: "@aws",
@@ -257,7 +251,7 @@ describe("an account's ECR registry", () => {
       credentials: "profile:default",
       region: "eu-west-2",
     });
-    const registry = (await refOf(account, "111122223333:ecr")) as PartialRepositoryRef;
+    const registry = (await refOf(account, "111122223333:ecr")) as IncompleteRef;
     await refOf(account, "111122223333:ecr:app:1");
     expect(made).to.deep.equal([{ name: "111122223333:ecr", url: "https://111122223333.dkr.ecr.eu-west-2.amazonaws.com" }]);
     expect(registry.toString()).to.equal("@aws:111122223333:ecr");

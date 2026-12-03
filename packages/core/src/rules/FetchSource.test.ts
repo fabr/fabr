@@ -23,6 +23,9 @@ import { expect } from "chai";
 import { IFetchContext, IFetchRequest } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
+import { Namespace } from "../core/Namespace";
+import { holdsNodes } from "../core/TargetRef";
+import { TargetRef, TargetSource } from "../core/TargetRef";
 import { Name, NameBuilder } from "../core/Name";
 import { SecureString } from "../core/SecureString";
 import { Property } from "../model/Property";
@@ -49,8 +52,10 @@ interface FetchLog {
  * over `body`, against a stub output handle — so a test exercises the digest
  * gate and the commit/discard decision, not just the wiring around them.
  */
+
 function fakeContext(members: Record<string, string>, log: FetchLog, body: string | Readable = BODY): TargetContext {
   return {
+    ...holdsNodes(),
     name: "@dl",
     getWildcardProperties: () =>
       Computable.resolve(Object.keys(members).map(name => ({ key: Name.fromLiteral(name), decl: { name: Name.fromLiteral(name) } }))),
@@ -101,6 +106,7 @@ function storedFile(name: string, content: string | Readable): IFile {
  */
 function cachedContext(members: Record<string, string>, log: FetchLog, cachedBytes: string): TargetContext {
   return {
+    ...holdsNodes(),
     name: "@dl",
     getWildcardProperties: () =>
       Computable.resolve(Object.keys(members).map(name => ({ key: Name.fromLiteral(name), decl: { name: Name.fromLiteral(name) } }))),
@@ -124,13 +130,29 @@ function newLog(): FetchLog {
   return { urls: [], finalized: [], discarded: 0 };
 }
 
-function sourceFor(members: Record<string, string>, log: FetchLog, body?: string | Readable): Computable<FileSource> {
+/** The namespace a `fetch` declaration is, as a namespace and the source of its targets. */
+type FetchTable = Namespace & TargetSource;
+
+function sourceFor(members: Record<string, string>, log: FetchLog, body?: string | Readable): Computable<FetchTable> {
   return fetchSourceRegistration.provider(
     fakeContext(members, log, body),
     undefined,
     undefined,
     NO_REQUIREMENTS
-  ) as Computable<FileSource>;
+  ) as Computable<FetchTable>;
+}
+
+/** Get the table as what its one target builds: a source over its members, downloading as it is read. */
+function membersOf(source: FetchTable, name = Name.fromLiteral("amperize.tgz")): Computable<FileSource> {
+  const ref = source.lookup(name, "@dl:") as TargetRef;
+  return source
+    .resolvedTarget(ref.name)
+    .then(node => (node.content.files() as Computable<ReadonlyArray<FileSource>>).then(([members]) => members));
+}
+
+/** Select `name`, written after `@dl:`, from the table's members, as the reference's projection does directly. */
+function reachedBy(source: FetchTable, name: Name): Computable<FileSet> {
+  return membersOf(source, name).then(members => members.find(name) as Computable<FileSet>);
 }
 
 describe("fetch source", () => {
@@ -142,7 +164,7 @@ describe("fetch source", () => {
   it("delivers a member as a file under its own name, so the member stays in the projection path", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    const files = await source.find(Name.fromLiteral("amperize.tgz"));
+    const files = await reachedBy(source, Name.fromLiteral("amperize.tgz"));
     expect([...files].map(([name]) => name)).to.deep.equal(["amperize.tgz"]);
     expect(log.finalized).to.deep.equal(["amperize.tgz"]);
   });
@@ -150,15 +172,14 @@ describe("fetch source", () => {
   it("stamps the delivery's origin with the member and its URL", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    const files = await source.find(Name.fromLiteral("amperize.tgz"));
+    const files = await reachedBy(source, Name.fromLiteral("amperize.tgz"));
     expect(files.origin?.kind).to.equal(FETCH_PROVENANCE);
     expect(files.origin).to.include({ source: "@dl", member: "amperize.tgz", url: "https://host/a/sha" });
   });
 
   it("matches nothing (without downloading) for a pattern that reaches into a member", async () => {
-    /* `@dl:amperize.tgz:*:**` — the direct match is empty (the member is a
-     * file, not a directory), but the pattern can still descend into it, so
-     * this is no miss: the projection walker's probes (`get`) land on the
+    /* `@dl:amperize.tgz:*:**`: the direct match is empty (the member is a
+     * file, not a directory), so the projection's probes (`get`) land on the
      * member and expand it. */
     const log = newLog();
     const source = await sourceFor(TABLE, log);
@@ -168,37 +189,45 @@ describe("fetch source", () => {
       .appendLiteralString(":")
       .appendGlobMetachars("**")
       .name();
-    const files = await source.find(name);
+    const files = await reachedBy(source, name);
     expect(files.isEmpty()).to.equal(true);
     expect(log.urls).to.deep.equal([]);
   });
 
-  it("downloads a member on an exact lookup — how a descent probe lands on it", async () => {
+  it("downloads a member on an exact lookup, which is how a probe lands on it", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    const file = await source.get("amperize.tgz");
-    expect(file).to.not.equal(undefined);
+    const members = await membersOf(source);
+    expect(await members.get("amperize.tgz")).to.not.equal(undefined);
     expect(log.urls).to.deep.equal(["https://host/a/sha"]);
   });
 
   it("is undefined (not an error) for an exact lookup that is not a member", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    expect(await source.get("nope.tgz")).to.equal(undefined);
+    const members = await membersOf(source);
+    expect(await members.get("nope.tgz")).to.equal(undefined);
+    expect(log.urls).to.deep.equal([]);
+  });
+
+  it("downloads nothing until the target's files are wanted", async () => {
+    const log = newLog();
+    const source = await sourceFor(TABLE, log);
+    source.lookup(Name.fromLiteral("amperize.tgz"), "@dl:");
     expect(log.urls).to.deep.equal([]);
   });
 
   it("holds path-shaped members reachable at their own depth without downloading", async () => {
-    /* A member key may be a path; a pattern reaching past it descends there.
-     * `vendor/amperize.tgz:**` names the files *under* the member, so the
+    /* `vendor/amperize.tgz:**` names the files under the member, so the
      * direct find is empty and the probe (`get`) does the download. */
     const log = newLog();
     const source = await sourceFor({ "vendor/amperize.tgz": `https://host/v/sha ${sri()}` }, log);
     const name = new NameBuilder().appendLiteralString("vendor/amperize.tgz:").appendGlobMetachars("**").name();
-    const files = await source.find(name);
+    const files = await reachedBy(source, name);
     expect(files.isEmpty()).to.equal(true);
     expect(log.urls).to.deep.equal([]);
-    expect(await source.get("vendor/amperize.tgz")).to.not.equal(undefined);
+    const members = await membersOf(source, name);
+    expect(await members.get("vendor/amperize.tgz")).to.not.equal(undefined);
     expect(log.urls).to.deep.equal(["https://host/v/sha"]);
   });
 
@@ -207,7 +236,7 @@ describe("fetch source", () => {
      * names; the depth-prefix matcher alone cannot reach them. */
     const log = newLog();
     const source = await sourceFor({ "vendor/amperize.tgz": `https://host/v/sha ${sri()}` }, log);
-    const files = await source.find(new NameBuilder().appendGlobMetachars("**").name());
+    const files = await reachedBy(source, new NameBuilder().appendGlobMetachars("**").name());
     expect([...files].map(([n]) => n)).to.deep.equal(["vendor/amperize.tgz"]);
     expect(log.urls).to.deep.equal(["https://host/v/sha"]);
   });
@@ -215,22 +244,62 @@ describe("fetch source", () => {
   it("fetches only the member that was named", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    await source.find(Name.fromLiteral("amperize.tgz"));
+    await reachedBy(source, Name.fromLiteral("amperize.tgz"));
     expect(log.urls).to.deep.equal(["https://host/a/sha"]);
   });
 
   it("reads the URL and the digest in either order", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    await source.find(Name.fromLiteral("other.tgz"));
+    await reachedBy(source, Name.fromLiteral("other.tgz"));
     expect(log.urls).to.deep.equal(["https://host/b/sha"]);
+  });
+
+  it("makes a literal reference that selects nothing an error, and a pattern no error", async () => {
+    const source = await sourceFor(TABLE, newLog());
+    const literal = source.lookup(Name.fromLiteral("amperize.tgz:package:nope.js"), "@dl:") as TargetRef;
+    const miss = literal.projections[0].miss!;
+    expect(miss(true)).to.equal(undefined);
+    expect(miss(false)?.message).to.equal("Unable to resolve '@dl:amperize.tgz:package:nope.js'");
+    const pattern = source.lookup(new NameBuilder().appendLiteralString("amperize.tgz:").appendGlobMetachars("*").name(), "@dl:");
+    expect((pattern as TargetRef).projections[0].miss).to.equal(undefined);
+  });
+
+  it("keeps the written name in what a slash-form reference selects", async () => {
+    const source = await sourceFor({ "sub/b.tgz": `https://host/b/sha ${sri()}` }, newLog());
+    expect((source.lookup(Name.fromLiteral("sub/b.tgz"), "@dl/") as TargetRef).projections[0].prefix).to.equal("@dl/");
+    expect((source.lookup(Name.fromLiteral("sub/b.tgz"), "@dl:") as TargetRef).projections[0].prefix).to.equal("");
+  });
+
+  it("keys the table by its members and their digests, whatever a reference selects", async () => {
+    const keyOf = (table: Record<string, string>, name: Name): Promise<string> =>
+      new Promise((resolve, reject) =>
+        sourceFor(table, newLog())
+          .then(source => source.resolvedTarget((source.lookup(name, "@dl:") as TargetRef).name))
+          .then(node => resolve(node.content.key), reject)
+      );
+    const into = new NameBuilder().appendLiteralString("amperize.tgz:").appendGlobMetachars("**").name();
+    const whole = await keyOf(TABLE, Name.fromLiteral("amperize.tgz"));
+    expect(await keyOf(TABLE, into)).to.equal(whole);
+    expect(await keyOf({ "amperize.tgz": `https://host/a/sha ${sri("other")}` }, Name.fromLiteral("amperize.tgz"))).not.to.equal(
+      whole
+    );
+    expect(whole).not.to.include("https://host");
+  });
+
+  it("lists the members it declares, downloading nothing", async () => {
+    const log = newLog();
+    const source = await sourceFor(TABLE, log);
+    const children = await new Promise<Map<string, unknown>>((resolve, reject) => source.children!("", "@dl:").then(resolve, reject));
+    expect([...children.keys()]).to.deep.equal(["amperize.tgz", "other.tgz"]);
+    expect(log.urls).to.deep.equal([]);
   });
 
   it("reports an unknown member against what the table declares", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
     const err = await Computable.resolve(undefined)
-      .then(() => source.find(Name.fromLiteral("nope.tgz")))
+      .then(() => reachedBy(source, Name.fromLiteral("nope.tgz")))
       .then(
         () => undefined,
         (e: Error) => e
@@ -243,7 +312,7 @@ describe("fetch source", () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log, "different bytes");
     const err = await Computable.resolve(undefined)
-      .then(() => source.find(Name.fromLiteral("amperize.tgz")))
+      .then(() => reachedBy(source, Name.fromLiteral("amperize.tgz")))
       .then(
         () => undefined,
         (e: Error) => e
@@ -264,7 +333,7 @@ describe("fetch source", () => {
     });
     const source = await sourceFor(TABLE, log, broken);
     const err = await Computable.resolve(undefined)
-      .then(() => source.find(Name.fromLiteral("amperize.tgz")))
+      .then(() => reachedBy(source, Name.fromLiteral("amperize.tgz")))
       .then(
         () => undefined,
         (e: Error) => e
@@ -278,18 +347,18 @@ describe("fetch source", () => {
     /* The streaming digest gate only guards the commit; a hit serves stored
      * bytes with nothing streaming past, so the declaration is re-judged
      * against the store. */
-    const hitSource = (members: Record<string, string>, log: FetchLog, cachedBytes: string): Computable<FileSource> =>
+    const hitSource = (members: Record<string, string>, log: FetchLog, cachedBytes: string): Computable<FetchTable> =>
       fetchSourceRegistration.provider(
         cachedContext(members, log, cachedBytes),
         undefined,
         undefined,
         NO_REQUIREMENTS
-      ) as Computable<FileSource>;
+      ) as Computable<FetchTable>;
 
     it("serves a hit whose stored content matches the declared digest", async () => {
       const log = newLog();
       const source = await hitSource({ "amperize.tgz": `https://host/a/sha ${sri()}` }, log, BODY);
-      const files = await source.find(Name.fromLiteral("amperize.tgz"));
+      const files = await reachedBy(source, Name.fromLiteral("amperize.tgz"));
       expect([...files].map(([name]) => name)).to.deep.equal(["amperize.tgz"]);
     });
 
@@ -297,7 +366,7 @@ describe("fetch source", () => {
       const log = newLog();
       const source = await hitSource({ "amperize.tgz": `https://host/a/sha ${sri("expected bytes")}` }, log, BODY);
       const err = await Computable.resolve(undefined)
-        .then(() => source.find(Name.fromLiteral("amperize.tgz")))
+        .then(() => reachedBy(source, Name.fromLiteral("amperize.tgz")))
         .then(
           () => undefined,
           (e: Error) => e
@@ -314,10 +383,10 @@ describe("fetch source", () => {
         "bad.tgz": `https://host/shared ${sri("other bytes")}`,
       };
       const source = await hitSource(table, log, BODY);
-      const good = await source.find(Name.fromLiteral("good.tgz"));
+      const good = await reachedBy(source, Name.fromLiteral("good.tgz"));
       expect(good.isEmpty()).to.equal(false);
       const err = await Computable.resolve(undefined)
-        .then(() => source.find(Name.fromLiteral("bad.tgz")))
+        .then(() => reachedBy(source, Name.fromLiteral("bad.tgz")))
         .then(
           () => undefined,
           (e: Error) => e
@@ -329,11 +398,11 @@ describe("fetch source", () => {
       const log = newLog();
       const sha512 = `sha512-${crypto.createHash("sha512").update(BODY).digest("base64")}`;
       const source = await hitSource({ "amperize.tgz": `https://host/a/sha ${sha512}` }, log, BODY);
-      const files = await source.find(Name.fromLiteral("amperize.tgz"));
+      const files = await reachedBy(source, Name.fromLiteral("amperize.tgz"));
       expect(files.isEmpty()).to.equal(false);
       const bad = await hitSource({ "amperize.tgz": `https://host/a/sha ${sha512}` }, newLog(), "other bytes");
       const err = await Computable.resolve(undefined)
-        .then(() => bad.find(Name.fromLiteral("amperize.tgz")))
+        .then(() => reachedBy(bad, Name.fromLiteral("amperize.tgz")))
         .then(
           () => undefined,
           (e: Error) => e

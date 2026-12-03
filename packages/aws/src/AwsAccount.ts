@@ -22,20 +22,24 @@ import {
   Credential,
   FabrError,
   isWords,
+  lookupMember,
   mapEntryError,
+  Name,
   Namespace,
   NamespaceRef,
   onlyTo,
+  IncompleteRef,
   Property,
   PropertyMap,
   Reference,
   RenewableToken,
-  Repository,
   RepositoryImplementation,
+  ResolvableRef,
   SecureString,
   sendRequest,
   shownUrl,
   TargetContext,
+  TargetRef,
 } from "@fabr-build/core";
 import { CODEARTIFACT_SERVICE, codeArtifactToken, endpointUrl, formatCredential } from "./CodeArtifact";
 import { ECR_SERVICE, EcrSignIn, registryUrl } from "./Ecr";
@@ -58,14 +62,14 @@ const REPOSITORY_TYPES = "AWS_REPOSITORY_TYPES";
  * {@link REPOSITORY_TYPES} names, which other plugins define: each made the
  * first time it is named, signed in with the account's credentials.
  */
-export class AwsAccount extends Namespace {
+export class AwsAccount implements Namespace {
   private readonly s3: S3Repository;
   private readonly ssm: SsmParameters;
   private readonly secretsManager: SecretsManagerSecrets;
   /** What signs in to every ECR registry the account reaches: one token serves each in its region. */
   private readonly ecrSignIn: EcrSignIn;
   /** Each ECR registry, by its owner's ID (empty for the account's own), once it is named. */
-  private readonly registries = new Map<string, Computable<Repository>>();
+  private readonly registries = new Map<string, Computable<Namespace>>();
   /** The CodeArtifact domains of each owner (empty for the account's own), once named. */
   private readonly codeArtifacts = new Map<string, CodeArtifactDomains>();
   /** Each other account's resources, by its ID, once it is named. */
@@ -74,7 +78,6 @@ export class AwsAccount extends Namespace {
   private ownId?: Computable<string>;
 
   constructor(private readonly settings: IAccountSettings) {
-    super();
     this.s3 = new S3Repository(settings);
     this.ssm = new SsmParameters(settings);
     this.secretsManager = new SecretsManagerSecrets(settings);
@@ -97,7 +100,7 @@ export class AwsAccount extends Namespace {
    * it has one, else where the owner's ID places it, else where ECR's token
    * says, which asks AWS.
    */
-  public registry(owner?: string): Computable<Repository> {
+  public registry(owner?: string): Computable<Namespace> {
     const key = owner ?? "";
     let made = this.registries.get(key);
     if (made === undefined) {
@@ -158,7 +161,7 @@ export class AwsAccount extends Namespace {
    * {@link REPOSITORY_TYPES} names for `kind`. Refused where it names none, or
    * one no plugin in use defines.
    */
-  public makeMember(kind: string, member: string, url: Computable<SecureString>, credential: Credential): Computable<Repository> {
+  public makeMember(kind: string, member: string, url: Computable<SecureString>, credential: Credential): Computable<Namespace> {
     const { context, name, repositoryTypes } = this.settings;
     const type = repositoryTypes.get(kind);
     if (type === undefined) {
@@ -195,15 +198,15 @@ export class AwsAccount extends Namespace {
   }
 
   /** Get the service `name` names, or another account's resources by its ID, each made the first time it is asked for. */
-  public get(name: string): Computable<Repository | Namespace> {
+  public get(name: string): Computable<Namespace> {
     if (name === S3_SERVICE) {
-      return Computable.resolve<Repository>(this.s3);
+      return Computable.resolve<Namespace>(this.s3);
     }
     if (name === SSM_SERVICE) {
-      return Computable.resolve<Repository>(this.ssm);
+      return Computable.resolve<Namespace>(this.ssm);
     }
     if (name === SECRETS_MANAGER_SERVICE) {
-      return Computable.resolve<Repository>(this.secretsManager);
+      return Computable.resolve<Namespace>(this.secretsManager);
     }
     if (name === ECR_SERVICE) {
       return this.registry();
@@ -222,10 +225,14 @@ export class AwsAccount extends Namespace {
   }
 
   /** List the account's services, each as a `NamespaceRef` to the account named `<account>:<service>`; a service is made only when a name goes through it. */
-  public children(ref: NamespaceRef): Computable<Map<string, Reference>> {
+  public children(_name: string, written: string): Computable<Map<string, Reference>> {
     return Computable.resolve(
-      new Map(SERVICES.map((service): [string, Reference] => [service, new NamespaceRef(this, `${ref.name}:${service}`)]))
+      new Map(SERVICES.map((service): [string, Reference] => [service, new NamespaceRef(this, `${written}:${service}`)]))
     );
+  }
+
+  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return lookupMember(name, written, first => this.get(first));
   }
 }
 
@@ -242,17 +249,15 @@ function isAccountId(name: string): boolean {
  * namespace holding that account's ECR registry and CodeArtifact domains. S3's
  * bucket names are global, so it holds no S3 of its own.
  */
-class OwnedResources extends Namespace {
+class OwnedResources implements Namespace {
   constructor(
     private readonly account: AwsAccount,
     /** The owning account's ID. */
     private readonly owner: string
-  ) {
-    super();
-  }
+  ) {}
 
   /** Get the service `name` names: the owner's ECR registry or CodeArtifact domains. */
-  public get(name: string): Computable<Repository | Namespace> {
+  public get(name: string): Computable<Namespace> {
     if (name === ECR_SERVICE) {
       return this.account.registry(this.owner);
     }
@@ -268,15 +273,19 @@ class OwnedResources extends Namespace {
   }
 
   /** List the services another account's resources are reached through, named as {@link AwsAccount.children} names them. */
-  public children(ref: NamespaceRef): Computable<Map<string, Reference>> {
+  public children(_name: string, written: string): Computable<Map<string, Reference>> {
     return Computable.resolve(
       new Map<string, Reference>(
         [ECR_SERVICE, CODEARTIFACT_SERVICE].map((service): [string, Reference] => [
           service,
-          new NamespaceRef(this, `${ref.name}:${service}`),
+          new NamespaceRef(this, `${written}:${service}`),
         ])
       )
     );
+  }
+
+  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return lookupMember(name, written, first => this.get(first));
   }
 }
 
@@ -287,9 +296,9 @@ class OwnedResources extends Namespace {
  * (`lodash:4.17.21`), made the first time it is named. A domain's token serves
  * each of its repositories.
  */
-class CodeArtifactDomains extends Namespace {
+class CodeArtifactDomains implements Namespace {
   /** Each repository's endpoint, by `domain:repository:format`, once named. */
-  private readonly endpoints = new Map<string, Computable<Repository>>();
+  private readonly endpoints = new Map<string, Computable<Namespace>>();
   /** Each domain's token, by domain. */
   private readonly tokens = new Map<string, RenewableToken<string>>();
 
@@ -297,9 +306,7 @@ class CodeArtifactDomains extends Namespace {
     private readonly account: AwsAccount,
     /** The owner's ID, where it is not the account's own. */
     private readonly owner?: string
-  ) {
-    super();
-  }
+  ) {}
 
   /** Get the domain `domain`: a namespace of its repositories. */
   public get(domain: string): Computable<Namespace> {
@@ -311,7 +318,7 @@ class CodeArtifactDomains extends Namespace {
   }
 
   /** Get `repository`'s endpoint for `format` in `domain`, made the first time it is asked for. */
-  private endpoint(domain: string, repository: string, format: string): Computable<Repository> {
+  private endpoint(domain: string, repository: string, format: string): Computable<Namespace> {
     const key = `${domain}:${repository}:${format}`;
     let endpoint = this.endpoints.get(key);
     if (endpoint === undefined) {
@@ -326,7 +333,7 @@ class CodeArtifactDomains extends Namespace {
    * domain's token: in the owner's domain, or the account's own, whose ID is
    * asked of AWS where the account does not declare it.
    */
-  private makeEndpoint(domain: string, repository: string, format: string): Computable<Repository> {
+  private makeEndpoint(domain: string, repository: string, format: string): Computable<Namespace> {
     const settings = this.account.account;
     const owner = this.owner === undefined ? this.account.id() : Computable.resolve(this.owner);
     const member = [...(this.owner === undefined ? [] : [this.owner]), CODEARTIFACT_SERVICE, domain, repository, format].join(":");
@@ -339,6 +346,10 @@ class CodeArtifactDomains extends Namespace {
       const url = endpointUrl(domain, id, settings.region, format, repository, settings.endpoint);
       return this.account.makeMember(format, member, Computable.resolve(url), formatCredential(token, format));
     });
+  }
+
+  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return lookupMember(name, written, first => this.get(first));
   }
 }
 
@@ -417,13 +428,15 @@ function endpointOf(endpoint: SecureString, account: string): SecureString {
 /** The implementation AWS.fabr's `repository` declaration names. */
 export default { provider: createAccount } satisfies RepositoryImplementation;
 
-/** A namespace whose members `member` gets. */
-class MemberNamespace extends Namespace {
-  constructor(private readonly member: (name: string) => Computable<Repository | Namespace>) {
-    super();
+/** A namespace whose members `memberOf` gets. */
+class MemberNamespace implements Namespace {
+  constructor(private readonly memberOf: (name: string) => Computable<Namespace>) {}
+
+  public get(name: string): Computable<Namespace> {
+    return this.memberOf(name);
   }
 
-  public get(name: string): Computable<Repository | Namespace> {
-    return this.member(name);
+  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return lookupMember(name, written, first => this.get(first));
   }
 }

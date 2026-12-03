@@ -64,6 +64,14 @@ describe("ImageFileSet", () => {
     expect(back.config.diffIds).to.deep.equal(image.config.diffIds);
   });
 
+  it("is a plain package, named as the image is, once its files are replaced (a patched image)", async () => {
+    const image = await imageOf({ "a.txt": "a" });
+    const patched = image.withContent(new FileSet(new Map([["a.txt", MemoryFile.from("patched")]])));
+    expect(patched).to.not.be.instanceOf(ImageFileSet);
+    expect(patched.packageName).to.equal("img");
+    expect(await patched.readFile("a.txt")).to.equal("patched");
+  });
+
   it("keeps its class, config and layers when given a provenance step or another name", async () => {
     const image = await imageOf({ "a.txt": "a" });
     const stamped = image.withOrigin({ kind: "test" });

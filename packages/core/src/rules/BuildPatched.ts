@@ -127,23 +127,11 @@ function patched(context: TargetContext, { srcs, patches }: { srcs: FileSet[]; p
           ...(env.size > 0 ? { env: envEntries(env) } : {}),
         }
       );
-      /* One package in is a package out: named as this target is, at that
-       * package's version and with its requirements. */
+      /* One package in is that package out, its files the patched ones,
+       * named as this target is. */
       const [only] = srcs;
       return srcs.length === 1 && only instanceof PackageFileSet
-        ? action.withReshape(
-            changed =>
-              new PackageFileSet(
-                changed,
-                context.name,
-                only.version,
-                only.dependencies,
-                only.origin,
-                only.provided,
-                undefined,
-                only.usedFor
-              )
-          )
+        ? action.withReshape(changed => only.withContent(changed).withPackageName(context.name))
         : action;
     }
   );

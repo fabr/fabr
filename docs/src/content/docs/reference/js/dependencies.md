@@ -12,21 +12,21 @@ are.
 
 ## Coming from npm, Yarn or pnpm
 
-| With npm, Yarn or pnpm | In fabr |
-|---|---|
-| `dependencies` in `package.json` | A target's `deps`. |
-| `devDependencies` | `test_deps` for what tests need. Build tools aren't dependencies; they are [settings](#tool-versions) such as `TYPESCRIPT`. |
-| `peerDependencies` | A target's `provided_deps`, or `optional_provided_deps` for an optional peer. |
-| `npm install` | Nothing. Packages are fetched during the build and cached. |
-| The lockfile | Nothing. The same build file always selects the same versions. |
-| A range such as `^4.17.0` installs the newest match | A range selects the **lowest** version that satisfies everything in the build. |
-| Two versions of a package are installed side by side when ranges disagree | An error, until you allow it; see [When versions conflict](#when-versions-conflict). |
-| `overrides` / `resolutions` | The `!` marker. |
-| Workspace `catalog:` (pnpm, Yarn) | A [catalog](#catalogs). |
-| `patch-package`, `pnpm patch`, `yarn patch` | A [`patched` target](#patching-a-package). |
-| A `file:`, `link:` or tarball dependency | A target for code in your project, or a downloaded archive; see [Packages that aren't in a registry](#packages-that-arent-in-a-registry). |
-| `postinstall` scripts | Not run; see [Install scripts](#install-scripts). |
-| `.nvmrc`, or Volta's `volta.node` | The [`NODE` setting](#the-nodejs-version). Fabr downloads that release and runs your tools and tests on it. |
+| With npm, Yarn or pnpm                                                    | In fabr                                                                                                                                                                         |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dependencies` in `package.json`                                          | A target's `deps`.                                                                                                                                                              |
+| `devDependencies`                                                         | `test_deps` for what tests need. Build tools aren't dependencies; they are [settings](#tool-versions) such as `TYPESCRIPT`.                                                     |
+| `peerDependencies`                                                        | A target's `provided_deps`, or `optional_provided_deps` for an optional peer.                                                                                                   |
+| `npm install`                                                             | Nothing. Packages are fetched during the build and cached.                                                                                                                      |
+| The lockfile                                                              | Nothing. The same build file always selects the same versions.                                                                                                                  |
+| A range such as `^4.17.0` installs the newest match                       | A range selects the **lowest** version that satisfies everything in the build.                                                                                                  |
+| Two versions of a package are installed side by side when ranges disagree | An error, until you allow it; see [When versions conflict](#when-versions-conflict).                                                                                            |
+| `overrides` / `resolutions`                                               | The `!` marker.                                                                                                                                                                 |
+| Workspace `catalog:` (pnpm, Yarn)                                         | A [catalog](#catalogs).                                                                                                                                                         |
+| `patch-package`, `pnpm patch`, `yarn patch`                               | A [`patched` target](#patching-a-package).                                                                                                                                      |
+| A `file:`, `link:` or tarball dependency                                  | A target for code in your project, an `npm_package` for a vendored copy, or a downloaded archive; see [Packages that aren't in a registry](#packages-that-arent-in-a-registry). |
+| `postinstall` scripts                                                     | Not run; see [Install scripts](#install-scripts).                                                                                                                               |
+| `.nvmrc`, or Volta's `volta.node`                                         | The [`NODE` setting](#the-nodejs-version). Fabr downloads that release and runs your tools and tests on it.                                                                     |
 
 ## Declaring a dependency
 
@@ -46,13 +46,13 @@ such as `latest` is rejected, because what it names changes over time.
 Five properties of a `js_package` take dependencies, and they differ in what the published
 package says about them:
 
-| Property | Used for | In the generated `package.json` |
-|---|---|---|
-| `deps` | Packages the code imports | `dependencies` |
-| `provided_deps` | Packages the code imports but whoever uses the package supplies, such as `react` for a component library | `peerDependencies` |
-| `optional_provided_deps` | As `provided_deps`, for packages whoever uses the package may leave out. The package is still built against them. | `peerDependencies`, marked optional in `peerDependenciesMeta` |
-| `compile_deps` | Packages the code is compiled against that the published package doesn't need, such as one imported only for types that don't appear in its declarations | Not written |
-| `test_deps` | Packages only the tests import | Not written |
+| Property                 | Used for                                                                                                                                                 | In the generated `package.json`                               |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `deps`                   | Packages the code imports                                                                                                                                | `dependencies`                                                |
+| `provided_deps`          | Packages the code imports but whoever uses the package supplies, such as `react` for a component library                                                 | `peerDependencies`                                            |
+| `optional_provided_deps` | As `provided_deps`, for packages whoever uses the package may leave out. The package is still built against them.                                        | `peerDependencies`, marked optional in `peerDependenciesMeta` |
+| `compile_deps`           | Packages the code is compiled against that the published package doesn't need, such as one imported only for types that don't appear in its declarations | Not written                                                   |
+| `test_deps`              | Packages only the tests import                                                                                                                           | Not written                                                   |
 
 The range written to `package.json` is the one you declared: `@npm:lodash:^4.17.0` becomes
 `"lodash": "^4.17.0"`. A dependency on another target in the same project is written by its name
@@ -233,12 +233,12 @@ through another target answers only the requirements that name it. A build of a 
 different version of the same package, and the build your target names in its own `deps` is the
 one it uses:
 
-| `app`'s `deps` | Result |
-|---|---|
-| `core widgets<BUILD_TYPE=release>`, where `widgets` depends on `core` | Builds. `widgets` uses the `core` that `app` names. |
-| `lib1 lib2`, where `lib1` depends on `core<BUILD_TYPE=release>` and `lib2` on `core` | A version conflict: nothing says which build to use. |
-| `lib @npm:core:1.0.0`, where `lib` depends on the target `core` | A version conflict: a registry version doesn't stand in for a package built in your project. |
-| `core @npm:core:1.0.0`, or `core core<BUILD_TYPE=release>` | An error: `app` would import two packages named `core`. |
+| `app`'s `deps`                                                                       | Result                                                                                       |
+| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `core widgets<BUILD_TYPE=release>`, where `widgets` depends on `core`                | Builds. `widgets` uses the `core` that `app` names.                                          |
+| `lib1 lib2`, where `lib1` depends on `core<BUILD_TYPE=release>` and `lib2` on `core` | A version conflict: nothing says which build to use.                                         |
+| `lib @npm:core:1.0.0`, where `lib` depends on the target `core`                      | A version conflict: a registry version doesn't stand in for a package built in your project. |
+| `core @npm:core:1.0.0`, or `core core<BUILD_TYPE=release>`                           | An error: `app` would import two packages named `core`.                                      |
 
 The version conflict is the same error as for registry versions, with each build written the way
 you would reference it:
@@ -348,6 +348,9 @@ A patch is a unified diff with paths relative to the package root, as `git diff`
   `fabr audit` checks a patched package at the original's version and reports those advisories as
   fixed by the patch; see [Patching a package](/guides/auditing/#patching-a-package). It applies
   only where `srcs` is one package.
+- Where `srcs` is one package, the patched target runs and is tested as that package is, with the
+  patched files: `fabr run glob-promise` runs its bin. Patching a target of your own keeps that
+  target's properties for everything but the build.
 
 ### Changing a package with a command
 
@@ -499,8 +502,27 @@ directory (`package/` in an archive made by `npm pack`). The package's name, ver
 dependencies come from the `package.json` inside, and its dependencies are routed through the
 group like any other package's. Any requirement on `amperize` in the build, including one in
 another package's dependencies, is answered by this package. The key must be the package's exact
-name, and the group needs at least one registry route. For a git dependency, download an archive
+name, and the group needs at least one route to a repository that resolves versions, such as `@npm`. For a git dependency, download an archive
 of the commit the same way, where the host provides one.
+
+**A package you keep in your repository**, such as a vendored copy, is an `npm_package` target
+over its files, named from the package's root:
+
+```
+npm_package left-pad {
+  srcs = vendor/left-pad:**;
+  deps = @npm:repeat-string:1.6.1;
+}
+
+js_package app {
+  srcs = src:**/*.ts;
+  deps = left-pad;
+}
+```
+
+Its files are used as they are. What it requires is what its `deps`, `provided_deps` and
+`optional_provided_deps` say, not its `package.json`, so `fabr deps` shows it without reading
+its files. Its version is `version` where you write one, else the one in its `package.json`.
 
 ## Tool versions
 
@@ -515,14 +537,14 @@ with a setting's name — `TSC_DRIVER`, `JS_BUNDLER`, `SASS_DRIVER`, `POSTCSS_DR
 `JS_COVERAGE_DRIVER`, `JS_PNP_RUNTIME` and the [test runners](/reference/js/testing/#using-your-own-test-runner)
 — which you replace by declaring that name in your build file (`TSC_DRIVER = my_driver;`).
 
-| Setting | Default | Used for |
-|---|---|---|
-| `TYPESCRIPT` | `@npm:typescript:5.6.3` | [Compiling](/reference/js/typescript/) TypeScript and JavaScript |
-| `ESBUILD` | `@npm:esbuild:0.28.1` | `js_bundle` |
-| `SASS` | `@npm:sass-embedded:1.100.0` | [Sass](/reference/js/stylesheets/) |
-| `POSTCSS`, `POSTCSS_MODULES` | `@npm:postcss:8.5.28`, `@npm:postcss-modules:9.0.1` | css-modules |
-| `JEST` | `@npm:jest:30.3.0` | The [`jest` test framework](/reference/js/testing/#jest) |
-| `NODE` | `@node:24.22.1:node` | The Node.js binary every JavaScript program runs on; see [The Node.js version](#the-nodejs-version) |
+| Setting                      | Default                                             | Used for                                                                                            |
+| ---------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `TYPESCRIPT`                 | `@npm:typescript:5.6.3`                             | [Compiling](/reference/js/typescript/) TypeScript and JavaScript                                    |
+| `ESBUILD`                    | `@npm:esbuild:0.28.1`                               | `js_bundle`                                                                                         |
+| `SASS`                       | `@npm:sass-embedded:1.100.0`                        | [Sass](/reference/js/stylesheets/)                                                                  |
+| `POSTCSS`, `POSTCSS_MODULES` | `@npm:postcss:8.5.28`, `@npm:postcss-modules:9.0.1` | css-modules                                                                                         |
+| `JEST`                       | `@npm:jest:30.3.0`                                  | The [`jest` test framework](/reference/js/testing/#jest)                                            |
+| `NODE`                       | `@node:24.22.1:node`                                | The Node.js binary every JavaScript program runs on; see [The Node.js version](#the-nodejs-version) |
 
 A setting can name a catalog member (`TYPESCRIPT = @pkg:typescript;`), so that the compiler and
 the `typescript` your code imports are the same version.
@@ -567,11 +589,11 @@ want.
 `@node` is a repository of Node.js releases, as nodejs.org publishes them, for the platform being
 built for:
 
-| Reference | The files it names |
-|---|---|
-| `@node:24.22.1` | The whole release: `bin/node`, `bin/npm`, `lib/`, `include/` and the rest. |
-| `@node:24.22.1:node` | The `node` command: `bin/node`, or `node.exe` on Windows. |
-| `@node:24.22.1:bin/node` | The `node` binary, by its path in the release (macOS and Linux). |
+| Reference                | The files it names                                                         |
+| ------------------------ | -------------------------------------------------------------------------- |
+| `@node:24.22.1`          | The whole release: `bin/node`, `bin/npm`, `lib/`, `include/` and the rest. |
+| `@node:24.22.1:node`     | The `node` command: `bin/node`, or `node.exe` on Windows.                  |
+| `@node:24.22.1:bin/node` | The `node` binary, by its path in the release (macOS and Linux).           |
 
 The same references work on the command line, so `fabr run @node:24.22.1:node --version`
 runs that release, and `fabr ls '@node:24.22.1:bin/*'` lists its programs.
@@ -639,23 +661,23 @@ versions.
 
 ## Troubleshooting
 
-| What you see | Cause | What to do |
-|---|---|---|
-| `'latest' is not a valid version constraint for 'x'` | A dist-tag where a version is needed | Write a version or a range. |
-| `Missing version in package reference 'x'` | `@npm:x` with no version | Add one: `@npm:x:1.2.3`. |
-| `'@npm' names a repository, not a package or files` | A registry or catalog named on its own, as in `deps = @npm;` | Name a package in it: `@npm:x:1.2.3`. |
-| `Resolution requires multiple versions of the same package` | Requirements that no single version satisfies | See [When versions conflict](#when-versions-conflict). |
-| `'x' is required here as two different packages` | One `deps` list names `x` twice: two versions or ranges, two builds of a target, or a target and a registry package | Keep one, or mark the other with `?`; see [Packages built in your project](#packages-built-in-your-project). |
-| `… which is provided by the target 'x', but 'x' is not a package` | A package depends on `x`, and the target named `x` in the build produces plain files, not a package | Build `x` as a package, or rename the target so the names no longer collide. |
-| `required only without a version lower bound ('*')` | A package required only as `*` | Add the suggested `@npm:…?` line; see [above](#packages-required-without-a-minimum-version). |
-| `no published version of x satisfies '…' required by y` | A range nothing published matches | Correct the requirement, use a version of `y` whose requirement can be met, or force a version with `!`. |
-| `NPM package x@1.2.3 not found` | That exact version was never published | Check the version against the registry. |
-| `x@… is not supported for the target platform` | A non-optional dependency built for another platform | Remove it, or build for a platform it supports by setting `TARGET`. |
-| `Catalog @pkg has no member 'x'` | The catalog doesn't list `x` | Add it to the catalog's `deps`. |
-| `Catalog entry '…' projects into a package` | A catalog entry that names a file inside a package | List the whole package, and name the file where you use it: `@pkg:x:path/to/file`. |
-| A package behaves like an older release than the one npm installed | Minimal version selection chose the lowest satisfying version | Raise the requirement to the version you need. |
-| `Node.js releases are not available for '…'` | No Node.js release is published for the platform | Point `NODE` at a binary for it; see [Using a Node.js binary you already have](#using-a-nodejs-binary-you-already-have). |
-| `Node.js 24.99.0 is not published at https://nodejs.org/dist` | `NODE` names a version that doesn't exist | Correct the version in `NODE`. |
-| `Node.js … is not published for linux-arm64-musl` (or another platform) | That release has no build for the platform, on nodejs.org or unofficial-builds | Choose another version, or point `NODE` at a binary for the platform. |
-| `'…' is outside the source tree`, from `NODE` | `NODE` names a file outside your project | Link the binary into the project; see [Using a Node.js binary you already have](#using-a-nodejs-binary-you-already-have). |
-| A package fails at run time looking for a file its install script would have created | Install scripts aren't run | Look for a prebuilt variant of the package, or [patch](#patching-a-package) it. |
+| What you see                                                                         | Cause                                                                                                               | What to do                                                                                                                |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `'latest' is not a valid version constraint for 'x'`                                 | A dist-tag where a version is needed                                                                                | Write a version or a range.                                                                                               |
+| `Missing version in package reference 'x'`                                           | `@npm:x` with no version                                                                                            | Add one: `@npm:x:1.2.3`.                                                                                                  |
+| `'@npm' names a repository, not a package or files`                                  | A registry or catalog named on its own, as in `deps = @npm;`                                                        | Name a package in it: `@npm:x:1.2.3`.                                                                                     |
+| `Resolution requires multiple versions of the same package`                          | Requirements that no single version satisfies                                                                       | See [When versions conflict](#when-versions-conflict).                                                                    |
+| `'x' is required here as two different packages`                                     | One `deps` list names `x` twice: two versions or ranges, two builds of a target, or a target and a registry package | Keep one, or mark the other with `?`; see [Packages built in your project](#packages-built-in-your-project).              |
+| `… which is provided by the target 'x', but 'x' is not a package`                    | A package depends on `x`, and the target named `x` in the build produces plain files, not a package                 | Build `x` as a package, or rename the target so the names no longer collide.                                              |
+| `required only without a version lower bound ('*')`                                  | A package required only as `*`                                                                                      | Add the suggested `@npm:…?` line; see [above](#packages-required-without-a-minimum-version).                              |
+| `no published version of x satisfies '…' required by y`                              | A range nothing published matches                                                                                   | Correct the requirement, use a version of `y` whose requirement can be met, or force a version with `!`.                  |
+| `NPM package x@1.2.3 not found`                                                      | That exact version was never published                                                                              | Check the version against the registry.                                                                                   |
+| `x@… is not supported for the target platform`                                       | A non-optional dependency built for another platform                                                                | Remove it, or build for a platform it supports by setting `TARGET`.                                                       |
+| `Catalog @pkg has no member 'x'`                                                     | The catalog doesn't list `x`                                                                                        | Add it to the catalog's `deps`.                                                                                           |
+| `Catalog entry '…' projects into a package`                                          | A catalog entry that names a file inside a package                                                                  | List the whole package, and name the file where you use it: `@pkg:x:path/to/file`.                                        |
+| A package behaves like an older release than the one npm installed                   | Minimal version selection chose the lowest satisfying version                                                       | Raise the requirement to the version you need.                                                                            |
+| `Node.js releases are not available for '…'`                                         | No Node.js release is published for the platform                                                                    | Point `NODE` at a binary for it; see [Using a Node.js binary you already have](#using-a-nodejs-binary-you-already-have).  |
+| `Node.js 24.99.0 is not published at https://nodejs.org/dist`                        | `NODE` names a version that doesn't exist                                                                           | Correct the version in `NODE`.                                                                                            |
+| `Node.js … is not published for linux-arm64-musl` (or another platform)              | That release has no build for the platform, on nodejs.org or unofficial-builds                                      | Choose another version, or point `NODE` at a binary for the platform.                                                     |
+| `'…' is outside the source tree`, from `NODE`                                        | `NODE` names a file outside your project                                                                            | Link the binary into the project; see [Using a Node.js binary you already have](#using-a-nodejs-binary-you-already-have). |
+| A package fails at run time looking for a file its install script would have created | Install scripts aren't run                                                                                          | Look for a prebuilt variant of the package, or [patch](#patching-a-package) it.                                           |

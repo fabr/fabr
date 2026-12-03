@@ -23,7 +23,7 @@ import * as path from "path";
 import { DeclKind, declName, declPosn, IBuildFileContents, IPluginDecl, ITargetDecl, libKey, syntheticValue } from "./AST";
 import type { BuildModel } from "./BuildModel";
 import type { ExecutionContext } from "./ExecutionContext";
-import { IPrefixMatch } from "./Namespace";
+import { IPrefixMatch } from "./DeclaredNamespace";
 import { BUILD_OPERATION, Constraints } from "./Constraints";
 import { FileSet, IFile } from "../core/FileSet";
 import { MemoryFile } from "../core/MemoryFS";

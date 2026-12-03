@@ -40,8 +40,8 @@ import {
   packToTarball,
   packToZip,
   parseName,
-  PartialRepositoryRef,
-  RepositoryRef,
+  IncompleteRef,
+  TargetRef,
   ResolvedNode,
   RunnableArgument,
   RunnableFileSet,
@@ -51,7 +51,9 @@ import {
   TargetContext,
   toArgv,
   VersionNotFoundError,
+  holdsNodes,
 } from "@fabr-build/core";
+
 import { NodeDistribution } from "./NodeDistribution";
 
 /** @return the command line `args` are run as ({@link toArgv}), as text. */
@@ -129,6 +131,7 @@ function servingContext(served: Map<string, Buffer>, cache: BuildCache, target: 
           createOutput: () => cache.getTemporaryWriteStream(),
         });
       }),
+    ...holdsNodes(),
   } as unknown as TargetContext;
 }
 
@@ -164,7 +167,7 @@ describe("NodeDistribution", () => {
 
   /** Resolve `written` (after `@node:`) in `dist` to the node it names. */
   function resolve(dist: NodeDistribution, written: string): Computable<ResolvedNode> {
-    return dist.resolve(dist.getRepositoryRef(Name.fromLiteral(written)) as RepositoryRef);
+    return dist.resolvedTarget((dist.lookup(Name.fromLiteral(written)) as TargetRef).name);
   }
 
   /** Fetch the files of the release `written` names. */
@@ -248,7 +251,7 @@ describe("NodeDistribution", () => {
     await publish(served, DIST, "24.15.0", ["linux-x64"]);
     await publish(served, UNOFFICIAL, "24.15.0", ["linux-x64-musl"]);
     const alone = new NodeDistribution(servingContext(served, cache, "x86_64-unknown-linux-musl", "build"), [SecureString.of(DIST)]);
-    const err = await rejection(alone.resolve(alone.getRepositoryRef(Name.fromLiteral("24.15.0")) as RepositoryRef));
+    const err = await rejection(alone.resolvedTarget((alone.lookup(Name.fromLiteral("24.15.0")) as TargetRef).name));
     expect(err.message).to.equal("Node.js 24.15.0 is not published for x86_64-unknown-linux-musl");
   });
 
@@ -280,11 +283,11 @@ describe("NodeDistribution", () => {
 
   it("reads a reference as a version of node and a projection into it, and refuses a marker", () => {
     const dist = distribution(new Map());
-    const ref = dist.getRepositoryRef(Name.fromLiteral("24.22.1:bin/node")) as RepositoryRef;
-    expect([ref.name, ref.versionConstraint]).to.deep.equal(["node", "24.22.1"]);
+    const ref = dist.lookup(Name.fromLiteral("24.22.1:bin/node")) as TargetRef;
+    expect(ref.name).to.equal("24.22.1");
     expect(ref.projections.map(projection => projection.pattern.toUnmaskedString())).to.deep.equal(["bin/node"]);
-    expect(dist.getRepositoryRef(Name.fromLiteral(""))).to.be.instanceOf(PartialRepositoryRef);
-    expect(() => dist.getRepositoryRef(parseName("24.22.1!"))).to.throw(/override marker means nothing/);
+    expect(dist.lookup(Name.fromLiteral(""))).to.be.instanceOf(IncompleteRef);
+    expect(() => dist.lookup(parseName("24.22.1!"))).to.throw(/override marker means nothing/);
   });
 
   it("runs the file a projection selects or the command it names, keeping the release's own symlinks out of the entries", async () => {

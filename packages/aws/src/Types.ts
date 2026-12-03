@@ -17,7 +17,7 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { SecureString, TargetContext } from "@fabr-build/core";
+import { hashString, SecureString, TargetContext } from "@fabr-build/core";
 import { RequestSigner } from "./Signing";
 
 /** The region an account's regional services are in where it declares none. */
@@ -43,3 +43,12 @@ export interface IAccountSettings {
 
 /** What an account's requests to one of its services are signed and sent with. */
 export type IServiceSettings = Pick<IAccountSettings, "signer" | "region" | "endpoint">;
+
+/** @return the content key of what `parts` name in the account's `service`: `service`, then a
+ * digest of what identifies the credentials it is read with, the region and endpoint requests
+ * go to, and `parts`, which may hold secrets. */
+export function getContentKey(account: IAccountSettings, service: string, ...parts: string[]): string {
+  const { credentials, region, endpoint } = account;
+  const digest = hashString([credentials, region, endpoint?.toUnmaskedString() ?? "", ...parts].join("\n"));
+  return `${service} ${digest}`;
+}

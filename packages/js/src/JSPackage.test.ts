@@ -28,11 +28,9 @@ import {
   MemoryFile,
   PackageFileSet,
   PackageGraphBuilder,
-  ResolutionContext,
+  TargetContext,
   RunnableArgument,
   RunnableFileSet,
-  SecureString,
-  SILENT_REPORT,
   SymlinkFile,
   toArgv,
   TREE_MOUNT,
@@ -71,15 +69,9 @@ const NODE = RunnableFileSet.forEntry(new Map([["bin/node", new MemoryFile(Buffe
 const POOL = { ensureTree: () => Computable.resolve("unused") };
 
 /** A consumer whose `NODE` names {@link NODE}. */
-const NODE_CONTEXT: ResolutionContext = {
-  name: "test",
-  operation: "build",
-  getGlobalString: () => Computable.resolve(SecureString.of("build")),
-  launchedBy: (runnable, interpreter) =>
+const NODE_CONTEXT: Pick<TargetContext, "launchedBy"> = {
+  launchedBy: (runnable: RunnableFileSet, interpreter: string) =>
     interpreter === "NODE" ? runnable.launchedBy(NODE, POOL) : Computable.reject(new Error(interpreter)),
-  memoize: (_tag, _key, create) => create("unused"),
-  reshape: (_tag, file, convert) => file.readString().then(convert),
-  runTask: (_task, run) => run(SILENT_REPORT),
 };
 
 /** Snapshot a FileSet's entries into a plain map for synchronous inspection. */

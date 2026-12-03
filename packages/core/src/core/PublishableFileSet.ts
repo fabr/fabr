@@ -19,7 +19,7 @@
 
 import { FileSet, IFile } from "./FileSet";
 import { IProvenanceStep } from "./Provenance";
-import type { RepositoryPublishRef } from "./Repository";
+import type { RepositoryPublishRef } from "./RepositoryWriter";
 
 /**
  * The artifact one `sync` member publishes, as files (npm: `<name>-<version>.tgz`

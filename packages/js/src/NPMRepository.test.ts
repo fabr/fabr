@@ -51,12 +51,13 @@ import {
   parseName,
   parseRouteKey,
   parseVersion,
-  PartialRepositoryRef,
+  IncompleteRef,
   RefSource,
-  Repository,
+  Namespace,
   RepositoryGroup,
   RepositoryPublishRef,
-  RepositoryRef,
+  ResolvableRef,
+  TargetRef,
   Requirement,
   RequirementResolutionError,
   ResolutionContext,
@@ -88,9 +89,9 @@ import {
 } from "./NPMProtocol";
 
 /** `ref` as the package reference a test vends it as. */
-function refOf(ref: RepositoryRef | PartialRepositoryRef): RepositoryRef {
-  if (!(ref instanceof RepositoryRef)) {
-    throw new Error(`'${ref.toString()}' names a namespace`);
+function refOf(ref: ResolvableRef | IncompleteRef | TargetRef): ResolvableRef {
+  if (!(ref instanceof ResolvableRef)) {
+    throw new Error(`'${ref.toString()}' names no requirement`);
   }
   return ref;
 }
@@ -178,7 +179,7 @@ describe("splitNpmReference", () => {
     const { projection, ...identity } = splitNpmReference(Name.fromLiteral(ref));
     return {
       /* The identity as it is written, to read beside the reference it came from. */
-      requirement: new RepositoryRef({} as RefSource, identity).toString(),
+      requirement: new ResolvableRef({} as RefSource, identity).toString(),
       ...(projection ? { projection: { pattern: projection.pattern.getSimpleName() as string, prefix: projection.prefix } } : {}),
     };
   }
@@ -212,9 +213,9 @@ describe("splitNpmReference", () => {
   it("reads a version the lexer saw as a glob, whatever projection follows it", () => {
     /* `*` (an x-range) is a glob character, so the name's literal prefix ends
      * inside the version; the boundary is found over the written text. */
-    const vend = (written: string): RepositoryRef =>
-      refOf(vendPackageRef({} as RefSource & Repository, NPM_FORMAT, parseName(written)));
-    const projectionsOf = (ref: RepositoryRef): string[][] => ref.projections.map(p => [p.pattern.toBaseString(), p.prefix]);
+    const vend = (written: string): ResolvableRef =>
+      refOf(vendPackageRef({} as RefSource & Namespace, NPM_FORMAT, parseName(written)));
+    const projectionsOf = (ref: ResolvableRef): string[][] => ref.projections.map(p => [p.pattern.toBaseString(), p.prefix]);
     expect(vend("tslib:1.14.1?").toString()).to.equal("tslib:1.14.1?");
     expect(vend("tslib:1.14.1?").override).to.equal("alternate");
     /* A marker ends a reference to a package: on one that selects its files,
@@ -237,8 +238,8 @@ describe("splitNpmReference", () => {
   it("gives a rename facet to exactly one half — the projection when there is one", () => {
     /* Which half holds the facet is what decides whether `-> ` means a package
      * rename or a file rename, so the split must never hand it to both. */
-    const vend = (written: string): RepositoryRef =>
-      refOf(vendPackageRef({} as RefSource & Repository, NPM_FORMAT, parseName(written)));
+    const vend = (written: string): ResolvableRef =>
+      refOf(vendPackageRef({} as RefSource & Namespace, NPM_FORMAT, parseName(written)));
     const projected = vend("stream-browserify:3.0.0:lib/*.js -> *.mjs");
     expect(projected.renameTo).to.equal(undefined);
     expect(projected.projections[0].pattern.getRenameTo()?.toUnmaskedString()).to.equal("*.mjs");
@@ -472,11 +473,7 @@ function npmRepository(url: string, context: TargetContext, extensions = NO_PACK
 }
 /** Deliver `refs` through a collection point, which judges them, in the
  * context the repository was built with. */
-function drive(
-  repo: object & { getRepositoryRef?: unknown },
-  refs: RepositoryRef[],
-  options?: ResolutionOptions
-): Computable<FileSet[]> {
+function drive(repo: object, refs: ResolvableRef[], options?: ResolutionOptions): Computable<FileSet[]> {
   return collectLists(machineryContexts.get(repo)! as unknown as ResolutionContext, [refs], options).then(
     ([delivered]) => delivered
   ) as Computable<FileSet[]>;
@@ -527,7 +524,7 @@ describe("cyclic dependency closures through resolve + materialize", () => {
       [`${REG}/tarball/pong.tgz`]: packageTarball("pong.marker"),
     };
     const repo = npmRepository(REG, fakeContext("build", served, []));
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("ping:1.0.0")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("ping:1.0.0")));
 
     const [delivered] = await toPromise(drive(repo, [ref]));
     const ping = delivered as PackageFileSet;
@@ -573,10 +570,7 @@ describe("NPMRepository package extensions", () => {
 
   async function cssOf(extensions: PackageExtensions): Promise<PackageFileSet> {
     const repo = npmRepository(REG, fakeContext("build", served, []), extensions);
-    const refs = [
-      refOf(repo.getRepositoryRef(Name.fromLiteral("widget:1.0.0"))),
-      refOf(repo.getRepositoryRef(Name.fromLiteral("react:18.0.0"))),
-    ];
+    const refs = [refOf(repo.lookup(Name.fromLiteral("widget:1.0.0"))), refOf(repo.lookup(Name.fromLiteral("react:18.0.0")))];
     const [widget] = await toPromise(drive(repo, refs));
     return (widget as PackageFileSet).packages[0];
   }
@@ -608,16 +602,17 @@ describe("NPMRepository resolveAll under files", () => {
       [`${REG}/tarball/2.4.1.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, served, fetched));
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("@parcel/watcher:2.4.1")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("@parcel/watcher:2.4.1")));
 
     const [delivered] = await toPromise(drive(repo, [ref]));
 
-    expect(delivered).to.be.instanceOf(PackageFileSet);
-    const pkg = delivered as PackageFileSet;
-    expect(pkg.packageName).to.equal("@parcel/watcher");
-    expect(pkg.version).to.equal("2.4.1");
-    expect(pkg.dependencies).to.deep.equal([]);
-    expect([...pkg].map(([name]) => name).sort()).to.deep.equal(["index.js", "package.json"]);
+    /* Read for its files: plain files, no package. */
+    expect(delivered).to.be.instanceOf(FileSet);
+    expect(delivered).to.not.be.instanceOf(PackageFileSet);
+    expect([...(delivered as FileSet)].map(([name]) => name).sort()).to.deep.equal(["index.js", "package.json"]);
+    /* Its provenance: one source-path step over the package's resolution. */
+    const origin = (delivered as FileSet).origin;
+    expect([origin?.kind, origin?.parent?.kind]).to.deep.equal(["source-path", "package-resolution"]);
     /* Only the root's own metadata (its packument, then its version document,
      * the packument not being served) + tarball were fetched — never the dep. */
     expect(fetched).to.deep.equal([`${REG}/@parcel%2fwatcher`, `${REG}/@parcel%2fwatcher/2.4.1`, `${REG}/tarball/2.4.1.tgz`]);
@@ -646,7 +641,7 @@ describe("NPMRepository resolveAll under files", () => {
     const repo = new NPMRepository(SecureString.masked(REG, "${ENV.REGISTRY}"), context, null, NO_PACKAGE_EXTENSIONS);
     machineryContexts.set(repo, context);
     for (const name of ["near:1.0.0", "far:1.0.0"]) {
-      await toPromise(drive(repo, [refOf(repo.getRepositoryRef(Name.fromLiteral(name)))]));
+      await toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral(name)))]));
     }
     expect(fetched).to.include.members([`${REG}/tarball/near.tgz`, "https://cdn.example.net/far.tgz"]);
     expect(shown).to.include.members(["${ENV.REGISTRY}/tarball/near.tgz", "https://cdn.example.net/far.tgz"]);
@@ -689,16 +684,16 @@ describe("NPMRepository resolveAll under files", () => {
       [`${REG}/tarball/1.2.0.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, served, fetched));
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("left-pad:^1.2.0")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:^1.2.0")));
 
-    const [delivered] = await toPromise(drive(repo, [ref]));
+    await toPromise(drive(repo, [ref]));
 
-    expect((delivered as PackageFileSet).version).to.equal("1.2.0");
+    expect(fetched).to.include(`${REG}/tarball/1.2.0.tgz`);
   });
 
   it("rejects projecting into a floorless version", async () => {
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, {}, []));
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("left-pad:*")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:*")));
 
     const err = await rejection(() => drive(repo, [ref]));
     expect(err.message).to.match(/without a version lower bound/);
@@ -716,7 +711,7 @@ describe("NPMRepository file requests", () => {
   };
   /* `extracted` says whether the references' projections are extracted as
    * files or stay pending over the package behind them. */
-  const collect = (repo: NPMRepository, refs: RepositoryRef[], extracted = true): Promise<unknown[]> =>
+  const collect = (repo: NPMRepository, refs: ResolvableRef[], extracted = true): Promise<unknown[]> =>
     toPromise(
       collectLists(machineryContexts.get(repo)! as unknown as ResolutionContext, [refs], undefined, [extracted]).then(
         ([delivered]) => delivered
@@ -728,7 +723,7 @@ describe("NPMRepository file requests", () => {
     /* left-pad@1.2.0's dependency is not served: walking its closure would
      * reject with 'unexpected fetch'. */
     const repo = npmRepository(REG, fakeContext("build", served, fetched));
-    const [delivered] = await collect(repo, [refOf(repo.getRepositoryRef(parseName("left-pad:1.2.0:index.js")))]);
+    const [delivered] = await collect(repo, [refOf(repo.lookup(parseName("left-pad:1.2.0:index.js")))]);
 
     expect(delivered).to.be.instanceOf(FileSetRef);
     const base = (delivered as FileSetRef).source;
@@ -741,8 +736,8 @@ describe("NPMRepository file requests", () => {
     const fetched: string[] = [];
     const repo = npmRepository(REG, fakeContext("build", served, fetched));
     const [files, app] = await collect(repo, [
-      refOf(repo.getRepositoryRef(parseName("left-pad:1.2.0:index.js"))),
-      refOf(repo.getRepositoryRef(parseName("app:1.0.0"))),
+      refOf(repo.lookup(parseName("left-pad:1.2.0:index.js"))),
+      refOf(repo.lookup(parseName("app:1.0.0"))),
     ]);
 
     expect((files as FileSetRef).source).to.not.be.instanceOf(PackageFileSet);
@@ -752,7 +747,7 @@ describe("NPMRepository file requests", () => {
 
   it("stays a package request where its consumer keeps the package", async () => {
     const repo = npmRepository(REG, fakeContext("build", served, []));
-    const ref = refOf(repo.getRepositoryRef(parseName("left-pad:1.3.0:index.js")));
+    const ref = refOf(repo.lookup(parseName("left-pad:1.3.0:index.js")));
     const [delivered] = await collect(repo, [ref], false);
 
     expect((delivered as FileSetRef).source).to.be.instanceOf(PackageFileSet);
@@ -911,18 +906,17 @@ describe("NPMRepository lowestAvailable", () => {
 });
 
 describe("NPMRepository children", () => {
-  it("vends a name stating no version as an incomplete reference, for the rest of the name to complete", () => {
+  it("vends a name stating no version as an incomplete reference, for the rest of the name to complete", async () => {
     const repo = npmRepository(REG, fakeContext("build", {}, []));
-    const namespace = repo.getRepositoryRef(parseName("left-pad"));
-    expect(namespace).to.be.instanceOf(PartialRepositoryRef);
-    expect((namespace as PartialRepositoryRef).name).to.equal("left-pad");
+    const namespace = repo.lookup(parseName("left-pad"));
+    expect(namespace).to.be.instanceOf(IncompleteRef);
+    expect((namespace as IncompleteRef).name).to.equal("left-pad");
     /* The rest of the name completes it. */
-    expect(refOf((namespace as PartialRepositoryRef).getRepositoryRef(parseName("1.6.0"), ":") as RepositoryRef).toString()).to.equal(
-      "left-pad:1.6.0"
-    );
+    const completed = await toPromise((namespace as IncompleteRef).lookup(parseName("1.6.0"), ":"));
+    expect(refOf(completed as ResolvableRef).toString()).to.equal("left-pad:1.6.0");
     /* A marker or a rename still asks for a package, which needs a version. */
-    expect(repo.getRepositoryRef(parseName("left-pad!"))).to.be.instanceOf(RepositoryRef);
-    expect(repo.getRepositoryRef(parseName("left-pad -> pad"))).to.be.instanceOf(RepositoryRef);
+    expect(repo.lookup(parseName("left-pad!"))).to.be.instanceOf(ResolvableRef);
+    expect(repo.lookup(parseName("left-pad -> pad"))).to.be.instanceOf(ResolvableRef);
   });
 
   it("lists a package's published versions newest first, each pinned exactly, from a fresh packument", async () => {
@@ -930,10 +924,10 @@ describe("NPMRepository children", () => {
     const served = { [`${REG}/left-pad`]: packumentOf("left-pad", ["1.0.0", "2.0.0", "1.6.0"]) };
     const repo = npmRepository(REG, fakeContext("build", served, fetched));
 
-    const children = await toPromise(new PartialRepositoryRef(repo, "left-pad", undefined, "@npm").children());
+    const children = await toPromise(new IncompleteRef(repo, "left-pad", undefined, "@npm").children());
 
     expect([...children.keys()]).to.deep.equal(["2.0.0", "1.6.0", "1.0.0"]);
-    const pinned = children.get("1.6.0") as RepositoryRef;
+    const pinned = children.get("1.6.0") as ResolvableRef;
     expect(pinned.toString()).to.equal("left-pad:1.6.0");
     expect(fetched).to.deep.equal([`${REG}/left-pad`]);
   });
@@ -942,12 +936,12 @@ describe("NPMRepository children", () => {
     const url = `${REG}/no-such-package-xyzzy`;
     const repo = npmRepository(REG, fakeContext("build", { [url]: new HttpStatusError(404, url) }, []));
 
-    const missing = await rejection(() => toPromise(new PartialRepositoryRef(repo, "no-such-package-xyzzy").children()));
+    const missing = await rejection(() => toPromise(new IncompleteRef(repo, "no-such-package-xyzzy").children()));
     expect(missing).to.be.instanceOf(RequirementResolutionError);
     expect(missing.message).to.equal("no package 'no-such-package-xyzzy' is published");
-    const whole = await rejection(() => toPromise(new PartialRepositoryRef(repo).children()));
+    const whole = await rejection(() => toPromise(new IncompleteRef(repo).children()));
     expect(whole.message).to.equal(`the registry at ${REG} cannot list every package it holds`);
-    const scope = await rejection(() => toPromise(new PartialRepositoryRef(repo, "@types").children()));
+    const scope = await rejection(() => toPromise(new IncompleteRef(repo, "@types").children()));
     expect(scope.message).to.equal(`the registry at ${REG} cannot list every package in @types`);
   });
 });
@@ -1795,7 +1789,7 @@ describe("NPMRepository read authentication", () => {
       REG,
       authCapturingContext(FILES_OPERATION, served, captured, "//registry.example.org/:_authToken=secret-token")
     );
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("left-pad:1.2.0")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:1.2.0")));
 
     await toPromise(drive(repo, [ref]));
 
@@ -1814,7 +1808,7 @@ describe("NPMRepository read authentication", () => {
       [`${REG}/tarball/1.2.0.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, authCapturingContext(FILES_OPERATION, served, captured));
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("left-pad:1.2.0")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:1.2.0")));
 
     await toPromise(drive(repo, [ref]));
 
@@ -1845,8 +1839,8 @@ describe("override markers", () => {
    * fidelity this harness must exercise. */
   /* Refs stamped with the alias a build file would have written them under,
    * so suggestions render pasteably. */
-  const refsFor = (repo: NPMRepository, names: string[]): RepositoryRef[] =>
-    names.map(name => refOf(repo.getRepositoryRef(parseName(name))).withRepositoryName("@npm"));
+  const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] =>
+    names.map(name => refOf(repo.lookup(parseName(name))).withRepositoryName("@npm"));
 
   it("judges a collection whose every reference is a projection kept in its package", async () => {
     /* A needs C ~1.5 and B needs C ^2.5, so two versions of C ship. Each
@@ -2147,8 +2141,8 @@ describe("merged layout across a batch", () => {
   };
   /* Refs stamped with the alias a build file would have written them under,
    * so suggestions render pasteably. */
-  const refsFor = (repo: NPMRepository, names: string[]): RepositoryRef[] =>
-    names.map(name => refOf(repo.getRepositoryRef(parseName(name))).withRepositoryName("@npm"));
+  const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] =>
+    names.map(name => refOf(repo.lookup(parseName(name))).withRepositoryName("@npm"));
 
   it("keeps a member on the version its edge binds across a merge with a sibling delivery", async () => {
     const repo = npmRepository(REG, fakeContext("build", served, []));
@@ -2183,14 +2177,13 @@ describe("package rename", () => {
   };
   /* Refs stamped with the alias a build file would have written them under,
    * so suggestions render pasteably. */
-  const refsFor = (repo: NPMRepository, names: string[]): RepositoryRef[] =>
-    names.map(name => refOf(repo.getRepositoryRef(parseName(name))));
+  const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] => names.map(name => refOf(repo.lookup(parseName(name))));
 
   it("delivers the package under the written name, and mounts it there", async () => {
     const repo = npmRepository(REG, fakeContext("build", served, []));
-    /* collectLists, not resolveBatch: the rename is applied where
-     * every delivery is finished (RepositoryRef.applyTo), which is the
-     * collection point's job, not the repository's. */
+    /* collectLists, not resolveBatch: the collection point applies the
+     * rename as it finishes each entry (ResolvableRef.applyTo); the
+     * repository does not. */
     const [delivered] = await toPromise(
       collectLists(machineryContexts.get(repo)! as unknown as ResolutionContext, [
         refsFor(repo, ["stream-browserify:3.0.0 -> stream"]),
@@ -2366,7 +2359,7 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    const ref = refOf(repo.getRepositoryRef(Name.fromLiteral("app:1.0.0")));
+    const ref = refOf(repo.lookup(Name.fromLiteral("app:1.0.0")));
 
     const [delivered] = await toPromise(drive(repo, [ref]));
     const app = delivered as PackageFileSet;
@@ -2389,7 +2382,7 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    await toPromise(drive(repo, [refOf(repo.getRepositoryRef(Name.fromLiteral("app:1.0.0")))]));
+    await toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral("app:1.0.0")))]));
     expect(memoKeys).to.have.lengthOf(1);
     expect(memoKeys[0]).to.contain(NPM_FORMAT.resolutionTag);
     expect(memoKeys[0]).to.contain(`@scope/*=${PRIV}`);
@@ -2400,7 +2393,7 @@ describe("multi-route domains (repository groups)", () => {
     /* A closed domain (no catch-all): not an error class of its own — the
      * domain simply does not serve the package. */
     const repo = groupDomain(fakeContext("build", served, []), [["@scope/*", PRIV]]);
-    const err = await rejection(() => toPromise(drive(repo, [refOf(repo.getRepositoryRef(Name.fromLiteral("left-pad:1.0.0")))])));
+    const err = await rejection(() => toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral("left-pad:1.0.0")))])));
     expect(err.message).to.contain("has no route serving 'left-pad'");
     expect(err.message).to.contain("@scope/*");
   });
@@ -2425,7 +2418,7 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    const err = await rejection(() => toPromise(drive(repo, [refOf(repo.getRepositoryRef(Name.fromLiteral("app:1.0.0")))])));
+    const err = await rejection(() => toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral("app:1.0.0")))])));
     expect(err.message).to.contain("@scope/native@1.0.0 is not supported for the target platform");
   });
 

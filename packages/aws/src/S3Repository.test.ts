@@ -26,22 +26,25 @@ import {
   Computable,
   FetchOptions,
   FileSet,
+  FileSource,
   IFetchContext,
   IFetchRequest,
   IFile,
   ITaskReport,
   MemoryFile,
-  Name,
   NamespaceRef,
   openUrlStream,
   parseName,
-  PartialRepositoryRef,
+  IncompleteRef,
   PublishStatus,
   RepositoryPublishRef,
-  RepositoryRef,
+  ResolvableRef,
   SecureString,
   TargetContext,
   TaskProgress,
+  TargetRef,
+  Name,
+  holdsNodes,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { S3PublishRef } from "./S3Publish";
@@ -214,6 +217,13 @@ function fetchingContext(options: Array<FetchOptions | undefined>): TargetContex
         })
       );
     },
+    /* Projects as a configuration does over files in hand, entering no archive. */
+    project: (sources: FileSet[], { pattern, prefix }: { pattern: Name; prefix: string }) =>
+      Computable.forAll(
+        sources.map(files => files.find(pattern, prefix)),
+        (...found: FileSet[]) => found
+      ),
+    ...holdsNodes(),
   } as unknown as TargetContext;
 }
 
@@ -229,33 +239,16 @@ function accountAt(store: IFakeStore, options: Array<FetchOptions | undefined> =
   });
 }
 
-/** Vend the reference `name`, written after `separator`, makes in `source`, following a namespace's members as looking it up does. */
-function refIn(source: unknown, name: Name, separator: ":" | "/"): Computable<unknown> {
-  if (source instanceof NamespaceRef) {
-    const literal = name.getLiteralPrefix();
-    const end = literal.search(/[:/]/);
-    const first = end === -1 ? literal : literal.substring(0, end);
-    return source
-      .get(first, separator)
-      .then(member => (end === -1 ? member : refIn(member, name.substring(end + 1), literal[end] as ":" | "/")));
-  }
-  const ref = (source as PartialRepositoryRef).getRepositoryRef(name, separator);
-  return Computable.resolve(ref);
+/** Look up `name`, written after `@aws:`, in `account`. */
+function refOf(account: AwsAccount, name: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+  return new NamespaceRef(account, "@aws").lookup(parseName(name), ":");
 }
 
-/** Vend the reference `name`, written after `@aws:`, makes, as looking it up does. */
-function refOf(account: AwsAccount, name: string): Computable<RepositoryRef | PartialRepositoryRef> {
-  return refIn(new NamespaceRef(account, "@aws"), parseName(name), ":") as Computable<RepositoryRef | PartialRepositoryRef>;
-}
-
-/** Vend the publish ref `coordinate`, written after `@aws:`, makes, as a `sync` member's does. */
+/** Vend the publish ref `coordinate`, written after `@aws:`, makes, as a `sync` member's does; a throw rejects. */
 function publishRefOf(account: AwsAccount, coordinate: string): Computable<RepositoryPublishRef> {
-  const name = parseName(coordinate);
-  const literal = name.getLiteralPrefix();
-  const end = literal.indexOf(":");
-  return new NamespaceRef(account, "@aws")
-    .get(literal.substring(0, end), ":")
-    .then(member => (member as PartialRepositoryRef).getRepositoryPublishRef(name.substring(end + 1), ":"));
+  return Computable.resolve(undefined).then(() =>
+    new NamespaceRef(account, "@aws").getRepositoryPublishRef(parseName(coordinate), ":")
+  );
 }
 
 /** @return the error `outcome` rejects with, or undefined where it resolves. */
@@ -268,11 +261,17 @@ function failureOf(outcome: Computable<unknown>): Promise<Error | undefined> {
   );
 }
 
-/** Resolve `name`, written after `@aws:`, to the objects it reaches, before its projections select among them. */
+/** Resolve `name`, written after `@aws:`, to the objects its projection selects from its bucket, as the reference's projection does directly. */
 function objectsOf(account: AwsAccount, name: string): Computable<FileSet> {
   return refOf(account, name).then(ref => {
-    expect(ref).to.be.instanceOf(RepositoryRef);
-    return ((ref as RepositoryRef).source as S3Repository).resolve(ref as RepositoryRef);
+    expect(ref).to.be.instanceOf(TargetRef);
+    const target = ref as TargetRef;
+    const [{ pattern, prefix }] = target.projections;
+    return (target.source as S3Repository)
+      .resolvedTarget(target.name)
+      .then(node =>
+        (node.content.files() as Computable<ReadonlyArray<FileSource>>).then(([objects]) => objects.find(pattern, prefix))
+      );
   });
 }
 
@@ -344,9 +343,9 @@ describe("the S3 service of an AWS account", () => {
 
   it("projects the key from a ':', keeping the bucket in the name after a '/'", async () => {
     const account = accountAt(store);
-    const colon = (await refOf(account, "s3:acme:v3/model.bin")) as RepositoryRef;
-    const slash = (await refOf(account, "s3:acme/v3/model.bin")) as RepositoryRef;
-    expect(colon.name).to.equal("acme");
+    const colon = (await refOf(account, "s3:acme:v3/model.bin")) as TargetRef;
+    const slash = (await refOf(account, "s3:acme/v3/model.bin")) as TargetRef;
+    expect([colon.name, slash.name]).to.deep.equal(["acme", "acme"]);
     expect(colon.repositoryName).to.equal("@aws:s3");
     expect(colon.projections.map(({ pattern, prefix }) => [pattern.toUnmaskedString(), prefix])).to.deep.equal([["v3/model.bin", ""]]);
     expect(slash.projections.map(({ pattern, prefix }) => [pattern.toUnmaskedString(), prefix])).to.deep.equal([
@@ -356,7 +355,7 @@ describe("the S3 service of an AWS account", () => {
 
   it("lists the bucket from a pattern's literal head, a page at a time, leaving folder markers out", async () => {
     const files = await objectsOf(accountAt(store), "s3:acme:assets/*.png");
-    expect(namesOf(files).sort()).to.deep.equal(["assets/a.png", "assets/b.png", "assets/notes.txt"]);
+    expect(namesOf(files).sort()).to.deep.equal(["assets/a.png", "assets/b.png"]);
     expect(store.requests.filter(({ path }) => path.includes("list-type")).length).to.equal(4);
   });
 
@@ -383,27 +382,28 @@ describe("the S3 service of an AWS account", () => {
     const account = accountAt(store);
     const service = await refOf(account, "s3");
     const bucket = await refOf(account, "s3:acme");
-    expect(service).to.be.instanceOf(PartialRepositoryRef);
-    expect((service as PartialRepositoryRef).toString()).to.equal("@aws:s3");
-    expect((bucket as PartialRepositoryRef).toString()).to.equal("@aws:s3:acme");
+    expect(service).to.be.instanceOf(NamespaceRef);
+    expect((service as NamespaceRef).toString()).to.equal("@aws:s3");
+    expect(bucket).to.be.instanceOf(IncompleteRef);
+    expect((bucket as IncompleteRef).toString()).to.equal("@aws:s3:acme");
   });
 
   it("lists a bucket one level at a time", async () => {
     const account = accountAt(store);
-    const bucket = (await refOf(account, "s3:acme")) as PartialRepositoryRef;
+    const bucket = (await refOf(account, "s3:acme")) as IncompleteRef;
     const children = await bucket.children();
     expect([...children.keys()]).to.deep.equal(["assets", "v3"]);
-    const assets = children.get("assets") as PartialRepositoryRef;
+    const assets = children.get("assets") as IncompleteRef;
     expect([...(await assets.children()).keys()]).to.deep.equal(["a.png", "b.png", "notes.txt"]);
   });
 
   it("lists the account's buckets, a page at a time", async () => {
     await store.close();
     store = await startStore({ ...OBJECTS }, [], ["zeta", "acme", "beta"]);
-    const service = (await refOf(accountAt(store), "s3")) as PartialRepositoryRef;
+    const service = (await refOf(accountAt(store), "s3")) as IncompleteRef;
     const children = await service.children();
     expect([...children.keys()]).to.deep.equal(["acme", "beta", "zeta"]);
-    expect((children.get("acme") as PartialRepositoryRef).name).to.equal("acme");
+    expect((children.get("acme") as IncompleteRef).name).to.equal("acme");
     expect(store.requests.map(({ path }) => path)).to.deep.equal([
       "/?max-buckets=10000",
       "/?continuation-token=1&max-buckets=10000",
@@ -414,7 +414,7 @@ describe("the S3 service of an AWS account", () => {
   it("says what listing the buckets needs where the credentials may not", async () => {
     await store.close();
     store = await startStore({ ...OBJECTS }, [], "refused");
-    const service = (await refOf(accountAt(store), "s3")) as PartialRepositoryRef;
+    const service = (await refOf(accountAt(store), "s3")) as IncompleteRef;
     const err = await service.children().then(
       () => undefined,
       e => e as Error

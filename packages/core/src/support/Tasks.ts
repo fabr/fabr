@@ -72,7 +72,7 @@ export interface IFetchTask {
    *  file's path); the URL alone is opaque. */
   resource: string;
   /** `content` where the fetch gets content the build uses, `index` where it
-   *  reads a registry's index (a packument, per-version metadata). */
+   *  reads a repository's index (a packument, per-version metadata). */
   role: "content" | "index";
 }
 

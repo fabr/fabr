@@ -33,11 +33,11 @@ import {
   Computable,
   declaredRequirement,
   Dependency,
-  dependencyName,
   FabrError,
   FileSet,
   IFile,
   isRepositoryReader,
+  isSelection,
   MemoryFile,
   MetadataMap,
   MetadataValue,
@@ -49,8 +49,9 @@ import {
   packageCoordinateOf,
   packageCoordinates,
   RepositoryPublishRef,
-  RepositoryRef,
+  ResolvableRef,
   RepositoryWriter,
+  TargetRef,
 } from "@fabr-build/core";
 import { MAVEN_FORMAT, mavenVariantOf, splitMavenName } from "./MavenProtocol";
 import { MAVEN_VERSIONS, MavenVersion } from "./MavenVersion";
@@ -348,8 +349,9 @@ function artifactOf(destination: RepositoryPublishRef, content: FileSet): { file
 
 /**
  * Make the POM entry for one of the member package's dependencies, `dep`:
- * - for a repository's reference, the version {@link declaredRequirement}
- *   records, as a `<dependency>`, or where the bound package has no files (a
+ * - for a repository's reference or a catalog's member, the version
+ *   {@link declaredRequirement} records (a member's as the catalog wrote
+ *   it), as a `<dependency>`, or where the bound package has no files (a
  *   BOM), as a `bom` entry to import in `<dependencyManagement>`;
  * - for a target of the project, the coordinate the release publishes that
  *   target at.
@@ -359,25 +361,28 @@ function artifactOf(destination: RepositoryPublishRef, content: FileSet): { file
  */
 function pomDependencyOf(
   destination: RepositoryPublishRef,
-  pkg: PackageFileSet,
   dep: Dependency,
   targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
 ): Computable<{ dependency?: PomDependency; bom?: PomDependency }> {
-  return declaredRequirement(dep).then(declared => {
+  const { reference } = dep;
+  /* A repository's reference, or a target that is a version a resolution chose. */
+  const chosen =
+    reference instanceof TargetRef
+      ? reference.source.resolvedTarget(reference.name).then(isSelection)
+      : Computable.resolve(reference instanceof ResolvableRef);
+  return Computable.forAll([declaredRequirement(dep), chosen] as const, (declared, published) => {
     if (declared === undefined) {
       return {};
     }
-    const provided = pkg.provided.get(dependencyName(dep));
+    const { provided } = dep;
     /* An expected provided requirement is `provided`-scoped, an optional one
      * `optional`. One passed on to a consumer's run collection alone is
      * `runtime`-scoped; one passed on to its compile alone is compile-scoped
      * (Maven's default), as Gradle writes `compileOnlyApi`, Maven having no
      * scope for it. */
-    const scope =
-      provided === "expected" ? { scope: "provided" } : pkg.usedFor.get(dependencyName(dep)) === "run" ? { scope: "runtime" } : {};
+    const scope = provided === "expected" ? { scope: "provided" } : dep.usage === "run" ? { scope: "runtime" } : {};
     const optional = provided === "optional";
-    const { reference } = dep;
-    if (reference instanceof RepositoryRef) {
+    if (published) {
       if (declared.versionConstraint === undefined) {
         throw new FabrError(`cannot publish ${destination.toString()}: no version to record for '${reference.toString()}'`);
       }
@@ -436,7 +441,7 @@ export function packageMavenMember(
   const { file, extension } = artifactOf(destination, content);
   const edges = content instanceof PackageFileSet ? content.dependencies : [];
   return Computable.forAll(
-    edges.map(dep => pomDependencyOf(destination, content as PackageFileSet, dep, targets)),
+    edges.map(dep => pomDependencyOf(destination, dep, targets)),
     (...recorded: Array<{ dependency?: PomDependency; bom?: PomDependency }>) => recorded
   ).then(recorded =>
     file.getBuffer().then(bytes => {

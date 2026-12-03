@@ -19,7 +19,7 @@
 
 import { expect } from "chai";
 import { Computable } from "@fabr-build/core";
-import { coordinateText, EffectivePom, effectivePom, parsePom, passedOnDependencies, PomCoordinate } from "./Pom";
+import { coordinateText, EffectivePom, effectivePom, parsePom, passedOnDependencies, PomCoordinate, pomVersion } from "./Pom";
 import { parseXml } from "./Xml";
 
 /* jackson-databind's shape: versions come from a parent's properties, and the
@@ -234,6 +234,30 @@ describe("parsePom", () => {
   it("refuses a document that is not a POM", () => {
     expect(() => parsePom("<metadata/>", "x.pom")).to.throw(/x.pom is not a POM/);
     expect(() => parsePom("<project><groupId>g</groupId></project>", "x.pom")).to.throw(/no artifactId/);
+  });
+});
+
+describe("pomVersion", () => {
+  const pom = (inner: string): string => `<project><artifactId>legacy</artifactId>${inner}</project>`;
+
+  it("reads a POM's own version, else its parent's, through its own properties", () => {
+    expect(pomVersion(pom("<version>1.2</version>"), "legacy.pom")).to.equal("1.2");
+    expect(
+      pomVersion(pom("<parent><groupId>g</groupId><artifactId>p</artifactId><version>3.0</version></parent>"), "legacy.pom")
+    ).to.equal("3.0");
+    expect(pomVersion(pom("<version>${revision}</version><properties><revision>4.1</revision></properties>"), "legacy.pom")).to.equal(
+      "4.1"
+    );
+  });
+
+  it("gives no version for a POM that declares none", () => {
+    expect(pomVersion(pom(""), "legacy.pom")).to.equal(undefined);
+  });
+
+  it("refuses a version referring to a property the POM does not define", () => {
+    expect(() => pomVersion(pom("<version>${revision}</version>"), "legacy.pom")).to.throw(
+      "legacy.pom: its version '${revision}' refers to a property the POM does not define"
+    );
   });
 });
 

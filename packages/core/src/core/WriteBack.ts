@@ -36,7 +36,7 @@ import { Name } from "./Name";
 import { writeFile } from "./FSWrapper";
 import { stageWrite } from "./Staging";
 import { IProvenanceStep } from "./Provenance";
-import type { SourceRef } from "./Repository";
+import type { SourceRef } from "./Namespace";
 
 /**
  * One offered write: content named relative to an input it belongs beside (a

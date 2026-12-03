@@ -26,7 +26,7 @@ import {
   IBuildFileContents,
   declPosn,
   getDeclKindName,
-  IResolvableDecl,
+  ILookupDecl,
   INamedDecl,
   IPropertyDecl,
   ITargetDecl,
@@ -34,7 +34,14 @@ import {
   propertyTypeName,
 } from "./AST";
 import { NAME_COMPONENT_SEPARATOR } from "../core/Name";
-import { IPropertyEntry, isNamespaceNode, Namespace, NamespaceEntry, NamespaceNode, newNamespaceNode } from "./Namespace";
+import {
+  IPropertyEntry,
+  isNamespaceNode,
+  DeclaredNamespace,
+  NamespaceEntry,
+  NamespaceNode,
+  newNamespaceNode,
+} from "./DeclaredNamespace";
 
 const DIAG_DUPLICATE_DECL = Diagnostic.Error<{ kind: string; name: string; loc: ISourcePosition }>(
   "Duplicate declaration of {kind} '{name}'"
@@ -74,7 +81,7 @@ export class NamespaceBuilder {
   private log: Log;
   private root: NamespaceNode;
   /** Declarations superseded as they were added, validated with the rest by {@link validate}. */
-  private superseded: IResolvableDecl[] = [];
+  private superseded: ILookupDecl[] = [];
   /** Each file's private declarations, by the file's name. */
   private readonly scopes = new Map<string, NamespaceNode>();
 
@@ -101,7 +108,7 @@ export class NamespaceBuilder {
           return true;
         }
       } else {
-        return this.addResolvableDecl(parent, simpleName, decl, "decls");
+        return this.addLookupDecl(parent, simpleName, decl, "decls");
       }
     }
     return false;
@@ -109,11 +116,11 @@ export class NamespaceBuilder {
 
   /** Add a `default` declaration under its name in `root`; returns false,
    *  having reported the conflict, where it could not be added. */
-  public addDefaultDecl(decl: IResolvableDecl, root: NamespaceNode = this.root): boolean {
+  public addDefaultDecl(decl: ILookupDecl, root: NamespaceNode = this.root): boolean {
     const nameParts = declName(decl).split(NAME_COMPONENT_SEPARATOR);
     const simpleName = nameParts.pop()!;
     const parent = this.getNodeFor(root, nameParts, decl);
-    return parent ? this.addResolvableDecl(parent, simpleName, decl, "defaults") : false;
+    return parent ? this.addLookupDecl(parent, simpleName, decl, "defaults") : false;
   }
 
   /**
@@ -132,7 +139,7 @@ export class NamespaceBuilder {
    * - Anything else (two targets, a target and an ordinary property, a target
    *   and a namespace) conflicts.
    */
-  private addResolvableDecl(node: NamespaceNode, simpleName: string, decl: IResolvableDecl, tier: "decls" | "defaults"): boolean {
+  private addLookupDecl(node: NamespaceNode, simpleName: string, decl: ILookupDecl, tier: "decls" | "defaults"): boolean {
     const existing = node.content.get(simpleName);
     if (decl.kind === DeclKind.Target) {
       if (tier === "defaults") {
@@ -222,8 +229,8 @@ export class NamespaceBuilder {
   }
 
   /** @return the public namespace, which reads what is added later too. */
-  public toNamespace(): Namespace {
-    return Namespace.of(this.root);
+  public toNamespace(): DeclaredNamespace {
+    return DeclaredNamespace.of(this.root);
   }
 
   /**
@@ -253,15 +260,15 @@ export class NamespaceBuilder {
   /** @return the names of the files that declare `name` privately, in name order. */
   public getPrivateFiles(name: string): string[] {
     return [...this.scopes]
-      .filter(([, scope]) => Namespace.of(scope).getDecl(name) !== undefined)
+      .filter(([, scope]) => DeclaredNamespace.of(scope).getDecl(name) !== undefined)
       .map(([file]) => file)
       .sort();
   }
 
   /** @return the namespace of the private names of the file named `file`, or undefined where it declares none. */
-  public getScope(file: string): Namespace | undefined {
+  public getScope(file: string): DeclaredNamespace | undefined {
     const scope = this.scopes.get(file);
-    return scope === undefined ? undefined : Namespace.of(scope);
+    return scope === undefined ? undefined : DeclaredNamespace.of(scope);
   }
 
   /** Get the node for the namespace path `parts` under `root`, making the
@@ -290,7 +297,7 @@ export class NamespaceBuilder {
 
   /** Look up the targetdef `name` with what it inherits. */
   private resolveTargetDef(name: string): ITargetDefDecl | undefined {
-    return Namespace.of(this.root).getTargetDef(name);
+    return DeclaredNamespace.of(this.root).getTargetDef(name);
   }
 
   /**
@@ -299,7 +306,7 @@ export class NamespaceBuilder {
    * keeps the base's type and does not make a required property optional.
    */
   private validateInheritance(parsed: (decl: { source: IBuildFile }) => boolean): void {
-    const namespace = Namespace.of(this.root);
+    const namespace = DeclaredNamespace.of(this.root);
     for (const def of this.root.targetDefs.values()) {
       if (def.extends === undefined || !parsed(def)) {
         continue;

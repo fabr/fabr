@@ -35,11 +35,11 @@ import { Computable } from "../core/Computable";
 import { FabrError, toError } from "../core/Errors";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
 import { Name, NamePartKind } from "../core/Name";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
-import { PackageFileSet, PackageGraphBuilder } from "../core/PackageFileSet";
-import { chainSteps, IProvenanceStep } from "../core/Provenance";
+import { IncompleteRef } from "../core/IncompleteRef";
+import { PackageFileSet, PackageGraphBuilder, ResolvedNode } from "../core/PackageFileSet";
+import { TargetRef, TargetSource } from "../core/TargetRef";
 import { FABR_HOME_PROVENANCE, IFabrHomeOrigin } from "../model/Plugin";
-import { RefSource, Repository, RepositoryLookup, RepositoryPublishRef, RepositoryRef } from "../core/Repository";
+import { Namespace } from "../core/Namespace";
 import type { Reference } from "../core/Reference";
 import { compareText } from "../support/Functional";
 import { isJsonObject, readJsonFile, toJsonObject } from "../support/Json";
@@ -142,20 +142,19 @@ function readInstalled(files: FileSource, directory: string): Computable<{ manif
 }
 
 /**
- * Read the installed package `name` at `directory`, with every package it
- * depends on wired as its dependencies, each located as node locates it from
- * the requiring package's own directory, and each with the reference's `steps`
- * in its provenance. A dependency's edge is a reference by name to this
+ * Resolve the node of the installed package `name` at `directory`, keyed by
+ * its files, with the node of every package it depends on wired as its
+ * dependencies, each located as node locates it from the requiring package's
+ * own directory. A dependency's edge is a reference by name to this
  * repository. Rejects where a required dependency is not installed; a missing
  * optional one is left out.
  */
 function installedPackage(
-  repository: RefSource,
+  repository: FabrHomeRepository,
   files: FileSource,
   name: string,
-  directory: string,
-  steps: ReadonlyArray<IProvenanceStep>
-): Computable<PackageFileSet> {
+  directory: string
+): Computable<ResolvedNode> {
   const found = new Map<string, { name: string; version?: string; files: FileSet; deps: Array<[string, string]> }>();
   const started = new Set<string>();
   const visit = (pkgName: string, pkgDir: string): Computable<void> => {
@@ -186,10 +185,14 @@ function installedPackage(
   };
   return visit(name, directory).then(() => {
     const builder = new PackageGraphBuilder();
-    const nodes = new Map<string, PackageFileSet>();
+    const nodes = new Map<string, ResolvedNode>();
     for (const [pkgDir, pkg] of found) {
       const origin: IFabrHomeOrigin = { kind: FABR_HOME_PROVENANCE, directory: pkgDir };
-      nodes.set(pkgDir, builder.node(pkg.files, pkg.name, pkg.version, chainSteps(steps, origin)));
+      const own = new PackageFileSet(pkg.files, pkg.name, pkg.version, [], origin);
+      nodes.set(
+        pkgDir,
+        builder.resolved({ key: own.toManifestHash(), files: () => Computable.resolve(own) }, pkg.name, pkg.version, origin)
+      );
     }
     for (const [pkgDir, { deps }] of found) {
       builder.wire(
@@ -198,7 +201,7 @@ function installedPackage(
           const node = nodes.get(depDir)!;
           /* A reference by name to this repository, bound to the installed package. */
           return {
-            reference: new RepositoryRef(repository, { name: dep, versionConstraint: undefined }),
+            reference: repository.targetRef(dep),
             package: node.packageName === dep ? node : node.withPackageName(dep),
           };
         })
@@ -212,21 +215,29 @@ function installedPackage(
 /**
  * The repository a `fabr_home` declaration is: a reference names an installed
  * package (`@fabr-build/sass-pnp-importer`), with an optional `:projection`
- * into it; a bare scope (`@fabr-build`) names the scope, for a package name
- * to go on from.
+ * into it, as a target of this repository; a bare scope (`@fabr-build`) names
+ * the scope, for a package name to go on from. An installed package's node is
+ * the package as installed, the same under every operation, with the
+ * installed packages node would load for it as its dependencies.
  */
-export class FabrHomeRepository implements Repository, RepositoryLookup {
+export class FabrHomeRepository implements Namespace, TargetSource {
   /** `files` is a source over absolute paths whose files are copied into the
    *  blob pool (the run's `installedFileSource`); packages are looked up as
    *  node looks them up from `resolveFrom`. */
   constructor(
+    private readonly context: TargetContext,
     private readonly files: FileSource,
     private readonly resolveFrom: string = INSTALLED_FROM
   ) {}
 
+  /** @return the reference to the installed package `name`. */
+  public targetRef(name: string): TargetRef {
+    return new TargetRef(this, name);
+  }
+
   /** Vend the reference to the installed package `name` names, or the
    *  namespace of a bare scope. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): TargetRef | IncompleteRef {
     if (name.getMarker() !== undefined) {
       throw new FabrError(
         `'${name.toDisplayString()}' is installed with fabr, not resolved, so an override marker means nothing on it`
@@ -235,21 +246,20 @@ export class FabrHomeRepository implements Repository, RepositoryLookup {
     const literal = name.getLiteralPrefix();
     const colon = literal.indexOf(":");
     if (colon === -1 && !name.hasGlob() && /^@[^/]+$/.test(literal)) {
-      return new PartialRepositoryRef(this, literal);
+      return new IncompleteRef(this, literal);
     }
-    return colon === -1
-      ? new RepositoryRef(this, {
-          name: name.toBaseString(),
-          versionConstraint: undefined,
-          renameTo: name.getRenameTo()?.toUnmaskedString(),
-        })
-      : new RepositoryRef(this, { name: literal.substring(0, colon), versionConstraint: undefined }).find(name.substring(colon + 1));
+    if (colon !== -1) {
+      return this.targetRef(literal.substring(0, colon)).find(name.substring(colon + 1));
+    }
+    const ref = this.targetRef(name.toBaseString());
+    const renameTo = name.getRenameTo()?.toUnmaskedString();
+    return renameTo === undefined ? ref : ref.withRenameTo(renameTo);
   }
 
   /** List the packages installed in a scope, found as {@link locate} finds
    *  each: by name, in code-unit order. Fabr's whole installation cannot be
    *  listed. */
-  public children({ name: namespace }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(namespace: string): Computable<Map<string, Reference>> {
     if (namespace === "") {
       return Computable.reject(
         new FabrError("fabr's whole installation cannot be listed").withHelp(
@@ -262,10 +272,7 @@ export class FabrHomeRepository implements Repository, RepositoryLookup {
         new Map(
           installedIn(namespace, this.resolveFrom)
             .sort(compareText)
-            .map((name): [string, Reference] => [
-              name,
-              new RepositoryRef(this, { name: `${namespace}/${name}`, versionConstraint: undefined }),
-            ])
+            .map((name): [string, Reference] => [name, this.targetRef(`${namespace}/${name}`)])
         )
       );
     } catch (err) {
@@ -273,22 +280,16 @@ export class FabrHomeRepository implements Repository, RepositoryLookup {
     }
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
-    throw new FabrError(`fabr's installation is not a publish destination (cannot sync to '${name.toDisplayString()}')`);
-  }
-
-  /** Resolve `reference` to the package it names, as installed, with its dependencies. Rejects where it is not installed. */
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    const { name } = reference;
-    try {
+  /** Get the node of the installed package the target `name` is, read the
+   *  first time it is asked for. Rejects where it is not installed. */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.context.resolvedTarget(`${this.context.name}:${name}`, () => {
       const directory = locate(name, this.resolveFrom);
       if (directory === undefined) {
         throw new FabrError(`${name} is not installed with fabr (looked from ${this.resolveFrom})`);
       }
-      return installedPackage(this, this.files, name, directory, reference.steps);
-    } catch (err) {
-      return Computable.reject(toError(err));
-    }
+      return installedPackage(this, this.files, name, directory);
+    });
   }
 }
 
@@ -297,7 +298,7 @@ function fabrHomeRegistration(): RepositoryRegistration {
   return {
     type: "fabr_home",
     provider: (context: TargetContext) =>
-      Computable.resolve(new FabrHomeRepository(context.execution.installedFileSource, INSTALLED_FROM)),
+      Computable.resolve(new FabrHomeRepository(context, context.execution.installedFileSource, INSTALLED_FROM)),
   };
 }
 

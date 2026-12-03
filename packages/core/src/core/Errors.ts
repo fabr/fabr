@@ -27,7 +27,7 @@ import { STATUS_CODES } from "node:http";
 
 import { describeProvenance, IProvenanceStep } from "./Provenance";
 import type { Reference } from "./Reference";
-import type { RepositoryRef } from "./Repository";
+import type { ResolvableRef } from "./ResolvableRef";
 import type { OutputStream } from "../support/Execute";
 import type { ITestReport } from "../support/TestResult";
 import type { Package } from "./PackageFileSet";
@@ -140,7 +140,7 @@ export class MultiError extends FabrError {
 }
 
 /**
- * A non-200 HTTP response. A caller may translate a status (a registry's 404,
+ * A non-200 HTTP response. A caller may translate a status (a 404 for an unknown package,
  * say) into a message of its own. The message's reason phrase is the standard
  * one for the code (`STATUS_CODES`), not the response's.
  */
@@ -165,7 +165,7 @@ export class HttpStatusError extends FabrError {
 export class NoCredentialError extends FabrError {}
 
 /**
- * Content that does not match the integrity digest stated for it (by registry
+ * Content that does not match the integrity digest stated for it (by repository
  * metadata, or a `fetch` declaration). Raised while a download streams, before
  * it is committed to the cache, and against stored content a declared digest
  * does not match. `algorithm` names the digest compared (`sha512`, `sha1`, …);
@@ -342,7 +342,7 @@ function describeSide(source: IConflictSource): IConflictSide {
 
 /**
  * A resolution walk's failure to read the metadata of `packageName` at
- * `version` from its registry (a fetch failure, an unpublished version).
+ * `version` from its reader (a fetch failure, an unpublished version).
  * `requirerPath` is the chain of requirers that first reached the package,
  * nearest first, empty where it is a root requirement; `rootName` is the root
  * it leads back to, so a repository can attribute the failure to the written
@@ -365,7 +365,7 @@ export class MetadataFetchError extends FabrError {
 
 /**
  * The problems a resolution walk listed in its `errors` (an unparseable
- * constraint in registry metadata, a package required only without a lower
+ * constraint in repository metadata, a package required only without a lower
  * bound, ...), each with the root package whose subtree holds it (`rootName`),
  * so a repository can attribute it to the written references requiring that
  * root.
@@ -387,7 +387,7 @@ export class ResolutionWalkError extends FabrError {
 }
 
 /**
- * A package version its registry does not have (a 404 for the version's
+ * A package version its repository does not publish (a 404 for the version's
  * document). The resolver takes a lower bound that answers this as never
  * published, and meets it from a published version (see resolveMVS); any
  * other fetch failure fails the walk.
@@ -405,12 +405,12 @@ export class VersionNotFoundError extends FabrError {
 /**
  * A requirement on a package that was bound, by its name, to a target of the
  * project that builds no package. `requirer` is the package that states the
- * requirement, or the registry's reference the target answers; `constraint` is
+ * requirement, or the `ResolvableRef` the target answers; `constraint` is
  * what a package's requirement asked for, where that is known.
  */
 export class TargetNotPackageError extends FabrError {
   constructor(
-    public readonly requirer: Package | RepositoryRef,
+    public readonly requirer: Package | ResolvableRef,
     public readonly dependency: Package,
     public readonly constraint?: string
   ) {
@@ -428,7 +428,7 @@ export class TargetNotPackageError extends FabrError {
 
 /**
  * A repository failure attributed to the written references it traces back
- * to: the underlying error (a registry's 404, say) wrapped with the references
+ * to: the underlying error (a 404 for a package version, say) wrapped with the references
  * whose requirement, or whose closure's root requirement, it arose from. Their
  * provenance lets the driver point at the written requirement as well as the
  * consuming target.
@@ -440,11 +440,7 @@ export class RequirementResolutionError extends FabrError {
     public readonly refs: ReadonlyArray<Reference>,
     cause: Error,
     /** Where each package built in the project that takes part was required. */
-    public readonly builds: ReadonlyArray<IProvenanceStep> = [],
-    /** For a reference answered by content with an origin of its own (a
-     * catalog member: the catalog's entry for it), where that content came
-     * from. */
-    public readonly delivered: ReadonlyMap<Reference, IProvenanceStep> = new Map()
+    public readonly builds: ReadonlyArray<IProvenanceStep> = []
   ) {
     super(cause.message, cause);
   }

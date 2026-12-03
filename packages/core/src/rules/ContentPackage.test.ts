@@ -24,12 +24,11 @@ import { FileSet } from "../core/FileSet";
 import { MemoryFile } from "../core/MemoryFS";
 import { Name } from "../core/Name";
 import { PackageFileSet } from "../core/PackageFileSet";
-import { SourceRef } from "../core/Repository";
-import { RunnableFileSet } from "../core/RunnableFileSet";
+import { SourceRef } from "../core/Namespace";
 import { TargetContext } from "../context/index";
 import { IContentPackage, PackageFormat } from "../resolver/PackageFormat";
 import { parseVersion, SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
-import { RepositoryReader } from "../core/Repository";
+import { RepositoryReader } from "../core/RepositoryReader";
 import { contentPackageMember } from "./ContentPackage";
 
 /** A minimal format for driving the member: `pkg.json` manifests over semver
@@ -54,7 +53,6 @@ const FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
         requirements: Object.entries(meta.deps ?? {}).map(([pkg, constraint]) => ({ name: pkg, versionConstraint: constraint })),
       };
     }),
-  makeRunnable: (pkg: PackageFileSet) => Computable.reject<RunnableFileSet>(new Error(`cannot run '${pkg.packageName}'`)),
 };
 
 /** The TargetContext surface the member uses: the declaring target's
@@ -117,15 +115,17 @@ describe("ContentPackageMember", () => {
   });
 
   it("keys the resolution environment on the version + requirements, nothing else", async () => {
-    const key = await memberFor(packageFiles(MANIFEST)).environmentKey();
+    const key = await memberFor(packageFiles(MANIFEST)).environmentKey("build");
     expect(key).to.contain("content:mylib:");
-    const bumped = await memberFor(packageFiles({ ...MANIFEST, version: "1.2.4" })).environmentKey();
+    const bumped = await memberFor(packageFiles({ ...MANIFEST, version: "1.2.4" })).environmentKey("build");
     expect(bumped).to.not.equal(key);
-    const repinned = await memberFor(packageFiles({ ...MANIFEST, deps: { "left-pad": "^1.3.0" } })).environmentKey();
+    const repinned = await memberFor(packageFiles({ ...MANIFEST, deps: { "left-pad": "^1.3.0" } })).environmentKey("build");
     expect(repinned).to.not.equal(key);
     /* Content that does not shape the resolution must not invalidate its memo
      * — extra files, or manifest fields beyond the identity/requirements. */
-    const extra = await memberFor(packageFiles({ ...MANIFEST, description: "words" }, { "lib/index.js": "42" })).environmentKey();
+    const extra = await memberFor(packageFiles({ ...MANIFEST, description: "words" }, { "lib/index.js": "42" })).environmentKey(
+      "build"
+    );
     expect(extra).to.equal(key);
   });
 

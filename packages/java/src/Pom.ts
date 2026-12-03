@@ -173,6 +173,25 @@ export function parsePom(text: string, what: string): RawPom {
   };
 }
 
+/** @return the version the POM `text` (named `what` in errors) declares: its
+ * own, else its parent's, interpolated with its own properties; undefined
+ * where it declares neither. Throws where the version refers to a property
+ * the POM does not define. */
+export function pomVersion(text: string, what: string): string | undefined {
+  const pom = parsePom(text, what);
+  const written = pom.version ?? pom.parent?.version;
+  if (written === undefined) {
+    return undefined;
+  }
+  const version = interpolator(pom.properties, what)(written);
+  if (version.includes("${")) {
+    throw new FabrError(`${what}: its version '${written}' refers to a property the POM does not define`).withHelp(
+      "define the property in the POM itself: its parent's properties are not read"
+    );
+  }
+  return version;
+}
+
 /** @return a coordinate as Maven writes it: `group:artifact:version`. */
 export function coordinateText({ groupId, artifactId, version }: PomCoordinate): string {
   return `${groupId}:${artifactId}:${version}`;

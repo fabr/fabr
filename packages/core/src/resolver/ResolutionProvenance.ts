@@ -31,11 +31,10 @@ function written(root: Requirement): string {
 export const PACKAGE_RESOLUTION_PROVENANCE = "package-resolution";
 
 /**
- * Provenance step of a package resolved from a registry, in any ecosystem: the
+ * Provenance step of a package resolved from a reader, in any ecosystem: the
  * root requirement it was resolved for and the resolution's selections, from
  * which {@link explainResolutionPath} explains why a package of the closure is
- * there at its version, and {@link purlOf} and {@link formatOf} read the
- * package's identity.
+ * there at its version, and {@link formatOf} reads the package's format.
  */
 export interface IResolutionOrigin<V> extends IProvenanceStep {
   kind: typeof PACKAGE_RESOLUTION_PROVENANCE;
@@ -43,9 +42,9 @@ export interface IResolutionOrigin<V> extends IProvenanceStep {
   root: Requirement;
   /** The resolution's selections, shared with the resolution, not copied. */
   selections: Selected<V>[];
-  /** Write a version as the registry's format writes it. */
+  /** Write a version as the reader's format writes it. */
   versionToString(version: V): string;
-  /** The format of the registry the package was resolved from. */
+  /** The format of the reader the package was resolved from. */
   format: PackageFormat<unknown, unknown>;
 }
 
@@ -58,24 +57,6 @@ export function formatOf(origin: IProvenanceStep | undefined): PackageFormat<unk
   for (let step = origin; step !== undefined; step = step.parent) {
     if (step.kind === PACKAGE_RESOLUTION_PROVENANCE) {
       return (step as IResolutionOrigin<unknown>).format;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Get the package URL (purl) of the package `name` at `version`, resolved with
- * the provenance `origin`: the format's purl of the name the registry
- * publishes the package under (a renamed package's `publishedName`), or
- * undefined where no resolution is among its steps (a target's build, a
- * package installed with fabr) or its format has no purl type.
- */
-export function purlOf(origin: IProvenanceStep | undefined, name: string, version: string): string | undefined {
-  for (let step = origin; step !== undefined; step = step.parent) {
-    if (step.kind === PACKAGE_RESOLUTION_PROVENANCE) {
-      const resolution = step as IResolutionOrigin<unknown>;
-      const selected = resolution.selections.find(each => each.name === name && resolution.versionToString(each.version) === version);
-      return resolution.format.purl?.(selected?.publishedName ?? name, version);
     }
   }
   return undefined;

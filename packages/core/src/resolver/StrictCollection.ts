@@ -32,64 +32,31 @@ import { Computable } from "../core/Computable";
 import { MultiError, RequirementResolutionError } from "../core/Errors";
 import { FileSetRef } from "../core/FileSetRef";
 import { isPackage, Package } from "../core/PackageFileSet";
-import { IProvenanceStep } from "../core/Provenance";
-import { isRepositoryCollection, ProjectedPackage, RepositoryReader, RepositoryRef } from "../core/Repository";
-import { PackageRequest, Resolution, Pin } from "./Types";
+import { ProjectedPackage } from "../core/PackageFileSet";
+import { ResolvableRef } from "../core/ResolvableRef";
+import { Reference } from "../core/Reference";
+import { PackageRequest, Pin, ResolutionContext } from "./Types";
+import type { Resolution } from "./PackageResolver";
 import { violatedAmong } from "./Overrides";
-import { BUILDS_ALONE, exactConstraintOf, violationKey, violationKeys } from "./Requirement";
+import { BUILDS_ALONE, violationKey, violationKeys } from "./Requirement";
 import { ResolutionExplainer, MVSResolution } from "./MVSResolution";
-import { conflictError, RefRenderer, RootRenderer, sanctionHelp, suggestSanctions, SuggestSources } from "./ResolutionReport";
-import { Requirement, ROOT_REQUIRER, Selected, VersionDomain, Violation } from "./Types";
+import { conflictError, RefRenderer, RootRenderer, sanctionHelp, suggestSanctions } from "./ResolutionReport";
+import { ROOT_REQUIRER, Selected, VersionDomain, Violation } from "./Types";
 
 /**
  * A resolution a collection was answered from, with what the collection asked
  * of it.
  */
 export interface ResolvedBatch {
-  /** The registry the batch was asked of; none for builds resolved alone. */
-  readonly registry?: RepositoryReader<unknown, unknown>;
   readonly resolution: Resolution;
   /** The collection's requests the resolution answered. */
   readonly requests: ReadonlyArray<PackageRequest>;
   /** Whether the collection's own builds were resolved in it, their
    * requirements among its roots. */
   readonly builds: boolean;
-  /** Whether it is a catalog's resolution, reached through a member, rather
-   * than one of the collection's own. */
-  readonly catalog?: boolean;
-}
-
-/** A resolution as the strict check reads it, made from a {@link ResolvedBatch}. */
-export interface CheckedResolution<V = unknown, C = unknown> {
-  /** The versions' domain, builds among them. */
-  readonly domain: VersionDomain<V, C>;
-  /** The format the resolution is of ({@link BUILDS_ALONE} for builds
-   * alone). Resolutions are checked together only within one format. */
-  readonly format: object;
-  readonly graph: MVSResolution<V>;
-  /** The requirements the collection made of it: its requests, `?`
-   * alternates included, its pins, and the collection's builds where they
-   * were resolved in it. */
-  readonly requested: readonly Requirement[];
-  /** The catalog selections the collection pinned: exact roots of the
-   * resolution that nothing wrote. */
-  readonly pins: ReadonlyArray<Pin>;
-  /** Whether it is a catalog's resolution rather than one of the
-   * collection's own. A catalog's written versions sanction a package
-   * together with the collection's own, never with another catalog's. */
-  readonly catalog: boolean;
-  /** The versions written as sanctioned (`?`, or an exact pin), by package. */
-  readonly written: ReadonlyMap<string, ReadonlySet<string>>;
-  /** The packages sanctioned at every version, by a `?` stating none. */
-  readonly everyVersion: ReadonlySet<string>;
-  readonly refText: RefRenderer;
-  /** Find the selection of this resolution that `pkg` is, if it is one. */
-  selectionOf(pkg: Package): Selected<V> | undefined;
-  /** Get where the build `selection` was required, or undefined where it
-   * is no build. */
-  buildOrigin(selection: Selected<V>): IProvenanceStep | undefined;
-  /** Get the registry access a remedy is computed and verified with. */
-  sources(): SuggestSources<V, C>;
+  /** Whether it is frozen: a resolution another collection made, whose
+   * selections this collection takes as pins, rather than one of its own. */
+  readonly frozen?: boolean;
 }
 
 /** The versions that conflict in a collection. */
@@ -166,28 +133,24 @@ export const NO_CONFLICTS = new Conflicts(
  * Make the {@link RootRenderer} that names a root requirement which is one of
  * `pins` by what the collection reached the pin through (`pinned by
  * '@dep:foo'`). A root is taken for a pin where its name and constraint are
- * the pin's name and `domain`'s exact constraint for its version, unless the
- * collection wrote that constraint itself (`ownWritten`).
+ * the pin's selection's, unless the collection wrote that constraint itself
+ * (`ownWritten`).
  */
-function pinText<V, C>(
-  pins: ReadonlyArray<Pin>,
-  ownWritten: ReadonlyMap<string, ReadonlySet<string>>,
-  domain: VersionDomain<V, C>
-): RootRenderer {
+function pinText(pins: ReadonlyArray<Pin>, ownWritten: ReadonlyMap<string, ReadonlySet<string>>): RootRenderer {
   return (name, versionConstraint) => {
     const pin = pins.find(
-      ({ selection }) =>
-        (selection.renameTo ?? selection.name) === name &&
-        exactConstraintOf(domain, domain.parseVersion(selection.version)) === versionConstraint
+      ({ selection }) => (selection.renameTo ?? selection.name) === name && selection.versionConstraint === versionConstraint
     );
     if (pin === undefined || (versionConstraint !== undefined && ownWritten.get(name)?.has(versionConstraint) === true)) {
       return undefined;
     }
     const { via } = pin;
     const text =
-      via instanceof RepositoryRef
+      via instanceof ResolvableRef
         ? `${via.repositoryName === undefined ? "" : `${via.repositoryName}:`}${via.toString()}`
-        : via.packageName;
+        : via instanceof Reference
+          ? via.toString()
+          : via.packageName;
     return `pinned by '${text}'`;
   };
 }
@@ -198,11 +161,13 @@ function pinText<V, C>(
  * it that ships fails a requirement a resolution recorded as violated, unless
  * every version of it that ships is sanctioned ({@link checkDomain} has the
  * rules). Resolutions are judged together only within one format
- * (`CheckedResolution.format`); those of builds alone ({@link BUILDS_ALONE})
+ * (`Resolution.format`); those of builds alone ({@link BUILDS_ALONE})
  * are judged with each format's, or alone where there is no other.
  *
+ * - `context`: the collection's resolution context, in which a remedy is
+ *   resolved again.
  * - `resolutions`: the resolutions the collection was answered from: its own
- *   registries', its builds', and each catalog's it reached through a member.
+ *   readers', its builds', and each frozen resolution it reaches.
  * - `shipped`: the sources the collection resolves to. Every package they
  *   hold or reach ships, including the package beneath a pending projection.
  * - `finished`: each written reference with what it resolved to, used only
@@ -214,23 +179,24 @@ function pinText<V, C>(
  *   ships, as its resolution writes them;
  * - `includes(pkg)` is true for a package that is one of those versions;
  * - `error()` makes the error, once: each format's conflict report with a
- *   remedy (which may read registry metadata), as a MultiError where several
+ *   remedy (which may read repository metadata), as a MultiError where several
  *   formats conflict. Each report is wrapped in a RequirementResolutionError
  *   where references or builds take part: a reference whose closure holds a
  *   version of a conflicting package or the requirer of a violated
  *   requirement, and a build that is a version of a conflicting package.
  */
 export function findConflicts(
-  resolutions: ReadonlyArray<CheckedResolution>,
+  context: ResolutionContext,
+  resolutions: ReadonlyArray<ResolvedBatch>,
   shipped: ReadonlyArray<unknown>,
-  finished: ReadonlyMap<RepositoryRef, unknown>
+  finished: ReadonlyMap<ResolvableRef, unknown>
 ): Conflicts {
   if (resolutions.length === 0) {
     return NO_CONFLICTS;
   }
-  const byFormat = new Map<object, CheckedResolution[]>();
+  const byFormat = new Map<object, ResolvedBatch[]>();
   for (const resolution of resolutions) {
-    byFormat.set(resolution.format, [...(byFormat.get(resolution.format) ?? []), resolution]);
+    byFormat.set(resolution.resolution.format, [...(byFormat.get(resolution.resolution.format) ?? []), resolution]);
   }
   /* Builds alone belong to no format, and are checked with each. */
   const alone = byFormat.get(BUILDS_ALONE);
@@ -241,7 +207,7 @@ export function findConflicts(
     }
   }
   const packages = closureOf(shipped);
-  const found = [...byFormat.values()].map(group => checkDomain(group, packages));
+  const found = [...byFormat.values()].map(group => checkDomain(context, group, packages));
 
   const conflicts = new Map<string, Set<string>>();
   for (const { conflicts: inDomain } of found) {
@@ -277,9 +243,9 @@ function closureOf(sources: ReadonlyArray<unknown>): Package[] {
 }
 
 /** One version shipped, and the resolutions it is a selection of. */
-interface IShipped<V, C> {
-  readonly selection: Selected<V>;
-  readonly by: CheckedResolution<V, C>[];
+interface IShipped {
+  readonly selection: Selected<unknown>;
+  readonly by: ResolvedBatch[];
 }
 
 /** What conflicts within one domain, and how to report it. */
@@ -292,14 +258,14 @@ interface DomainConflicts {
   /** Make the error the conflicts are refused with, attributed to the
    * references in `finished` that take part, or undefined where nothing
    * conflicts. */
-  report(finished: ReadonlyMap<RepositoryRef, unknown>): Computable<Error | undefined>;
+  report(finished: ReadonlyMap<ResolvableRef, unknown>): Computable<Error | undefined>;
 }
 
 /** @return the versions written as sanctioned for each package, across `resolutions`. */
-function writtenAcross<V, C>(resolutions: ReadonlyArray<CheckedResolution<V, C>>): Map<string, Set<string>> {
+function writtenAcross(resolutions: ReadonlyArray<ResolvedBatch>): Map<string, Set<string>> {
   const written = new Map<string, Set<string>>();
   for (const resolution of resolutions) {
-    for (const [pkg, versions] of resolution.written) {
+    for (const [pkg, versions] of resolution.resolution.written) {
       const held = written.get(pkg) ?? new Set<string>();
       written.set(pkg, held);
       versions.forEach(version => held.add(version));
@@ -318,15 +284,15 @@ function writtenAcross<V, C>(resolutions: ReadonlyArray<CheckedResolution<V, C>>
  * - it ships at more than one version; or
  * - a version of it that ships fails a violation a resolution in `group`
  *   recorded, either against one of the requirements the collection made of
- *   that resolution (`requested`, forced and `?` requirements excepted) or
- *   against a selection of that resolution that ships. A violation whose
+ *   that resolution (`Resolution.requestedBy`, forced and `?` requirements
+ *   excepted) or against a selection of that resolution that ships. A violation whose
  *   constraint does not parse counts as failed.
  *
  * A package is sanctioned where every version of it that ships is written
  * (`written`) by the collection's own resolutions, or by them together with
- * one catalog's; or where the collection's own resolutions or one catalog's
- * sanction it at every version (`everyVersion`). One catalog's written
- * versions never combine with another's.
+ * one frozen resolution; or where the collection's own resolutions or one
+ * frozen resolution sanction it at every version (`everyVersion`). One frozen
+ * resolution's written versions never combine with another's.
  *
  * In the result, `conflicts` maps each conflicting package to every version
  * of it that ships, and `conflicting(pkg)` is true where `pkg` is a selection
@@ -340,21 +306,21 @@ function writtenAcross<V, C>(resolutions: ReadonlyArray<CheckedResolution<V, C>>
  * part (see {@link findConflicts}). It rejects where the remedy cannot be
  * computed.
  */
-function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyArray<Package>): DomainConflicts {
-  const { domain } = group[0];
+function checkDomain(context: ResolutionContext, group: ResolvedBatch[], packages: ReadonlyArray<Package>): DomainConflicts {
+  const { domain } = group[0].resolution;
   /* Each resolution's selections that ship, in its own canonical order, and
    * everything shipped: one entry per version of each package. */
   const needed = new Map(
     group.map(resolution => {
-      const shipping = new Set(packages.flatMap(pkg => resolution.selectionOf(pkg) ?? []));
-      return [resolution, resolution.graph.ordered(shipping)] as const;
+      const shipping = new Set(packages.flatMap(pkg => resolution.resolution.selectionOf(pkg) ?? []));
+      return [resolution, resolution.resolution.graph.ordered(shipping)] as const;
     })
   );
-  const shipped = new Map<string, Map<string, IShipped<V, C>>>();
+  const shipped = new Map<string, Map<string, IShipped>>();
   for (const [resolution, selections] of needed) {
     for (const selection of selections) {
       const text = domain.versionToString(selection.version);
-      const versions = shipped.get(selection.name) ?? new Map<string, IShipped<V, C>>();
+      const versions = shipped.get(selection.name) ?? new Map<string, IShipped>();
       shipped.set(selection.name, versions);
       const held = versions.get(text);
       versions.set(
@@ -365,27 +331,27 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
   }
   const written = writtenAcross(group);
   /* A package shipped at several versions is sanctioned by the collection's
-   * own written versions, together with at most one catalog's. */
-  const own = group.filter(resolution => !resolution.catalog);
-  const catalogs = group.filter(resolution => resolution.catalog);
+   * own written versions, together with at most one frozen resolution's. */
+  const own = group.filter(resolution => resolution.frozen !== true);
+  const frozen = group.filter(resolution => resolution.frozen === true);
   const ownWritten = writtenAcross(own);
-  const ownEveryVersion = new Set(own.flatMap(resolution => [...resolution.everyVersion]));
-  const coveredBy = (pkg: string, together?: CheckedResolution<V, C>): boolean =>
+  const ownEveryVersion = new Set(own.flatMap(resolution => [...resolution.resolution.everyVersion]));
+  const coveredBy = (pkg: string, together?: ResolvedBatch): boolean =>
     ownEveryVersion.has(pkg) ||
-    together?.everyVersion.has(pkg) === true ||
+    together?.resolution.everyVersion.has(pkg) === true ||
     [...(shipped.get(pkg)?.keys() ?? [])].every(
-      version => ownWritten.get(pkg)?.has(version) === true || together?.written.get(pkg)?.has(version) === true
+      version => ownWritten.get(pkg)?.has(version) === true || together?.resolution.written.get(pkg)?.has(version) === true
     );
-  const sanctioned = (pkg: string): boolean => coveredBy(pkg) || catalogs.some(catalog => coveredBy(pkg, catalog));
-  const shippedOf = (pkg: string): Selected<V>[] => [...(shipped.get(pkg)?.values() ?? [])].map(entry => entry.selection);
+  const sanctioned = (pkg: string): boolean => coveredBy(pkg) || frozen.some(resolution => coveredBy(pkg, resolution));
+  const shippedOf = (pkg: string): Selected<unknown>[] => [...(shipped.get(pkg)?.values() ?? [])].map(entry => entry.selection);
 
   /* Each resolution's recorded violations, against the roots the collection
    * asked of it or the selections of it that ship, that a version shipped
    * here fails, with the resolution that recorded each. */
-  const violations = new Map<Violation<V>, CheckedResolution<V, C>>();
+  const violations = new Map<Violation<unknown>, ResolvedBatch>();
   for (const resolution of group) {
-    const { graph } = resolution;
-    const requested = violationKeys(resolution.requested);
+    const { graph } = resolution.resolution;
+    const requested = violationKeys(resolution.resolution.requestedBy(resolution));
     const recorded = [
       ...graph.violationsOf(ROOT_REQUIRER).filter(violation => requested.has(violationKey(violation))),
       ...needed.get(resolution)!.flatMap(selection => graph.violationsOf(graph.id(selection))),
@@ -396,7 +362,7 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
       }
     }
   }
-  const duplicates: Array<[string, V[]]> = [...shipped]
+  const duplicates: Array<[string, unknown[]]> = [...shipped]
     .filter(([pkg, versions]) => versions.size > 1 && !sanctioned(pkg))
     .map(([pkg, versions]) => [
       pkg,
@@ -406,7 +372,7 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
   const conflicts = new Map([...conflicted].map(pkg => [pkg, new Set(shipped.get(pkg)?.keys() ?? [])] as const));
   const conflicting = (pkg: Package): boolean =>
     group.some(resolution => {
-      const selection = resolution.selectionOf(pkg);
+      const selection = resolution.resolution.selectionOf(pkg);
       return selection !== undefined && conflicts.get(selection.name)?.has(domain.versionToString(selection.version)) === true;
     });
   if (conflicted.size === 0) {
@@ -418,17 +384,17 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
     report: finished => {
       /* The resolutions taking part: those owning a violation, and those of
        * which a version of a conflicted package is a selection. */
-      const involved = new Set<CheckedResolution<V, C>>(violations.values());
+      const involved = new Set<ResolvedBatch>(violations.values());
       for (const pkg of conflicted) {
         for (const entry of shipped.get(pkg)?.values() ?? []) {
           entry.by.forEach(resolution => involved.add(resolution));
         }
       }
       const members = [...involved];
-      const graphs = [...new Set(members.map(resolution => resolution.graph))];
+      const graphs = [...new Set(members.map(resolution => resolution.resolution.graph))];
       const all = [...shipped.values()].flatMap(versions => [...versions.values()].map(entry => entry.selection));
       const outstanding = [...violations.keys()];
-      const refText = members[0].refText;
+      const refText = members[0].resolution.refText(members[0].requests);
       const explaining = graphs.length === 1 ? graphs[0] : combinedExplanation(graphs);
       /* Where one resolution is behind every part of the conflict, the remedy
        * is computed and verified against it; otherwise it is the `?` lines
@@ -439,9 +405,9 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
               outstanding,
               graphs[0],
               all,
-              members.flatMap(resolution => resolution.requested),
+              members.flatMap(resolution => resolution.resolution.requestedBy(resolution)),
               written,
-              members[0].sources()
+              members[0].resolution.suggestSources(context, members[0].requests)
             )
           : Computable.resolve(sanctionHelp(conflictedSanctions(outstanding, duplicates, shipped, written, domain, refText)));
       return suggestion.then(help => {
@@ -454,9 +420,8 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
           written,
           help,
           pinText(
-            members.flatMap(resolution => resolution.pins),
-            ownWritten,
-            domain
+            members.flatMap(resolution => resolution.resolution.pins),
+            ownWritten
           )
         );
         /* A reference takes part where its closure holds a version of a
@@ -469,23 +434,13 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
           ...new Set(
             [...conflicted].flatMap(pkg =>
               [...(shipped.get(pkg)?.values() ?? [])].flatMap(entry =>
-                entry.by.flatMap(resolution => resolution.buildOrigin(entry.selection) ?? [])
+                entry.by.flatMap(resolution => resolution.resolution.buildOrigin(entry.selection) ?? [])
               )
             )
           ),
         ];
-        /* A catalog member is attributed to the catalog's entry for it, which
-         * its origin names and its reference does not. */
-        const origins = new Map(
-          references.flatMap(reference => {
-            const value = finished.get(reference);
-            return isRepositoryCollection(reference.source) && isPackage(value) && value.origin !== undefined
-              ? [[reference, value.origin] as const]
-              : [];
-          })
-        );
         return Computable.resolve<Error | undefined>(
-          references.length > 0 || builds.length > 0 ? new RequirementResolutionError(references, error, builds, origins) : error
+          references.length > 0 || builds.length > 0 ? new RequirementResolutionError(references, error, builds) : error
         );
       });
     },
@@ -494,12 +449,12 @@ function checkDomain<V, C>(group: CheckedResolution<V, C>[], packages: ReadonlyA
 
 /** Write the `?` lines completing each conflicted package's sanction: every
  * version shipped, less those already written. */
-function conflictedSanctions<V, C>(
-  outstanding: readonly Violation<V>[],
-  duplicates: ReadonlyArray<[string, V[]]>,
-  shipped: ReadonlyMap<string, ReadonlyMap<string, IShipped<V, C>>>,
+function conflictedSanctions(
+  outstanding: readonly Violation<unknown>[],
+  duplicates: ReadonlyArray<[string, unknown[]]>,
+  shipped: ReadonlyMap<string, ReadonlyMap<string, IShipped>>,
   written: ReadonlyMap<string, ReadonlySet<string>>,
-  domain: VersionDomain<V, unknown>,
+  domain: VersionDomain<unknown, unknown>,
   refText: RefRenderer
 ): string[] {
   const conflicted = [...new Set([...outstanding.map(violation => violation.name), ...duplicates.map(([pkg]) => pkg)])].sort();

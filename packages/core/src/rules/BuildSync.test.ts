@@ -19,7 +19,7 @@
 
 import { expect } from "chai";
 import { PublishableFileSet } from "../core/PublishableFileSet";
-import { PackagePublishRef, RepositoryWriter } from "../core/Repository";
+import { PackagePublishRef, RepositoryWriter } from "../core/RepositoryWriter";
 import { batchName, publishBatches, publishOrder } from "./BuildSync";
 
 /* The sort reads only the provides/dependsOn tokens; the destination is inert
@@ -43,7 +43,7 @@ describe("publishOrder (deps-first release ordering)", () => {
     expect(labels(publishOrder([app, mid, base]))).to.deep.equal(["base:1.0.0", "app:1.0.0", "mid:1.0.0"]);
   });
 
-  it("orders across the whole release, not per destination (edges may cross registries)", () => {
+  it("orders across the whole release, not per destination (edges may cross destinations)", () => {
     const other = { marker: true } as unknown as RepositoryWriter;
     const twin = carrier("base", "1.0.0", [], other);
     const app = carrier("app", "1.0.0", ["base"]);

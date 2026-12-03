@@ -38,7 +38,7 @@ import {
   fetchDocument,
   IDownloadSource,
   parseJson,
-  Repository,
+  Namespace,
   RepositoryImplementation,
   SecureString,
   shownUrl,
@@ -190,7 +190,7 @@ export class JdkDistribution extends Distribution<JdkVersion, JdkConstraint> {
   }
 }
 
-function createRepository(context: TargetContext): Computable<Repository> {
+function createRepository(context: TargetContext): Computable<Namespace> {
   return context.getRequiredString("url").then(url => new JdkDistribution(context, urlRoot(url)));
 }
 

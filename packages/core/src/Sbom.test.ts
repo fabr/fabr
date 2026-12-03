@@ -21,9 +21,10 @@ import { expect } from "chai";
 import { Computable } from "./core/Computable";
 import { EMPTY_FILESET } from "./core/FileSet";
 import { Dependency, ResolvedNode } from "./core/PackageFileSet";
-import { IVersionMetadata, RefSource, RepositoryRef } from "./core/Repository";
+import { IVersionMetadata, RefSource, RepositoryReader } from "./core/RepositoryReader";
+import { ResolvableRef } from "./core/ResolvableRef";
 import { TargetRef, TargetSource } from "./core/TargetRef";
-import { ResolvedRequirements, ResolvedTarget } from "./context/index";
+import { ResolvedRequirements } from "./context/index";
 import { PackageFormat } from "./resolver/PackageFormat";
 import { IResolutionOrigin, PACKAGE_RESOLUTION_PROVENANCE } from "./resolver/ResolutionProvenance";
 import { NO_CONFLICTS } from "./resolver/StrictCollection";
@@ -35,10 +36,10 @@ import { cycloneDxHash, cycloneDxLicense, cycloneDxNaming, sbom } from "./Sbom";
 const NO_COLLECTION = {} as ResolvedCollection;
 
 /** A format whose purls are `pkg:test/<name>@<version>`; nothing here resolves with it. */
-const TEST_FORMAT = { purl: (name: string, version: string) => `pkg:test/${name}@${version}` } as unknown as PackageFormat<
-  unknown,
-  unknown
->;
+const TEST_FORMAT = {
+  purl: (name: string, version: string) => `pkg:test/${name}@${version}`,
+  parseVersion: (version: string) => version,
+} as unknown as PackageFormat<unknown, unknown>;
 
 function resolvedFrom(name: string, version: string): IResolutionOrigin<string> {
   return {
@@ -50,15 +51,20 @@ function resolvedFrom(name: string, version: string): IResolutionOrigin<string> 
   };
 }
 
-/** A registry package at `version`, resolved and unfetched, publishing `metadata` where given. */
-function registry(name: string, version: string, dependencies: Dependency[] = [], metadata?: IVersionMetadata): Dependency {
+/** A package a reader chose at `version`, resolved and unfetched, its reader publishing `metadata` where given. */
+function reader(name: string, version: string, dependencies: Dependency[] = [], metadata?: IVersionMetadata): Dependency {
+  const reader = {
+    identity: "test",
+    format: TEST_FORMAT,
+    ...(metadata === undefined ? {} : { getVersionMetadata: () => Computable.resolve(metadata) }),
+  } as unknown as RepositoryReader<unknown, unknown>;
   const content = {
     key: `fetch ${name}@${version}`,
     files: () => Computable.resolve(EMPTY_FILESET),
-    ...(metadata === undefined ? {} : { metadata: () => Computable.resolve(metadata) }),
+    selection: new ResolvableRef(reader, { name, versionConstraint: version }),
   };
   return {
-    reference: new RepositoryRef({} as RefSource, { name, versionConstraint: `^${version}` }),
+    reference: new ResolvableRef({} as RefSource, { name, versionConstraint: `^${version}` }),
     package: new ResolvedNode(content, name, version, dependencies, resolvedFrom(name, version)),
   };
 }
@@ -78,91 +84,89 @@ function built(name: string, configuration = "", dependencies: Dependency[] = []
 }
 
 /** A target made from the package `from` is the edge to, as `patched` makes one, its build declared to fix `fixes`. */
-class PatchedTarget extends ResolvedTarget {
-  public readonly resolved: ResolvedRequirements;
-
-  constructor(name: string, from: Dependency, fixes: string[]) {
-    const pkg = from.package!;
-    super(
-      { key: `built ${name}`, files: () => Computable.resolve(EMPTY_FILESET), builds: name },
-      name,
-      pkg.version,
-      pkg.dependencies,
-      {
-        kind: "target",
-      }
-    );
-    this.resolved = new ResolvedRequirements(
-      new Map([["extends", { sources: [pkg], references: [from.reference], reading: "packages", part: 0 }]]) as never,
-      [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
-      false,
-      undefined,
-      fixes
-    );
-  }
-
-  public materialize(): Computable<never[]> {
-    return Computable.resolve([]);
-  }
-
-  public projectBuilt(): never[] {
-    return [];
-  }
+function patchedTarget(name: string, from: Dependency, fixes: string[]): ResolvedNode {
+  const pkg = from.package!;
+  const resolved = new ResolvedRequirements(
+    new Map([["extends", { entries: [{ source: pkg, reference: from.reference }], reading: "packages", part: 0 }]]) as never,
+    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+    false,
+    undefined,
+    fixes
+  );
+  return new ResolvedNode(
+    {
+      key: `built ${name}`,
+      files: () => Computable.resolve(EMPTY_FILESET),
+      builds: name,
+      requirements: resolved,
+      build: () => Computable.resolve([]),
+      /* Carries the selection of the package it is made from. */
+      ...(pkg instanceof ResolvedNode && pkg.content.selection !== undefined ? { selection: pkg.content.selection } : {}),
+    },
+    name,
+    pkg.version,
+    pkg.dependencies,
+    {
+      kind: "target",
+    }
+  );
 }
 
 /** A target `name` building `builds` whose rule requires the one requirement
  * `requirement`, holding `deps`: the package each edge binds, or its reference
  * where it binds none (a target read for its files). */
-class RequiringTarget extends ResolvedTarget {
-  public readonly resolved: ResolvedRequirements;
-
-  constructor(name: string, builds: string, requirement: string, deps: Dependency[]) {
-    super({ key: `built ${name} ${requirement}`, files: () => Computable.resolve(EMPTY_FILESET), builds }, name, undefined, [], {
+function requiringTarget(name: string, builds: string, requirement: string, deps: Dependency[]): ResolvedNode {
+  const resolved = new ResolvedRequirements(
+    new Map([
+      [
+        requirement,
+        {
+          entries: deps.map(dep => ({ source: dep.package ?? dep.reference, reference: dep.reference })),
+          reading: "packages",
+          part: 0,
+        },
+      ],
+    ]) as never,
+    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+    false
+  );
+  return new ResolvedNode(
+    {
+      key: `built ${name} ${requirement}`,
+      files: () => Computable.resolve(EMPTY_FILESET),
+      builds,
+      requirements: resolved,
+      build: () => Computable.resolve([]),
+    },
+    name,
+    undefined,
+    [],
+    {
       kind: "target",
-    });
-    this.resolved = new ResolvedRequirements(
-      new Map([
-        [
-          requirement,
-          {
-            sources: deps.map(dep => dep.package ?? dep.reference),
-            references: deps.map(dep => dep.reference),
-            reading: "packages",
-            part: 0,
-          },
-        ],
-      ]) as never,
-      [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
-      false
-    );
-  }
-
-  public materialize(): Computable<never[]> {
-    return Computable.resolve([]);
-  }
-
-  public projectBuilt(): never[] {
-    return [];
-  }
+    }
+  );
 }
 
 /** What `title` resolved to: the one package `dep` is the edge to. */
 function named(title: string, dep: Dependency): ResolvedName {
-  return { title, resolved: ResolvedRequirements.of([dep.package!], [dep.reference], NO_CONFLICTS, NO_COLLECTION) };
+  return {
+    title,
+    resolved: ResolvedRequirements.of([{ source: dep.package!, reference: dep.reference }], NO_CONFLICTS, NO_COLLECTION),
+  };
 }
 
 describe("sbom", () => {
   it("describes a package by its closure: each package a component by purl, with its licences, digests and edges", async () => {
-    const semver = registry("semver", "7.6.3", [], {
+    const semver = reader("semver", "7.6.3", [], {
       licenses: [{ text: "ISC" }],
       hashes: [{ algorithm: "sha512", encoding: "base64", value: Buffer.from("0123456789abcdef", "hex").toString("base64") }],
     });
     const lib = built("lib", "BUILD_TYPE=release", [semver]);
-    const lodash = registry("lodash", "4.17.21", [], {
+    const lodash = reader("lodash", "4.17.21", [], {
       licenses: [{ text: "MIT OR Apache-2.0" }],
       hashes: [{ algorithm: "sha1", encoding: "hex", value: "ABCDEF" }],
     });
-    const express = registry("express", "4.19.2", [lodash, semver, lib], {
+    const express = reader("express", "4.19.2", [lodash, semver, lib], {
       licenses: [{ text: "Some Custom License", url: "https://example.com/LICENSE" }],
       hashes: [{ algorithm: "md5", encoding: "hex", value: "00" }],
     });
@@ -208,20 +212,24 @@ describe("sbom", () => {
   });
 
   it("makes a target read for its files a component of its reader, with everything it requires, however deep the reader", async () => {
-    const lodash = registry("lodash", "4.17.21");
-    const app = new RequiringTarget("app", "app", "deps", [lodash]);
+    const lodash = reader("lodash", "4.17.21");
+    const app = requiringTarget("app", "app", "deps", [lodash]);
     const read: Dependency = {
       reference: new TargetRef({ resolvedTarget: () => Computable.resolve(app) } as unknown as TargetSource, "app"),
     };
-    const image = new RequiringTarget("image", "image", "files", [read]);
-    const outer = new RequiringTarget("outer", "outer", "dependencies", [
+    const image = requiringTarget("image", "image", "files", [read]);
+    const outer = requiringTarget("outer", "outer", "dependencies", [
       { reference: new TargetRef({} as TargetSource, "image"), package: image },
     ]);
     const bom = await sbom(
       [
         {
           title: "outer",
-          resolved: ResolvedRequirements.of([outer], [new TargetRef({} as TargetSource, "outer")], NO_CONFLICTS, NO_COLLECTION),
+          resolved: ResolvedRequirements.of(
+            [{ source: outer, reference: new TargetRef({} as TargetSource, "outer") }],
+            NO_CONFLICTS,
+            NO_COLLECTION
+          ),
         },
       ],
       { version: "1.2.3" }
@@ -234,11 +242,11 @@ describe("sbom", () => {
     ]);
   });
 
-  it("gives a target made from a registry package that package as its ancestor, and the advisories its build fixes", async () => {
-    const lodash = registry("lodash", "4.17.15");
+  it("gives a target made from a reader package that package as its ancestor, and the advisories its build fixes", async () => {
+    const lodash = reader("lodash", "4.17.15");
     const patched: Dependency = {
       reference: new TargetRef({} as TargetSource, "lodash"),
-      package: new PatchedTarget("lodash", lodash, ["CVE-2021-23337"]),
+      package: patchedTarget("lodash", lodash, ["CVE-2021-23337"]),
     };
     const bom = await sbom([named("app", built("app", "", [patched]))], { version: "1.2.3" });
     expect(bom.components).to.deep.equal([
@@ -256,9 +264,9 @@ describe("sbom", () => {
   });
 
   it("describes a target under another operation by what its build requires", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const build = new RequiringTarget("app", "app", "deps", [lodash]);
-    const run = new RequiringTarget("app", "app", "build", [{ reference: new TargetRef({} as TargetSource, "app"), package: build }]);
+    const lodash = reader("lodash", "4.17.15");
+    const build = requiringTarget("app", "app", "deps", [lodash]);
+    const run = requiringTarget("app", "app", "build", [{ reference: new TargetRef({} as TargetSource, "app"), package: build }]);
     const bom = await sbom([named("app", { reference: new TargetRef({} as TargetSource, "app"), package: run })], {
       version: "1.2.3",
     });
@@ -267,11 +275,18 @@ describe("sbom", () => {
   });
 
   it("describes nothing for a name resolving to several things, each a component", async () => {
-    const a = registry("a", "1.0.0");
-    const b = registry("b", "1.0.0");
+    const a = reader("a", "1.0.0");
+    const b = reader("b", "1.0.0");
     const name: ResolvedName = {
       title: "BOTH",
-      resolved: ResolvedRequirements.of([a.package!, b.package!], [a.reference, b.reference], NO_CONFLICTS, NO_COLLECTION),
+      resolved: ResolvedRequirements.of(
+        [
+          { source: a.package!, reference: a.reference },
+          { source: b.package!, reference: b.reference },
+        ],
+        NO_CONFLICTS,
+        NO_COLLECTION
+      ),
     };
     const bom = await sbom([name], { version: "1" });
     expect(bom.metadata.component).to.equal(undefined);
@@ -279,14 +294,14 @@ describe("sbom", () => {
   });
 
   it("refuses a name resolving to nothing", () => {
-    const name: ResolvedName = { title: "NONE", resolved: ResolvedRequirements.of([], [], NO_CONFLICTS, NO_COLLECTION) };
+    const name: ResolvedName = { title: "NONE", resolved: ResolvedRequirements.of([], NO_CONFLICTS, NO_COLLECTION) };
     expect(() => sbom([name], { version: "1" })).to.throw(/'NONE' resolves to nothing/);
   });
 
   it("describes a declaration's requirements (a catalog's) as the declaration, by its name", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const express = registry("express", "4.17.1", [lodash]);
-    const side = { sources: [express.package!], references: [express.reference], reading: "packages", part: 0 };
+    const lodash = reader("lodash", "4.17.15");
+    const express = reader("express", "4.17.1", [lodash]);
+    const side = { entries: [{ source: express.package!, reference: express.reference }], reading: "packages", part: 0 };
     const name: ResolvedName = {
       title: "@cat",
       resolved: new ResolvedRequirements(
@@ -308,11 +323,11 @@ describe("sbom", () => {
   });
 
   it("describes nothing for several names, each target among the components by everything it requires", async () => {
-    const lodash = registry("lodash", "4.17.21");
-    const semver = registry("semver", "7.6.3");
-    const lib = new RequiringTarget("lib", "lib", "deps", [lodash]);
+    const lodash = reader("lodash", "4.17.21");
+    const semver = reader("semver", "7.6.3");
+    const lib = requiringTarget("lib", "lib", "deps", [lodash]);
     const libEdge: Dependency = { reference: new TargetRef({} as TargetSource, "lib"), package: lib };
-    const app = new RequiringTarget("app", "app", "deps", [libEdge, semver]);
+    const app = requiringTarget("app", "app", "deps", [libEdge, semver]);
     const bom = await sbom(
       [
         named("app", { reference: new TargetRef({} as TargetSource, "app"), package: app }),

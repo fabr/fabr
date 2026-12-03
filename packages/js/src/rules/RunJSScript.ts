@@ -26,7 +26,7 @@
  *   source files in `deps` and against the packages there, and its emitted
  *   `.js` launched. A JavaScript entry is installed as written, and so are the
  *   JavaScript files in `deps`; their TypeScript is compiled beside them; or
- * - a package, built or from a registry, launched by its sole declared bin or
+ * - a package, built or from a repository, launched by its sole declared bin or
  *   the one a projection names (`entry = @npm:typescript:5.6.3:tsc`), with
  *   `deps` added to its install.
  *

@@ -10,31 +10,32 @@ answer every time. This page covers declaring dependencies and how their version
 
 ## Coming from Maven or Gradle
 
-| With Maven or Gradle | In fabr |
-|---|---|
-| `<dependency>` with `<scope>compile</scope>` / `implementation`, `api` | A target's `deps`. |
-| `<scope>runtime</scope>` / `runtimeOnly` | `runtime_deps`. |
-| `<scope>provided</scope>` / `compileOnly` for a jar the runtime supplies | `provided_deps`. |
-| `<optional>true</optional>` | `optional_provided_deps`. |
-| `compileOnly` for a jar nothing needs at run time (annotations) | `compile_deps`. |
-| `compileOnlyApi` for a jar your public API names but nothing needs at run time | `compile_api_deps`. |
-| `<scope>test</scope>` / `testImplementation` | `test_deps`. |
-| `annotationProcessor`, `<annotationProcessorPaths>` | `processors`; see [Annotation processors](/reference/java/compiling/#annotation-processors). |
-| A BOM in `<dependencyManagement>` with `<scope>import</scope>` / `platform(…)` | The BOM in `deps`, `test_deps` or wherever its versions are used; see [BOMs](#boms). |
-| Versions in a parent POM's `<dependencyManagement>` / a version catalog (`libs.versions.toml`) | A [catalog](#catalogs). |
-| Nearest-wins conflict resolution | The highest version anything requires; see [How versions are chosen](#how-versions-are-chosen). |
-| `<classifier>linux-x86_64</classifier>` / `group:artifact:version:classifier` | `@mvn:<group>:<artifact>/<classifier>:<version>`; see [Classified jars](#classified-jars). |
-| `<type>zip</type>` / `group:artifact:version:classifier@zip` | `@mvn:<group>:<artifact>/<classifier>@zip:<version>`, or with no classifier `<artifact>@zip`; see [Files other than jars](#files-other-than-jars). |
-| `<exclusions>` in a dependency's POM | Read, as Maven reads them; see [What fabr reads from a POM](#what-fabr-reads-from-a-pom). |
-| `<exclusions>` in your own build | See [Not supported](#not-supported). |
-| `<repositories>` / `repositories { maven { … } }` | A [`maven_repository`](#repositories); several combined with a [`repository_group`](#combining-repositories). |
-| `<mirrors>` in `settings.xml` | `MAVEN_CENTRAL_REPO_URL`; see [Mirrors and proxies](#mirrors-and-proxies). |
-| `<proxies>` in `settings.xml` | The `https_proxy` environment variable; see [Mirrors and proxies](#mirrors-and-proxies). |
-| `<servers>` in `settings.xml` | The same file; see [Credentials](#credentials). |
-| `mvn dependency:tree` / `gradle dependencies` | `fabr deps <target>`. |
-| Gradle Module Metadata (`.module`) | Read where the POM says it is published; see [Gradle Module Metadata](#gradle-module-metadata). |
-| `-SNAPSHOT` versions | Not supported, by design: fabr takes every version as never changing, and reads no snapshot metadata, so a snapshot's latest build is never looked up. Depend on a release, or on the project's own target. |
-| The local repository, `~/.m2/repository` (`mvn install`, `mavenLocal()`) | Not read: what it holds depends on what was last installed on this machine. Depend on another module of the project directly, or publish the package to a repository fabr can read. |
+| With Maven or Gradle                                                                           | In fabr                                                                                                                                                                                                     |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<dependency>` with `<scope>compile</scope>` / `implementation`, `api`                         | A target's `deps`.                                                                                                                                                                                          |
+| `<scope>runtime</scope>` / `runtimeOnly`                                                       | `runtime_deps`.                                                                                                                                                                                             |
+| `<scope>provided</scope>` / `compileOnly` for a jar the runtime supplies                       | `provided_deps`.                                                                                                                                                                                            |
+| `<optional>true</optional>`                                                                    | `optional_provided_deps`.                                                                                                                                                                                   |
+| `compileOnly` for a jar nothing needs at run time (annotations)                                | `compile_deps`.                                                                                                                                                                                             |
+| `compileOnlyApi` for a jar your public API names but nothing needs at run time                 | `compile_api_deps`.                                                                                                                                                                                         |
+| `<scope>test</scope>` / `testImplementation`                                                   | `test_deps`.                                                                                                                                                                                                |
+| `<scope>system</scope>` / `files(…)` for a jar kept in the repository                          | A [`maven_package`](#jars-that-arent-in-a-repository) over it.                                                                                                                                              |
+| `annotationProcessor`, `<annotationProcessorPaths>`                                            | `processors`; see [Annotation processors](/reference/java/compiling/#annotation-processors).                                                                                                                |
+| A BOM in `<dependencyManagement>` with `<scope>import</scope>` / `platform(…)`                 | The BOM in `deps`, `test_deps` or wherever its versions are used; see [BOMs](#boms).                                                                                                                        |
+| Versions in a parent POM's `<dependencyManagement>` / a version catalog (`libs.versions.toml`) | A [catalog](#catalogs).                                                                                                                                                                                     |
+| Nearest-wins conflict resolution                                                               | The highest version anything requires; see [How versions are chosen](#how-versions-are-chosen).                                                                                                             |
+| `<classifier>linux-x86_64</classifier>` / `group:artifact:version:classifier`                  | `@mvn:<group>:<artifact>/<classifier>:<version>`; see [Classified jars](#classified-jars).                                                                                                                  |
+| `<type>zip</type>` / `group:artifact:version:classifier@zip`                                   | `@mvn:<group>:<artifact>/<classifier>@zip:<version>`, or with no classifier `<artifact>@zip`; see [Files other than jars](#files-other-than-jars).                                                          |
+| `<exclusions>` in a dependency's POM                                                           | Read, as Maven reads them; see [What fabr reads from a POM](#what-fabr-reads-from-a-pom).                                                                                                                   |
+| `<exclusions>` in your own build                                                               | See [Not supported](#not-supported).                                                                                                                                                                        |
+| `<repositories>` / `repositories { maven { … } }`                                              | A [`maven_repository`](#repositories); several combined with a [`repository_group`](#combining-repositories).                                                                                               |
+| `<mirrors>` in `settings.xml`                                                                  | `MAVEN_CENTRAL_REPO_URL`; see [Mirrors and proxies](#mirrors-and-proxies).                                                                                                                                  |
+| `<proxies>` in `settings.xml`                                                                  | The `https_proxy` environment variable; see [Mirrors and proxies](#mirrors-and-proxies).                                                                                                                    |
+| `<servers>` in `settings.xml`                                                                  | The same file; see [Credentials](#credentials).                                                                                                                                                             |
+| `mvn dependency:tree` / `gradle dependencies`                                                  | `fabr deps <target>`.                                                                                                                                                                                       |
+| Gradle Module Metadata (`.module`)                                                             | Read where the POM says it is published; see [Gradle Module Metadata](#gradle-module-metadata).                                                                                                             |
+| `-SNAPSHOT` versions                                                                           | Not supported, by design: fabr takes every version as never changing, and reads no snapshot metadata, so a snapshot's latest build is never looked up. Depend on a release, or on the project's own target. |
+| The local repository, `~/.m2/repository` (`mvn install`, `mavenLocal()`)                       | Not read: what it holds depends on what was last installed on this machine. Depend on another module of the project directly, or publish the package to a repository fabr can read.                         |
 
 ## Declaring a dependency
 
@@ -62,15 +63,15 @@ A dependency on another target in the same project is written by its name: `deps
 
 ### Which properties take dependencies
 
-| Property | Used for | Passed on to whatever depends on the jar |
-|---|---|---|
-| `deps` | Packages the code uses | Yes. |
-| `provided_deps` | Packages the code uses that whatever runs it supplies, such as the servlet API a container provides | As a requirement the consumer must meet; the jar doesn't carry them, and an installation of it holds them only where something else requires them. |
-| `optional_provided_deps` | As `provided_deps`, for packages whatever runs it may leave out | Only where the consumer has the package anyway. |
-| `compile_deps` | Packages the code is compiled against that nothing needs when it runs, such as an annotations-only jar | No. |
-| `compile_api_deps` | As `compile_deps`, for packages the jar's own API names, such as the annotations on its public classes | To what compiles against the jar; never installed. |
-| `runtime_deps` | Packages the code needs only when it runs, such as a JDBC driver | To what runs the jar; never compiled against. |
-| `test_deps` | Packages only the tests use | No. |
+| Property                 | Used for                                                                                               | Passed on to whatever depends on the jar                                                                                                           |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deps`                   | Packages the code uses                                                                                 | Yes.                                                                                                                                               |
+| `provided_deps`          | Packages the code uses that whatever runs it supplies, such as the servlet API a container provides    | As a requirement the consumer must meet; the jar doesn't carry them, and an installation of it holds them only where something else requires them. |
+| `optional_provided_deps` | As `provided_deps`, for packages whatever runs it may leave out                                        | Only where the consumer has the package anyway.                                                                                                    |
+| `compile_deps`           | Packages the code is compiled against that nothing needs when it runs, such as an annotations-only jar | No.                                                                                                                                                |
+| `compile_api_deps`       | As `compile_deps`, for packages the jar's own API names, such as the annotations on its public classes | To what compiles against the jar; never installed.                                                                                                 |
+| `runtime_deps`           | Packages the code needs only when it runs, such as a JDBC driver                                       | To what runs the jar; never compiled against.                                                                                                      |
+| `test_deps`              | Packages only the tests use                                                                            | No.                                                                                                                                                |
 
 The sources are compiled against all of them but `runtime_deps` and `test_deps`, and the tests
 against all but `runtime_deps`. The tests run with all but `compile_deps` and `compile_api_deps`
@@ -224,14 +225,14 @@ Fabr reads the POM of every package it selects, with its parent POMs, the proper
 (`${project.version}`, `${slf4j.version}`), their `<dependencyManagement>` and the BOMs they
 import. Of a POM's `<dependencies>`:
 
-| Declared in the POM | What fabr does with it |
-|---|---|
-| `compile` scope | A requirement of the package, on your compile classpath and your runtime classpath. |
-| `runtime` scope | A requirement of the package on your runtime classpath only, as in Maven and Gradle. |
-| `provided`, `test` or `system` scope, or `<optional>true</optional>` | Ignored, as Maven and Gradle ignore them. |
-| A dependency with a `<classifier>` | A requirement of the [classified jar](#classified-jars). |
-| A `test-jar` dependency | A requirement of the package's `tests` jar. |
-| A dependency of another type (`zip`, `pom`, …) | Ignored. |
+| Declared in the POM                                                  | What fabr does with it                                                               |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `compile` scope                                                      | A requirement of the package, on your compile classpath and your runtime classpath.  |
+| `runtime` scope                                                      | A requirement of the package on your runtime classpath only, as in Maven and Gradle. |
+| `provided`, `test` or `system` scope, or `<optional>true</optional>` | Ignored, as Maven and Gradle ignore them.                                            |
+| A dependency with a `<classifier>`                                   | A requirement of the [classified jar](#classified-jars).                             |
+| A `test-jar` dependency                                              | A requirement of the package's `tests` jar.                                          |
+| A dependency of another type (`zip`, `pom`, …)                       | Ignored.                                                                             |
 
 A dependency's `<exclusions>` leave the packages they name, `*` matching any group or artifact,
 out of what that dependency brings in, its own and its dependencies' requirements alike, as in
@@ -274,15 +275,15 @@ and one for your runtime classpath:
 
 Of that variant:
 
-| In the `.module` | What fabr does with it |
-|---|---|
-| `dependencies` | Requirements of the package. A version `requires` is a floor, a `strictly` one a range, or an exact version as `[1.2]`; `prefers` where nothing else is stated. The versions it `rejects` are cut out of it: requiring `1.0` and rejecting `1.2` is `[1.0,1.2),(1.2,)`. |
-| `dependencyConstraints` | Versions for the packages they name, where something requires them, as a BOM's are. |
-| A dependency's `excludes` | Read as a POM's `<exclusions>` are. |
-| A dependency on a platform | A requirement of the platform, whose constraints give versions, as a BOM's do. A library's dependency on an *enforced* platform is read the same way: forcing versions is the decision of the project that installs the library, which writes `!` on the BOM. |
-| An `artifactSelector` on a dependency | The [classified jar](#classified-jars) or other file it names. |
-| `files` | The package's files, checked against the SHA-1 the `.module` states. |
-| `available-at` | A requirement of the module named, which holds the variant: a Kotlin Multiplatform library's root module answers with its `-jvm` module. |
+| In the `.module`                      | What fabr does with it                                                                                                                                                                                                                                                  |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dependencies`                        | Requirements of the package. A version `requires` is a floor, a `strictly` one a range, or an exact version as `[1.2]`; `prefers` where nothing else is stated. The versions it `rejects` are cut out of it: requiring `1.0` and rejecting `1.2` is `[1.0,1.2),(1.2,)`. |
+| `dependencyConstraints`               | Versions for the packages they name, where something requires them, as a BOM's are.                                                                                                                                                                                     |
+| A dependency's `excludes`             | Read as a POM's `<exclusions>` are.                                                                                                                                                                                                                                     |
+| A dependency on a platform            | A requirement of the platform, whose constraints give versions, as a BOM's do. A library's dependency on an _enforced_ platform is read the same way: forcing versions is the decision of the project that installs the library, which writes `!` on the BOM.           |
+| An `artifactSelector` on a dependency | The [classified jar](#classified-jars) or other file it names.                                                                                                                                                                                                          |
+| `files`                               | The package's files, checked against the SHA-1 the `.module` states.                                                                                                                                                                                                    |
+| `available-at`                        | A requirement of the module named, which holds the variant: a Kotlin Multiplatform library's root module answers with its `-jvm` module.                                                                                                                                |
 
 A package's files always come from its `java-runtime` variant. The `.module` is read for a release
 no later than `JVM_TARGET`'s, so changing `JVM_TARGET` can select a different variant of a library
@@ -353,6 +354,27 @@ fabr cp '@mvn:org.slf4j:slf4j-api:1.7.36<BUILD_OPERATION=sources>' ./src
 
 Only the package named is fetched, not what it requires. A package that publishes no such jar is
 the error `org.junit:junit-bom:5.11.4 publishes no javadoc jar`.
+
+## Jars that aren't in a repository
+
+A jar you keep in your repository, with its POM where you have one, is a `maven_package` target
+over those files:
+
+```
+maven_package com.example/legacy {
+  srcs = vendor:legacy-1.2.jar vendor:legacy-1.2.pom;
+  deps = @mvn:org.slf4j:slf4j-api:1.7.36;
+}
+
+jar_package app {
+  srcs = src/main/java:**/*.java;
+  deps = com.example/legacy;
+}
+```
+
+What it requires is what its `deps`, `provided_deps`, `optional_provided_deps`,
+`compile_api_deps` and `runtime_deps` say, not its POM. Its version is the one its POM gives; it
+has none without a POM.
 
 ## Repositories
 
@@ -475,3 +497,7 @@ Fabr reads only the `<servers>` of `settings.xml`. Its `<mirrors>`, `<proxies>`,
   `@mvn:<group>:<artifact>/test-fixtures:<version>`, but the dependencies Gradle publishes for
   them are not read: write them beside it.
 - A `maven_repository` URL can't be a `file:` URL.
+- A package's sources and javadoc (`<BUILD_OPERATION=sources>`, `<BUILD_OPERATION=doc>`) are
+  always its `-sources.jar` and `-javadoc.jar` beside its POM. The documentation variants a
+  `.module` describes are not read, so a library that publishes its sources or javadoc elsewhere
+  (under another name, or in another module, as Kotlin Multiplatform libraries do) has none.

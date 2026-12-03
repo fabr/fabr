@@ -22,15 +22,17 @@ import { Computable } from "../core/Computable";
 import { FabrError, RequirementResolutionError, toError } from "../core/Errors";
 import { FileSet } from "../core/FileSet";
 import { FileSetRef } from "../core/FileSetRef";
-import { Materialized, RepositoryRef, SourceRef } from "../core/Repository";
+import { Materialized, SourceRef } from "../core/Namespace";
+import { ResolvableRef } from "../core/ResolvableRef";
 import { checked, materializeLists, ResolvedLists, resolveListsFor } from "./CollectionPoint";
 import { Conflicts } from "../resolver/StrictCollection";
 import type { ResolvedCollection } from "../resolver/Types";
-import { Builds, PackageFileSet, Dependency, ResolvedNode } from "../core/PackageFileSet";
+import { Builds, PackageFileSet, Dependency, NodeRequirements, ResolvedNode, UsedFor } from "../core/PackageFileSet";
 import type { PackageFormat } from "../resolver/PackageFormat";
-import { Resolved } from "../core/Repository";
+import { Resolved } from "../core/PackageFileSet";
 import type { InternalBuildContext } from "./BuildContext";
 import type { TargetContext } from "./TargetContext";
+import type { Unbuilt } from "../core/TargetRef";
 
 /**
  * A property's sources, read contained: the collection point materializes them
@@ -55,7 +57,7 @@ export class PackageSources {
   /** Tells this from the other readings by type. */
   public readonly read = "packages";
   constructor(
-    public readonly sources: SourceRef[],
+    public readonly sources: Array<SourceRef | Unbuilt>,
     public readonly format?: PackageFormat<unknown, unknown>
   ) {}
 }
@@ -157,17 +159,17 @@ export interface ResolutionSpec<B extends Requirements = Requirements, R extends
 /** A collection of a {@link ResolutionSpec} that states nothing. */
 export type NoRequirements = Record<never, never>;
 
-/** The operations a {@link ResolutionSpec}'s collections are resolved for, by the field holding each. */
-const SIDES = ["build", "run"] as const;
+/** The usages a {@link ResolutionSpec}'s collections are resolved for, by the field holding each. */
+const SIDES = ["build", "run"] as const satisfies ReadonlyArray<UsedFor>;
 
-/** @return each requirement `spec` states, by name, with the operation its
+/** @return each requirement `spec` states, by name, with the usage its
  * collection is resolved for. Rejects a name stated in both collections. */
-export function specEntries(spec: ResolutionSpec): Array<[string, RequiredSources, string]> {
+export function specEntries(spec: ResolutionSpec): Array<[string, RequiredSources, UsedFor]> {
   const entries = SIDES.flatMap(side => {
     const requirements = spec[side];
     return requirements === undefined
       ? []
-      : requirementEntries(requirements).map(([name, value]): [string, RequiredSources, string] => [name, value, side]);
+      : requirementEntries(requirements).map(([name, value]): [string, RequiredSources, UsedFor] => [name, value, side]);
   });
   const names = new Set<string>();
   for (const [name] of entries) {
@@ -186,44 +188,29 @@ export function specEntries(spec: ResolutionSpec): Array<[string, RequiredSource
 type Reading = "files" | "packages" | "contained" | "sync";
 
 /** One resolved requirement: its sources as the target's collection resolved
- * them, and how they are finished. */
+ * them, each with the written reference it was resolved for, and how they are
+ * finished. */
 interface ResolvedRequirement {
-  readonly sources: Resolved[];
-  /** The written reference each source was resolved for, aligned with
-   * `sources`: none for content in hand. */
-  readonly references: Array<Reference | undefined>;
+  readonly entries: ResolvedLists["lists"][number];
   readonly reading: Reading;
   /** The collection that resolved it: its index among the requirements'
-   * {@link ResolvedCollectionPart parts}. */
+   * parts. */
   readonly part: number;
 }
 
-/** One collection of a target's requirements, as it was resolved. */
-interface ResolvedCollectionPart {
-  /** The collection, as the resolver holds it. */
-  readonly collection: ResolvedCollection;
-  /** The versions that conflict in the collection, found as it was resolved. */
-  readonly conflicts: Conflicts;
-  /** Find what conflicts among some of what the collection resolved, used
-   * together without the rest. */
-  readonly conflictsAmong: (shipped: ReadonlyArray<Resolved>) => Computable<Conflicts>;
-}
-
 /** A target's requirements, resolved, by name in the order stated. */
-export class ResolvedRequirements {
-  /** Each requirement's resolved sources. */
-  public readonly sources: ReadonlyMap<string, ReadonlyArray<Resolved>>;
-  /** The written reference each of a requirement's sources was resolved for,
-   * aligned with {@link sources}: none for content in hand. */
-  public readonly references: ReadonlyMap<string, ReadonlyArray<Reference | undefined>>;
+export class ResolvedRequirements implements NodeRequirements {
+  /** Each requirement's resolved sources, each with the written reference it
+   * was resolved for: none for content in hand. */
+  public readonly entries: ReadonlyMap<string, ResolvedLists["lists"][number]>;
   /** The versions that conflict in the collections the requirements were
    * resolved in. */
   public readonly conflicts: Conflicts;
 
   constructor(
-    private readonly entries: ReadonlyMap<string, ResolvedRequirement>,
-    /** The collections the requirements were resolved in. */
-    private readonly parts: ReadonlyArray<ResolvedCollectionPart>,
+    private readonly requirements: ReadonlyMap<string, ResolvedRequirement>,
+    /** The collections the requirements were resolved in, each without its lists. */
+    private readonly parts: ReadonlyArray<Omit<ResolvedLists, "lists">>,
     /** Whether the requirements are collected {@link ResolutionSpec.permissive permissively}. */
     public readonly permissive: boolean,
     /** What the target builds, as its rule declares it, where it does. */
@@ -231,21 +218,19 @@ export class ResolvedRequirements {
     /** The advisories the target's build fixes in the package it is made from, as its rule declares them ({@link ResolutionSpec.fixes}). */
     public readonly fixes: ReadonlyArray<string> = []
   ) {
-    this.sources = new Map([...entries].map(([name, entry]) => [name, entry.sources]));
-    this.references = new Map([...entries].map(([name, entry]) => [name, entry.references]));
+    this.entries = new Map([...requirements].map(([name, requirement]) => [name, requirement.entries]));
     this.conflicts = Conflicts.union(parts.map(part => part.conflicts));
   }
 
   /** Make the requirements of one unnamed list: what a name denotes, resolved
    * as one collection, `collection`. */
   public static of(
-    sources: Resolved[],
-    references: Array<Reference | undefined>,
+    entries: ResolvedLists["lists"][number],
     conflicts: Conflicts,
     collection: ResolvedCollection
   ): ResolvedRequirements {
     return new ResolvedRequirements(
-      new Map([["", { sources, references, reading: "packages", part: 0 }]]),
+      new Map([["", { entries, reading: "packages", part: 0 }]]),
       [{ conflicts, conflictsAmong: () => Computable.resolve(conflicts), collection }],
       false
     );
@@ -254,12 +239,17 @@ export class ResolvedRequirements {
   /** The sources of the one unnamed requirement, where the requirements are
    * what a name denotes ({@link of}). */
   public get denoted(): ReadonlyArray<Resolved> {
-    return this.sources.get("") ?? [];
+    return this.getSources("");
+  }
+
+  /** Get the sources of the requirement `name`: an empty list where it is not one of these. */
+  public getSources(name: string): Resolved[] {
+    return (this.entries.get(name) ?? []).map(({ source }) => source);
   }
 
   /** Get the collection the requirement `name` was resolved in. */
   public collectionOf(name: string): ResolvedCollection {
-    const entry = this.entries.get(name);
+    const entry = this.requirements.get(name);
     if (entry === undefined) {
       throw new FabrError(`internal: '${name}' is not one of the requirements`);
     }
@@ -275,7 +265,7 @@ export class ResolvedRequirements {
   /** Narrow to the requirements `names`. Throws where one is not among them. */
   public only(...names: string[]): ResolvedRequirements {
     const kept = names.map((name): [string, ResolvedRequirement] => {
-      const entry = this.entries.get(name);
+      const entry = this.requirements.get(name);
       if (entry === undefined) {
         throw new FabrError(`'${name}' is not one of the rule's requirements`);
       }
@@ -295,11 +285,13 @@ export class ResolvedRequirements {
     target: string,
     { permissive, result, fixes }: Pick<ResolutionSpec, "permissive" | "result" | "fixes">
   ): Computable<ResolvedRequirements> {
-    const kept = [...this.entries]
+    const kept = [...this.requirements]
       .filter(([name]) => name.startsWith(`${target}.`))
       .map(([name, entry]): [string, ResolvedRequirement] => [name.substring(target.length + 1), entry]);
     return Computable.forAll(
-      this.parts.map((part, index) => part.conflictsAmong(kept.flatMap(([, entry]) => (entry.part === index ? entry.sources : [])))),
+      this.parts.map((part, index) =>
+        part.conflictsAmong(kept.flatMap(([, entry]) => (entry.part === index ? entry.entries.map(({ source }) => source) : [])))
+      ),
       (...conflicts: Conflicts[]) =>
         new ResolvedRequirements(
           new Map(kept),
@@ -316,48 +308,43 @@ export class ResolvedRequirements {
   }
 
   /** Materialize every requirement into what a rule reads, each source
-   * aligned with the reference it was resolved for. With `describe`, a
+   * with the reference it was resolved for. With `describe`, a
    * package a target builds is its description where its rule describes it.
    * Does not apply {@link check}. */
   public materialize(config: InternalBuildContext, describe = false): Computable<Map<string, Collected>> {
-    const names = [...this.entries.keys()];
-    const entries = [...this.entries.values()];
+    const names = [...this.requirements.keys()];
+    const requirements = [...this.requirements.values()];
     return materializeLists(
-      entries.map(({ sources }) => sources),
-      entries.map(({ references }) => references),
+      config,
+      requirements.map(({ entries }) => entries),
       describe
-    ).then(({ lists, references }) =>
+    ).then(lists =>
       Computable.forAll(
-        lists.map((list, index) => finish(config, list, references[index], entries[index].reading)),
+        lists.map((list, index) => finish(config, list, requirements[index].reading)),
         (...finished: Collected[]) => new Map(finished.map((collected, index) => [names[index], collected]))
       )
     );
   }
 }
 
-/** One requirement as a rule reads it: its content, and aligned with it the
- * written reference each piece was resolved for. */
-export interface Collected {
-  readonly sources: CollectedSource[];
-  readonly references: Array<Reference | undefined>;
-}
+/** One requirement as a rule reads it: its content, each piece with the
+ * written reference it was resolved for. */
+export type Collected = Array<{ readonly source: CollectedSource; readonly reference?: Reference }>;
 
 /** Finish one materialized requirement: apply its pending projections unless
  * it is read contained, and keep the content. Read for files, a package is
  * its files. */
 function finish(
   config: InternalBuildContext,
-  list: Materialized[],
-  references: ReadonlyArray<Reference | undefined>,
+  kept: ReadonlyArray<{ readonly source: Materialized; readonly reference?: Reference }>,
   reading: Reading
 ): Computable<Collected> {
-  const kept = list.map((source, at) => ({ source, reference: references[at] }));
   const settled: Computable<ReadonlyArray<unknown>> =
     reading === "contained"
       ? Computable.resolve(kept.map(({ source }) => source))
       : config.applyProjections(kept.map(({ source }) => source));
-  return settled.then(sources => {
-    const finished = sources.flatMap((source, at) =>
+  return settled.then(sources =>
+    sources.flatMap((source, at) =>
       source instanceof FileSet || source instanceof FileSetRef
         ? [
             {
@@ -366,9 +353,8 @@ function finish(
             },
           ]
         : []
-    );
-    return { sources: finished.map(({ source }) => source), references: finished.map(({ reference }) => reference) };
-  });
+    )
+  );
 }
 
 /** What a requirement's source settles to: content, or a pending projection
@@ -383,10 +369,10 @@ type CollectedSource = FileSet | FileSetRef;
 /**
  * Resolve the requirements `spec` states for `target`, fetching and building
  * nothing. Each of the spec's collections is resolved as one collection, for
- * its operation: every reference is answered from its repository's joint
+ * its usage: every reference is answered from its repository's joint
  * resolution, and the packages among the collection are bound to one
  * another. Two collections that read exactly the same sources the same way
- * are resolved together, as one where both operations resolve them alike
+ * are resolved together, as one where both usages resolve them alike
  * (see resolveListsFor). The versions that conflict are found and kept on
  * the result; whether they refuse the target is decided when the
  * requirements are materialized ({@link ResolvedRequirements.check}).
@@ -397,7 +383,7 @@ type CollectedSource = FileSet | FileSetRef;
  * reference fails to resolve.
  */
 export function resolveRequirements(target: TargetContext, spec: ResolutionSpec): Computable<ResolvedRequirements> {
-  let entries: Array<[string, RequiredSources, string]>;
+  let entries: Array<[string, RequiredSources, UsedFor]>;
   try {
     entries = specEntries(spec);
   } catch (err) {
@@ -407,7 +393,7 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
     entries.map(([, value]) => (value instanceof Computable ? value : Computable.resolve(value))),
     (...values: Read[]) => {
       const names = entries.map(([name]) => name);
-      const lists = values.map((value): SourceRef[] => (Array.isArray(value) ? value : value.sources));
+      const lists = values.map((value): Array<SourceRef | Unbuilt> => (Array.isArray(value) ? value : value.sources));
       const readings = values.map((value): Reading => (Array.isArray(value) ? "files" : value.read));
       /* What a target passes on is packages. */
       const misread = names.find(
@@ -418,12 +404,12 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
           "what a target passes on is packages: read it with getPackageProperty"
         );
       }
-      /* The requirements of each operation, as one collection; operations
-       * whose requirements are the same reads are resolved together, sharing
-       * their collection where they resolve it alike. */
-      const sides = [...new Set(entries.map(([, , operation]) => operation))].map(operation => ({
-        operation,
-        at: names.flatMap((_, index) => (entries[index][2] === operation ? [index] : [])),
+      /* The requirements of each usage, as one collection; usages whose
+       * requirements are the same reads are resolved together, sharing their
+       * collection where they resolve it alike. */
+      const sides = [...new Set(entries.map(([, , usage]) => usage))].map(usage => ({
+        usage,
+        at: names.flatMap((_, index) => (entries[index][2] === usage ? [index] : [])),
       }));
       const sameReads = (left: number[], right: number[]): boolean =>
         left.length === right.length &&
@@ -442,7 +428,7 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
           const [{ at }] = group;
           return resolveListsFor(
             target,
-            group.map(({ operation }) => operation),
+            group.map(({ usage }) => usage),
             at.map(index => lists[index]),
             at.map(index => readings[index] !== "contained"),
             at.map(index => requirementName(names[index]) === EXTENDS_KEY),
@@ -456,8 +442,7 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
           at.forEach((index, position) => {
             const value = values[index];
             const entry: ResolvedRequirement = {
-              sources: resolved.lists[position],
-              references: resolved.references[position],
+              entries: resolved.lists[position],
               reading: readings[index],
               part,
             };
@@ -484,21 +469,16 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
 }
 
 /** Refuse a package among `entry`'s sources whose format is known and is not `format`, attributed to the reference it was resolved for. */
-function refuseOtherFormats(
-  target: TargetContext,
-  { sources, references }: ResolvedRequirement,
-  format: PackageFormat<unknown, unknown>
-): void {
-  sources.forEach((source, at) => {
+function refuseOtherFormats(target: TargetContext, { entries }: ResolvedRequirement, format: PackageFormat<unknown, unknown>): void {
+  entries.forEach(({ source, reference }) => {
     const found = source instanceof ResolvedNode ? source.format : undefined;
     if (!(source instanceof ResolvedNode) || found === undefined || found === format) {
       return;
     }
-    const reference = references[at];
     const written =
       reference === undefined
         ? source.packageName
-        : reference instanceof RepositoryRef && reference.repositoryName !== undefined
+        : reference instanceof ResolvableRef && reference.repositoryName !== undefined
           ? `${reference.repositoryName}:${reference.toString()}`
           : reference.toString();
     const error = new FabrError(`'${written}' is no ${format.name} package`).withHelp(
@@ -564,7 +544,7 @@ export function unmaterialized(
       for (const name of pending) {
         each.set(
           name,
-          collected.then(lists => lists.get(name) ?? { sources: [], references: [] })
+          collected.then(lists => lists.get(name) ?? [])
         );
       }
     }
@@ -577,12 +557,12 @@ export function unmaterialized(
     resolved,
     materializeAll: () =>
       check().then(() => {
-        const names = [...resolved.sources.keys()];
+        const names = [...resolved.entries.keys()];
         return materialize(names).then(lists =>
-          Object.assign(Object.create(null), Object.fromEntries(names.map((name, index) => [name, lists[index].sources])))
+          Object.assign(Object.create(null), Object.fromEntries(names.map((name, index) => [name, sourcesIn(lists[index])])))
         );
       }) as Computable<MaterializedRequirements<Record<string, RequiredSources>>>,
-    materialize: name => check().then(() => materialize([name]).then(([list]) => list.sources)) as Computable<FileSet[]>,
+    materialize: name => check().then(() => materialize([name]).then(([list]) => sourcesIn(list))) as Computable<FileSet[]>,
     packages: name => check().then(() => materialize([name]).then(([list]) => packageEdges(name, list))),
     describeAll: () =>
       (described ??= resolved
@@ -590,7 +570,7 @@ export function unmaterialized(
         .then(lists =>
           Object.assign(
             Object.create(null),
-            Object.fromEntries([...resolved.sources.keys()].map(name => [name, lists.get(name)?.sources ?? []]))
+            Object.fromEntries([...resolved.entries.keys()].map(name => [name, sourcesIn(lists.get(name) ?? [])]))
           )
         )) as Computable<MaterializedRequirements<Record<string, RequiredSources>>>,
   };
@@ -601,11 +581,10 @@ export function unmaterialized(
  * reference (one a sub-target was handed as content): read such a
  * requirement with `materialize`. */
 function packageEdges(name: string, collected: Collected): Array<Dependency<PackageFileSet>> {
-  return collected.sources.flatMap((source, at): Array<Dependency<PackageFileSet>> => {
+  return collected.flatMap(({ source, reference }): Array<Dependency<PackageFileSet>> => {
     if (!(source instanceof PackageFileSet)) {
       return [];
     }
-    const reference = collected.references[at];
     if (reference === undefined) {
       throw new FabrError(
         `'${source.packageId}' among '${name}' was handed over as a package, not resolved for a reference, so it is no edge`
@@ -613,6 +592,11 @@ function packageEdges(name: string, collected: Collected): Array<Dependency<Pack
     }
     return [{ reference, package: source }];
   });
+}
+
+/** @return the content of a collected requirement, without the references. */
+function sourcesIn(collected: Collected): CollectedSource[] {
+  return collected.map(({ source }) => source);
 }
 
 /** List a rule's requirements as pairs of name and sources, in the order written. */

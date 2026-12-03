@@ -24,8 +24,8 @@ import { FileSetRef } from "../core/FileSetRef";
 import { PackageFileSet } from "../core/PackageFileSet";
 import { Name } from "../core/Name";
 import { SecureString } from "../core/SecureString";
-import { Repository, SourceRef } from "../core/Repository";
-import { collectLists, PERMISSIVE_RESOLUTION, withOperation } from "./CollectionPoint";
+import { Namespace, SourceRef } from "../core/Namespace";
+import { collectLists, PERMISSIVE_RESOLUTION, withUsage } from "./CollectionPoint";
 import { ResolutionContext } from "../resolver/Types";
 import { RunnableFileSet, toRunnable } from "../core/RunnableFileSet";
 import { INameValue, IPropertyDecl, ITargetDecl, StreamName } from "../model/AST";
@@ -108,16 +108,16 @@ export type MaterializedCommandList = MaterializedCommandPipeline[];
 
 /**
  * Collect `sources` as the tool `name` names and return its runnable. A tool
- * is a collection of its own, resolved permissively for `run` on behalf of
- * `context`, whatever operation `context` is under.
+ * is a collection of its own, resolved permissively for the `run` usage on
+ * behalf of `context`.
  */
 export function collectRunnable(
   config: InternalBuildContext,
-  context: ResolutionContext,
+  context: Omit<ResolutionContext, "usage">,
   sources: SourceRef[],
   name: string
 ): Computable<RunnableFileSet> {
-  return collectLists(withOperation(context, "run"), [sources], PERMISSIVE_RESOLUTION)
+  return collectLists(withUsage(context, "run"), [sources], PERMISSIVE_RESOLUTION)
     .then(([materialized]) => config.applyProjections(materialized))
     .then(finished => asRunnable(finished, name));
 }
@@ -126,7 +126,7 @@ export function collectRunnable(
  * files, none a package, their union is a runnable with no entry of its own
  * (launched by its sole file). Throws, naming the property or global `name`,
  * where neither gives a runnable. */
-function asRunnable(sources: ReadonlyArray<FileSource | Repository | FileSetRef>, name: string): RunnableFileSet {
+function asRunnable(sources: ReadonlyArray<FileSource | Namespace | FileSetRef>, name: string): RunnableFileSet {
   for (const source of sources) {
     /* A projection over a runnable is still pending here; toRunnable applies
      * it. One that matched nothing gives no runnable. */

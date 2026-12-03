@@ -123,7 +123,7 @@ export interface IDownloadSource {
 
 /** An archive to fetch with {@link fetchArchive}. */
 export interface IArchiveRequest {
-  /** The cache key, which names the archive without its url (a registry's package and version). */
+  /** The cache key, which names the archive without its url (a repository's package and version). */
   readonly key: string;
   /** The cache tag it is kept under, bumped when what is kept changes shape. */
   readonly tag: string;
@@ -177,7 +177,7 @@ export function stripArchiveRoot(files: FileSet): FileSet {
 
 /** A single file to fetch with {@link fetchFile}. */
 export interface IFileRequest {
-  /** The cache key, which names the file without its url (a registry's package and version). */
+  /** The cache key, which names the file without its url (a repository's package and version). */
   readonly key: string;
   /** The cache tag it is kept under, bumped when what is kept changes shape. */
   readonly tag: string;

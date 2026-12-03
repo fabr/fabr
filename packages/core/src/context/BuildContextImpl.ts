@@ -20,24 +20,16 @@
 import { ActionContext, ICreateOptions } from "../core/BuildCache";
 import { Computable, ComputableSource } from "../core/Computable";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
-import {
-  isRepository,
-  isRepositoryReader,
-  Materialized,
-  ProjectedPackage,
-  renamedAs,
-  Repository,
-  RepositoryRef,
-  Resolved,
-  SourceRef,
-} from "../core/Repository";
+import { isNamespace, Materialized, Namespace, SourceRef } from "../core/Namespace";
+import { isRepositoryReader } from "../core/RepositoryReader";
+import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
+import { renamedAs, ResolvableRef } from "../core/ResolvableRef";
 import { ResolutionContext } from "../resolver/Types";
 import { PERMISSIVE_RESOLUTION } from "./CollectionPoint";
 import { materializeShallow, materializeShallowEach, resolveLists } from "./CollectionPoint";
-import { FileSetRef, FileSourceRef } from "../core/FileSetRef";
-import { soleWholeTarget, TargetNode, TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
-import { ResolvedTarget } from "./ResolvedTarget";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
+import { FileSetRef } from "../core/FileSetRef";
+import { soleWholeTarget, TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
+import { IncompleteRef } from "../core/IncompleteRef";
 import { IProjection, jointMiss, Miss, Reference } from "../core/Reference";
 import { registerReferenceStep } from "../core/Provenance";
 import {
@@ -54,8 +46,8 @@ import {
   unmaterialized,
   Unmaterialized,
 } from "./Collection";
-import { RunnableArgument, RunnableFileSet, toRunnable } from "../core/RunnableFileSet";
-import { Builds, Dependency, isPackage, PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
+import { RunnableArgument, RunnableFileSet } from "../core/RunnableFileSet";
+import { Builds, Dependency, isPackage, ownRequirements, PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { BuildAction, BuildResult } from "../core/BuildAction";
 import {
   TargetRules,
@@ -65,7 +57,6 @@ import {
   RepositoryImplementation,
   RepositoryProvider,
   SelectableRule,
-  SubTargetInputs,
 } from "../rules/Types";
 import { compatibilityReader } from "../resolver/Compatibility";
 import {
@@ -75,6 +66,7 @@ import {
   COVERAGE,
   HOST,
   operationOf,
+  BUILD_OVERRIDE,
   RUN_OVERRIDE,
   TARGET,
 } from "../model/Constraints";
@@ -115,16 +107,16 @@ import { COMMAND_LINE_FILE } from "../core/Constants";
 import { globMatcher } from "../support/Glob";
 import { applyPatternEdit, isUnsetEdit, PatternEdit, UnsetEdit, unsetWord } from "../support/PatternEdit";
 import { parseName } from "../model/Parser";
-import { IPrefixMatch, IPropertyEntry, Namespace, writtenSeparator } from "../model/Namespace";
+import { IPrefixMatch, IPropertyEntry, DeclaredNamespace, writtenSeparator } from "../model/DeclaredNamespace";
 import { Property } from "../model/Property";
 import { IModelStep, ISubstitution, MODEL_PROVENANCE } from "../model/ModelProvenance";
 import { BuildContext, InternalBuildContext, IRepositoryMember, ISplicedEntry } from "./BuildContext";
 import { isWords, mapEntryError, mapEntryOrigin, mergeMapInto, PropertyMap, PropertyMapValue, recordMapOrigin } from "./PropertyMap";
 import { IDependencyStack, IUseFrame, useFrameOf, useSiteOf } from "./Stack";
 import { NameLabel, ReferenceLabel } from "../model/Errors";
-import { IncompleteRef, isIncompleteRef, NamespaceRef, sourceOf } from "../core/NamespaceRef";
+import { NamespaceRef } from "../core/NamespaceRef";
 import { IRuleSelection, selectRule } from "./RuleSelection";
-import { DeclaredResolvedTarget, BlockTargetNode, passedOn } from "./ResolvedTarget";
+import { blockTargetNode, NodeContext, passedOn, getResolvedRequirements, targetNode } from "./ResolvedTarget";
 import {
   collectRunnable,
   captureStages,
@@ -139,12 +131,15 @@ import {
 import { ResolvedRequirements } from "./Collection";
 import type { Credential } from "../core/Credential";
 import {
-  AnonymousTargetContext,
   DeclaredTargetContext,
   enclosingRules,
   MemberTargetContext,
+  Named,
   ScopedTargetContext,
+  SyntheticTargetContext,
   TargetContext,
+  SyntheticTarget,
+  SyntheticTargetInputs,
 } from "./TargetContext";
 
 /** Attach a name's remedies to its error as the `help:` line, if there are any. */
@@ -156,7 +151,7 @@ function withHints<T extends FabrError>(err: T, hints: string[]): T {
 interface IBuildModel {
   getConfig(constraints: Constraints, execution: ExecutionContext): BuildContext;
   getDecl(name: string): IPropertyEntry | ITargetDecl | undefined;
-  getPrivateScope(file: string): Namespace | undefined;
+  getPrivateScope(file: string): DeclaredNamespace | undefined;
   getPrivateFiles(name: string): string[];
   getTargetDef(name: string): ITargetDefDecl | undefined;
   getPrefixMatch(name: Name, file?: string): IPrefixMatch | undefined;
@@ -182,6 +177,14 @@ function requirementsOf(
   context: TargetContext
 ): Computable<ResolvedRequirements> {
   return implementation.then(made => resolveRequirements(context, made.requirements?.(context) ?? {}));
+}
+
+/** Make the node of the repository `context` declares: its resolved
+ * `requirements`, and no build, since a repository names no files of its own. */
+function repositoryNode(context: DeclaredTargetContext, requirements: ResolvedRequirements): ResolvedNode {
+  return targetNode(context, requirements, () =>
+    Computable.reject(new FabrError(`'${context.name}' is a repository, which names no files of its own`))
+  );
 }
 
 /** Make what the repository type `implementation` provides for the declaration `context` evaluates, given its `requirements`. */
@@ -257,11 +260,17 @@ export class BuildContextImpl implements InternalBuildContext {
   private targetCache: Map<string, Computable<SourceRef[]>>;
   /** This configuration as each build file declaring private names sees it, by the file's name. */
   private readonly fileScopes = new Map<string, FileScopedContext>();
-  /** The rule-built targets of this configuration, resolved, by name. A
-   * target's entry in `targetCache` is the reference to it. */
-  private readonly resolvedTargets = new Map<string, Computable<ResolvedTarget>>();
-  /** The resolved requirements of each repository declaration, by its name. */
-  private readonly resolvedRepositories = new Map<string, Computable<ResolvedRequirements>>();
+  /** The node of each target this configuration resolved, by name: a
+   * declared target's (a rule-built target's entry in `targetCache` is the
+   * reference to it; a repository declaration's holds its resolved
+   * requirements), a stated target's, and each target a repository made here
+   * answers with, by its full name (`@aws:s3:acme`). */
+  private readonly resolvedTargets = new Map<string, Computable<ResolvedNode>>();
+  /** The targets a namespace states in this configuration and no declaration
+   * does (see {@link getTargetRef}), by name: the context of the namespace
+   * stating each (`creator`), and what the target is, computed when first
+   * resolved. */
+  private readonly statedTargets = new Map<string, { creator: TargetContext; target: Computable<SyntheticTarget | TargetRef> }>();
   /** The value of each property found constant here ({@link constantValue}),
    * by name; null where it is not constant. */
   private readonly constantValues = new Map<string, string | null>();
@@ -315,16 +324,14 @@ export class BuildContextImpl implements InternalBuildContext {
   private resolutionContext(name = "<command line>"): ResolutionContext {
     const context: ResolutionContext = {
       name,
-      operation: operationOf(this.getConstraints()),
-      getGlobalString: name => this.getProperty(name).then(prop => prop.toString()),
-      launchedBy: (runnable, interpreter, interpreterArgs) =>
-        this.resolveTarget(interpreter, undefined, this.runOverrides())
-          .then(sources => collectRunnable(this, context, sources, interpreter))
-          .then(launcher => runnable.launchedBy(launcher, this.execution.buildCache, interpreterArgs)),
+      /* No rule states a usage here: under `build` the sources are read for
+       * the `build` side, under any other operation for `run`. */
+      usage: operationOf(this.getConstraints()) === "build" ? "build" : "run",
       memoize: (tag, key, create) =>
         this.getCachedOrBuild(`memo:${tag} ${key}`, ctx => create(ctx.workDir).then(result => ({ result }))),
       reshape: (tag, file, convert) => this.execution.buildCache.reshape(tag, file, convert),
       runTask: (task, run) => this.execution.runTask(task, run),
+      project: (sources, projection, miss) => this.project(sources, projection, miss),
     };
     return context;
   }
@@ -338,32 +345,32 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   /**
-   * Apply a pending ref's projections in order, each over what the one before
-   * selected and descending into archives where it crosses one, and throw the
-   * ref's `miss` where the result is empty. A projection over a runnable
-   * selects its entry instead ({@link toRunnable}).
+   * Apply `projections` to `source` in order, each over what the one before
+   * selected and descending into archives where it crosses one, and throw
+   * the error `miss` returns where the result is empty. A projection over a runnable
+   * selects its entry instead ({@link RunnableFileSet.selectEntry}).
    */
-  private applyProjection(ref: FileSourceRef): ComputableSource<FileSet> {
+  private applyProjection(source: FileSource, projections: ReadonlyArray<IProjection>, miss?: Miss): ComputableSource<FileSet> {
     let result: ComputableSource<FileSet>;
-    if (ref instanceof FileSetRef && ref.source instanceof RunnableFileSet) {
-      /* A projection over a runnable selects its entry. An entry not found is
-       * the empty set, judged by `miss` below as any other projection is. */
-      result = Computable.resolve(toRunnable(ref) ?? EMPTY_FILESET);
+    if (source instanceof RunnableFileSet) {
+      /* An entry not found is the empty set, judged by `miss` below as any
+       * other projection is. */
+      result = Computable.resolve(source.selectEntry(projections) ?? EMPTY_FILESET);
     } else {
-      /* A ref always has at least one projection. */
-      const [first, ...narrowing] = ref.projections;
-      result = this.findWithDescent(ref.source, first.pattern, first.prefix);
+      /* A projection list always has at least one projection. */
+      const [first, ...narrowing] = projections;
+      result = this.findWithDescent(source, first.pattern, first.prefix);
       for (const projection of narrowing) {
         result = result.then(files => this.findWithDescent(files, projection.pattern, projection.prefix));
       }
     }
-    if (ref.miss) {
-      /* A ref has a `miss` only where selecting nothing may be an error,
+    if (miss) {
+      /* A `miss` is given only where selecting nothing may be an error,
        * decided from the written name (see lookupSubstituted). It returns the
        * error once every source the name reached has reported selecting
        * nothing. */
       result = result.then(files => {
-        const err = ref.miss!(!files.isEmpty());
+        const err = miss(!files.isEmpty());
         if (err !== undefined) {
           throw err;
         }
@@ -375,45 +382,49 @@ export class BuildContextImpl implements InternalBuildContext {
 
   public applyProjections(sources: ReadonlyArray<Materialized>): Computable<Array<FileSource | FileSet>> {
     return Computable.forAll(
-      sources.map(source => (source instanceof FileSetRef ? this.applyProjection(source) : Computable.resolve(source))),
+      sources.map(source =>
+        source instanceof FileSetRef
+          ? this.applyProjection(source.source, source.projections, source.miss)
+          : Computable.resolve(source)
+      ),
       (...applied: Array<FileSource | FileSet>) => applied
     );
   }
 
   /**
-   * Apply `projection` to `sources`, the sources one written name reached, and
-   * return the projected sources, each kept separate:
-   * - a {@link TargetRef}, {@link RepositoryRef} or {@link FileSetRef} has the
-   *   projection added to it (`find`), applied once it is built or fetched;
+   * Apply `projection` to `sources`, the sources one written name reached or
+   * what a target built, and return the projected sources, each kept separate:
+   * - a {@link TargetRef} or {@link ResolvableRef} has the projection added to
+   *   it (`find`), applied once it is built or fetched, and so has a
+   *   {@link FileSetRef};
    * - a {@link ResolvedNode} becomes, and a {@link ProjectedPackage} stays, a
    *   `ProjectedPackage` with the projection pending;
-   * - a package or a runnable in hand becomes a {@link FileSetRef} with the
-   *   projection pending;
-   * - a {@link NamespaceRef} makes the member the pattern's first part names,
-   *   and the rest is projected on that ({@link projectThrough});
-   * - a {@link PartialRepositoryRef} is completed by the pattern into the
-   *   reference its repository vends for the whole name, `repositoryName`
-   *   being how the repository was written;
+   * - a package or a runnable becomes a `FileSetRef` with the projection
+   *   pending, keeping the package's identity or the runnable's launch
+   *   descriptor (a runnable's projection selects an entry, not files);
+   * - a {@link NamespaceRef} or {@link IncompleteRef} looks the pattern up in
+   *   its namespace, which returns the reference it names, stamped with
+   *   `repositoryName` where an `IncompleteRef` is given one;
    * - any other source (a container) is projected now, descending into
    *   archives. A container that selects nothing is dropped, and where none
    *   selects anything one empty set is kept in their place.
    *
    * `miss` makes the error for a literal name that selects nothing. Each
-   * target, node, package or runnable in hand and namespace member answers it
-   * with its own share ({@link jointMiss}), the containers with one between
-   * them, and the error is raised once every share has answered and none
-   * selected anything. The result is a Computable where a container or a
-   * namespace member must be waited on.
+   * target and node answers it with its own share ({@link jointMiss}), the
+   * containers with one between them, and the error is raised once every
+   * share has answered and none selected anything; a namespace's lookup takes
+   * no share. The result is a Computable where a container is projected or a
+   * namespace looked up.
    */
-  public projectSources(
-    sources: Array<SourceRef | Unbuilt>,
+  public project(
+    sources: Array<SourceRef | Unbuilt | FileSetRef>,
     projection: IProjection,
     miss: Miss | undefined,
     repositoryName?: string
-  ): Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>> {
+  ): Array<SourceRef | Unbuilt | FileSetRef> | Computable<Array<SourceRef | Unbuilt | FileSetRef>> {
     const { pattern, prefix } = projection;
     /* Each projected source, or a Computable of them where a namespace's member must be made first. */
-    const references: Array<SourceRef | Unbuilt | Computable<Array<SourceRef | Unbuilt>>> = [];
+    const references: Array<SourceRef | Unbuilt | FileSetRef | Computable<Array<SourceRef | Unbuilt | FileSetRef>>> = [];
     const containers: FileSource[] = [];
     const participant: () => Miss | undefined = miss === undefined ? () => undefined : jointMiss(miss);
     for (const source of sources) {
@@ -424,19 +435,22 @@ export class BuildContextImpl implements InternalBuildContext {
         references.push(new ProjectedPackage(source, [projection], participant()));
       } else if (source instanceof ProjectedPackage) {
         references.push(new ProjectedPackage(source.base, [...source.projections, projection], participant()));
-      } else if (source instanceof RepositoryRef || source instanceof FileSetRef) {
+      } else if (source instanceof ResolvableRef || source instanceof FileSetRef) {
         references.push(source.find(pattern, prefix));
-      } else if (source instanceof NamespaceRef) {
-        references.push(this.projectThrough(source, projection, participant()));
-      } else if (source instanceof PartialRepositoryRef) {
-        /* The pattern, after the separator it was written with, completes the reference: the
+      } else if (source instanceof NamespaceRef || source instanceof IncompleteRef) {
+        /* The pattern, after the separator it was written with, is looked up in the namespace: a
          * repository vends the reference for the whole name, its requirement (`esbuild:0.28.1`)
-         * and any projection into the package after it (`:package.json`, a rename riding on it).
-         * Result names follow the projection, not the requirement. */
-        references.push(source.getRepositoryRef(pattern, writtenSeparator(prefix), repositoryName));
+         * and any projection into the package after it (`:package.json`, a rename riding on it),
+         * and a namespace of members hands the rest to the member its first part names. Result
+         * names follow the projection, not the requirement. */
+        const separator = writtenSeparator(prefix);
+        references.push(
+          (source instanceof NamespaceRef
+            ? source.lookup(pattern, separator)
+            : source.lookup(pattern, separator, repositoryName)
+          ).then((ref): Array<SourceRef | Unbuilt> => [ref])
+        );
       } else if (source instanceof PackageFileSet || source instanceof RunnableFileSet) {
-        /* Pending as a FileSetRef keeps the package's identity, and the runnable's launch
-         * descriptor (a runnable's projection selects an entry, not files). */
         references.push(new FileSetRef(source, [projection], participant()));
       } else {
         /* A container projects by its own `find`, which also applies a rename. */
@@ -446,14 +460,14 @@ export class BuildContextImpl implements InternalBuildContext {
     if (containers.length === 0) {
       return references.some(reference => reference instanceof Computable)
         ? had(references)
-        : (references as Array<SourceRef | Unbuilt>);
+        : (references as Array<SourceRef | Unbuilt | FileSetRef>);
     }
     /* Each container is projected now and stays a separate source. They answer one share of the
      * miss together, below. The empty set kept where none selects anything is what the driver
      * reports as "matched no files". */
     const answer = participant();
     return Computable.forAll(
-      containers.map(container => this.applyProjection(new FileSourceRef(container, [projection]))),
+      containers.map(container => this.applyProjection(container, [projection])),
       (...projected: FileSet[]) => projected
     ).then(projected => {
       const matched = projected.filter(set => !set.isEmpty());
@@ -462,35 +476,6 @@ export class BuildContextImpl implements InternalBuildContext {
         throw err;
       }
       return had(references).then(held => [...held, ...(matched.length > 0 ? matched : [EMPTY_FILESET])]);
-    });
-  }
-
-  /**
-   * Project `projection` through the namespace `namespace` names: its
-   * pattern's first part, up to its first `:` or `/`, names the member, and
-   * the rest is projected on the member once it is made, after the separator
-   * it was written with. A pattern naming the member alone is the member. An
-   * empty first part, or a pattern that is no literal and names no member
-   * before a separator, rejects with the namespace's refusal.
-   */
-  private projectThrough(
-    namespace: NamespaceRef,
-    projection: IProjection,
-    miss: Miss | undefined
-  ): Computable<Array<SourceRef | Unbuilt>> {
-    const { pattern, prefix } = projection;
-    const literal = pattern.getLiteralPrefix();
-    const end = literal.search(/[:/]/);
-    const first = end === -1 ? literal : literal.substring(0, end);
-    if (first === "" || (end === -1 && literal !== pattern.toUnmaskedString())) {
-      return Computable.reject(namespace.refused());
-    }
-    return namespace.get(first, writtenSeparator(prefix)).then(member => {
-      if (end === -1) {
-        return [member];
-      }
-      const rest = { pattern: pattern.substring(end + 1), prefix: literal[end] === "/" ? `${prefix}${first}/` : "" };
-      return this.projectSources([member], rest, miss);
     });
   }
 
@@ -669,10 +654,10 @@ export class BuildContextImpl implements InternalBuildContext {
 
   /** Select the rule that builds `target`, a target of `type`, in this
    * configuration: see {@link selectRule}. */
-  private selectRule(type: string, target: TargetContext): Computable<IRuleSelection> {
+  private selectRule(type: string, target: TargetContext, defaults = this.model.getDefaultRules()): Computable<IRuleSelection> {
     /* Read where the target is evaluated: a private target's names are not its file's. */
     const config = target.getDeclaredContext().configurationOf(this.constraints) as BuildContextImpl;
-    return selectRule(this.model.getTargetRules(type), this.model.getDefaultRules(), target, {
+    return selectRule(this.model.getTargetRules(type), defaults, target, {
       read: (key, stack) => config.getOptionalProperty(key, stack),
       admits: (pattern, value, stack) => config.patternAdmits(pattern, value, stack),
     });
@@ -922,6 +907,10 @@ export class BuildContextImpl implements InternalBuildContext {
         return this.answer(name, undefined, () =>
           this.resolveProperty(name, def, stack, target => this.resolveTargetDecl(target, stack))
         );
+      } else if (this.isWithinRepository(name)) {
+        /* A name within a declared repository (`@npm:foo:1.0`): what the
+         * repository answers it with here. */
+        return this.answer(name, undefined, () => this.lookupFileValue(parseName(name), stack));
       } else {
         const hints: string[] = [];
         hints.push(...this.unknownNameHints(Name.fromLiteral(name), !useFrameOf(stack)));
@@ -1360,13 +1349,15 @@ export class BuildContextImpl implements InternalBuildContext {
     return source;
   }
 
-  public materialize(ref: INameValue, stack?: IDependencyStack): Computable<Array<FileSource | IncompleteRef>> {
+  public materialize(ref: INameValue, stack?: IDependencyStack): Computable<Array<FileSource | IncompleteRef | NamespaceRef>> {
     return this.materializeWith(ref, stack, (context, sources, options) =>
       materializeShallow(context, sources, options).then(materialized => ({ materialized, failures: [] }))
     ).then(({ sources }) => sources);
   }
 
-  public materializeEach(ref: INameValue): Computable<{ sources: Array<FileSource | IncompleteRef>; failures: Error[] }> {
+  public materializeEach(
+    ref: INameValue
+  ): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }> {
     return this.materializeWith(ref, undefined, materializeShallowEach);
   }
 
@@ -1376,19 +1367,21 @@ export class BuildContextImpl implements InternalBuildContext {
     ref: INameValue,
     stack: IDependencyStack | undefined,
     shallow: typeof materializeShallowEach
-  ): Computable<{ sources: Array<FileSource | IncompleteRef>; failures: Error[] }> {
+  ): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }> {
     /* Under `run` the name is a program, whose closure is collected permissively. */
     const options = this.constraints.get(BUILD_OPERATION) === "run" ? PERMISSIVE_RESOLUTION : undefined;
     return this.lookupFileValue(ref.value, stack, { relativeTo: ref }).then(found => {
       const sources = found.map(versionsOf);
-      const incomplete = sources.filter(isIncompleteRef);
+      const incomplete = sources.filter(
+        (source): source is IncompleteRef | NamespaceRef => source instanceof Reference && source.namesNamespace()
+      );
       return shallow(
         this.resolutionContext(),
-        sources.filter(source => !isIncompleteRef(source)),
+        sources.filter(source => !(source instanceof Reference && source.namesNamespace())),
         options
       ).then(({ materialized, failures }) =>
         this.applyProjections(materialized).then(content => ({
-          sources: [...content, ...incomplete] as Array<FileSource | IncompleteRef>,
+          sources: [...content, ...incomplete] as Array<FileSource | IncompleteRef | NamespaceRef>,
           failures,
         }))
       );
@@ -1429,7 +1422,7 @@ export class BuildContextImpl implements InternalBuildContext {
    * - where a declared name, or a name the constraints give a value, is a
    *   prefix of it ({@link getPrefixTargetIfExists}), what that name resolves
    *   to, renamed by a `-> name` written on the whole reference, or with the
-   *   rest of the name projected over it ({@link projectSources});
+   *   rest of the name projected over it ({@link project});
    * - otherwise, where it is written in a build file (`relativeTo`), the files
    *   it selects relative to that file's directory, as one set;
    * - otherwise (a constraint's value, which has nothing to root a path at),
@@ -1453,7 +1446,7 @@ export class BuildContextImpl implements InternalBuildContext {
       const { target, rest, name: matchedName, retainedPrefix } = targetDep;
       if (rest.isEmpty()) {
         /* With nothing to project, a `-> name` renames what the name resolves
-         * to, as it renames a registry's package ({@link renamedAs}). */
+         * to, as it renames a reader's package ({@link renamedAs}). */
         const renameTo = substName.getRenameTo()?.toUnmaskedString();
         return target.then(sources =>
           renameTo === undefined ? sources : sources.map(source => renamedAs(source, renameTo, substName.toDisplayString()))
@@ -1468,7 +1461,8 @@ export class BuildContextImpl implements InternalBuildContext {
           t: Array<SourceRef | Unbuilt>,
           miss: Miss | undefined
         ): Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>> =>
-          this.projectSources(t, { pattern: rest, prefix: retainedPrefix }, miss, matchedName);
+          this.project(t, { pattern: rest, prefix: retainedPrefix }, miss, matchedName) as
+            Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>>;
         /* Selecting nothing is an error only for a name with a declaration
          * to report at (`relativeTo`; otherwise the driver reports "matched
          * no files"), and only where the whole of `substName` is literal, not
@@ -1522,7 +1516,7 @@ export class BuildContextImpl implements InternalBuildContext {
         );
       }
       const pattern = substName.relativeTo(relativeTo.source.file);
-      return this.applyProjection(new FileSourceRef(relativeTo.source.fs, [{ pattern, prefix: "" }], miss)).then(data => [data]);
+      return this.applyProjection(relativeTo.source.fs, [{ pattern, prefix: "" }], miss).then(data => [data]);
     } else {
       /* A constraint's value (see resolveTarget), from `-D` or a `<k=v>`,
        * carries no declaration to root a path at: only a declared name
@@ -1863,16 +1857,171 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   /** Select the rule that builds the target `context` evaluates, of `type`,
-   * or throw the error `noRule` makes where none applies. */
-  protected ruleFor(type: string, context: TargetContext, noRule: (selection: IRuleSelection) => Error): Computable<RuleDefinition> {
-    return this.selectRule(type, context).then(selection => {
-      if (!selection.rule) {
-        throw noRule(selection);
-      }
-      return this.model.getRuleDefinition(selection.rule).catch(err => {
-        throw context.failure(err);
-      });
-    });
+   * with the context it runs in: `context`, or where no rule of its type
+   * applies, the one {@link extendedRule} selects. Rejects with the error
+   * `noRule` makes where neither applies, and with the target's failure where
+   * the rule's implementation fails to load. */
+  protected ruleFor<C extends TargetContext>(
+    type: string,
+    context: C,
+    noRule: (selection: IRuleSelection) => Error
+  ): Computable<{ context: C | DeclaredTargetContext | SyntheticTargetContext; rule: RuleDefinition }> {
+    return this.selectRule(type, context)
+      .then(
+        (
+          selection
+        ):
+          | { context: C | DeclaredTargetContext | SyntheticTargetContext; rule: SelectableRule }
+          | Computable<{ context: C | DeclaredTargetContext | SyntheticTargetContext; rule: SelectableRule }> =>
+          selection.rule !== undefined
+            ? { context, rule: selection.rule }
+            : this.extendedRule(type, context).then(extended => {
+                if (extended === undefined) {
+                  throw noRule(selection);
+                }
+                return extended;
+              })
+      )
+      .then(({ context: runsIn, rule }) =>
+        this.model.getRuleDefinition(rule).then(
+          definition => ({ context: runsIn, rule: definition }),
+          err => {
+            throw context.failure(err);
+          }
+        )
+      );
+  }
+
+  /**
+   * Select a rule for the declared target `target`, of `type`, where no rule
+   * of its type applies: the rule of the target it is made from, with a
+   * context reading that target's properties and resolving itself as `target`
+   * (see {@link contextAs}). The target it is made from is what the reference
+   * its one `extends` source was resolved for names when looked up again
+   * here. @return undefined where `target` is not a declared target, no rule
+   * of `type` applies under `build`, `extends` holds other than one source,
+   * that source names no declaration or synthetic target here, or no rule of
+   * that target's own type applies (default rules are not tried).
+   */
+  private extendedRule(
+    type: string,
+    target: TargetContext
+  ): Computable<{ context: DeclaredTargetContext | SyntheticTargetContext; rule: SelectableRule } | undefined> {
+    if (!(target instanceof DeclaredTargetContext)) {
+      return Computable.resolve(undefined);
+    }
+    return this.getContextWithOverrides(BUILD_OVERRIDE)
+      .selectRule(type, target)
+      .then(({ rule }) =>
+        rule === undefined
+          ? undefined
+          : target
+              .resolveSelfWithOverrides(BUILD_OVERRIDE)
+              .then(([self, ...rest]) => (rest.length === 0 && self instanceof TargetRef ? self.resolveTarget() : undefined))
+              .then(self => {
+                const extended = self === undefined ? [] : (ownRequirements(self)?.entries.get(EXTENDS_KEY) ?? []);
+                const reference = extended.length === 1 ? extended[0].reference : undefined;
+                return reference === undefined ? [] : target.lookupReference(reference);
+              })
+              .then(sources => (sources.length === 1 && sources[0] instanceof TargetRef ? this.getBase(sources[0]) : undefined))
+              .then(base => {
+                if (base === undefined || base instanceof TargetRef) {
+                  return undefined;
+                }
+                const context = this.contextAs(base, target.name, target);
+                return this.selectRule(context.type, context, []).then(({ rule: madeFrom }) =>
+                  madeFrom === undefined ? undefined : { context, rule: madeFrom }
+                );
+              })
+      );
+  }
+
+  /**
+   * Get the base the target `reference` names, which another target may be
+   * made from: its declaration, the synthetic target a namespace states under
+   * its name ({@link getTargetRef}), followed where that is a reference to
+   * another target, or, for a repository's own target, `reference` itself.
+   * @return undefined where its configuration has no target of its name.
+   */
+  private getBase(reference: TargetRef): Computable<Base | undefined> {
+    const { source } = reference;
+    if (!(source instanceof BuildContextImpl)) {
+      return Computable.resolve(reference);
+    }
+    const stated = source.statedTargets.get(reference.name);
+    if (stated !== undefined) {
+      return stated.target.then(target => (target instanceof TargetRef ? this.getBase(target) : target));
+    }
+    const decl = source.lookupDecl(reference.name);
+    return Computable.resolve(decl?.kind === DeclKind.Target ? decl : undefined);
+  }
+
+  /**
+   * Make the context of `base`, a declaration or a synthetic target, as the
+   * target named `name` that `creator` makes: its properties read from `base`,
+   * and itself resolved by `name` in `creator`'s own scope.
+   */
+  private contextAs(
+    base: ITargetDecl | SyntheticTarget,
+    name: string,
+    creator: TargetContext
+  ): DeclaredTargetContext | SyntheticTargetContext {
+    const named: Named = { name, scope: creator.ownConfiguration };
+    return isTargetDecl(base)
+      ? new DeclaredTargetContext(base, this.targetDefOf(base.type), this, creator.stack, named, creator.getDeclaredContext())
+      : new SyntheticTargetContext(
+          this,
+          this.targetDefOf(base.type),
+          base.properties,
+          creator.getDeclaredContext(),
+          undefined,
+          creator.stack,
+          creator,
+          named
+        );
+  }
+
+  /**
+   * Resolve `base` as the target named `name` that `creator` makes (see
+   * {@link contextAs}), by the rule selected for it, once per name here. A
+   * repository's own target resolves as that repository resolves it.
+   */
+  private resolveAs(base: Base, name: string, creator: TargetContext): Computable<ResolvedNode> {
+    if (base instanceof TargetRef) {
+      return base.source.resolvedTarget(base.name);
+    }
+    let resolved = this.resolvedTargets.get(name);
+    if (resolved === undefined) {
+      const context = this.contextAs(base, name, creator);
+      resolved = Computable.detached(() =>
+        this.ruleFor(context.type, context, () => this.noRuleError(context)).then(({ context: runsIn, rule }) =>
+          this.resolvedTargetByRule(runsIn, rule)
+        )
+      ).labelled(new NameLabel(name));
+      this.resolvedTargets.set(name, resolved);
+    }
+    return resolved;
+  }
+
+  public getTargetRef(creator: TargetContext, name: string, target: () => Computable<SyntheticTarget | TargetRef>): TargetRef {
+    if (!this.statedTargets.has(name)) {
+      this.statedTargets.set(name, { creator, target: Computable.detached(target).labelled(new NameLabel(name)) });
+    }
+    return new TargetRef(this, name);
+  }
+
+  public hasRuleFor(name: string, operation: string, stack?: IDependencyStack): Computable<boolean> {
+    const decl = this.lookupDecl(name);
+    if (decl?.kind !== DeclKind.Target) {
+      return Computable.resolve(false);
+    }
+    const configuration = this.getContextWithOverrides(Constraints.of({ [BUILD_OPERATION]: operation }));
+    const context = configuration.targetContextFor(decl, stack);
+    return configuration
+      .selectRule(decl.type, context)
+      .then(({ rule }) =>
+        rule !== undefined ? true : configuration.extendedRule(decl.type, context).then(extended => extended !== undefined)
+      );
   }
 
   /** Make the context the declared target `target` is evaluated in, with the
@@ -1880,17 +2029,17 @@ export class BuildContextImpl implements InternalBuildContext {
   public declaredRule(
     target: ITargetDecl,
     stack?: IDependencyStack
-  ): Computable<{ context: DeclaredTargetContext; rule: RuleDefinition }> {
+  ): Computable<{ context: DeclaredTargetContext | SyntheticTargetContext; rule: RuleDefinition }> {
     const context = this.targetContextFor(target, { evaluating: target, next: stack });
     const noRule = ({ candidates }: IRuleSelection): Error => new NoRuleFoundError(target, this.constraints, candidates);
-    return this.ruleFor(target.type, context, noRule).then(rule => ({ context, rule }));
+    return this.ruleFor(target.type, context, noRule);
   }
 
   /**
    * Resolve the declared target `target`:
-   * - a repository declaration to what its type's provider makes
-   *   ({@link sourceOf}), once its requirements are resolved and kept in
-   *   `resolvedRepositories`; a failure is a `DependencyFailedError` for it;
+   * - a repository declaration to a {@link NamespaceRef} over what its type's
+   *   provider makes, once its requirements are resolved and kept in
+   *   `resolvedTargets`; a failure is a `DependencyFailedError` for it;
    * - a target whose rule is a value (a flag) to the value;
    * - any other to a {@link TargetRef}, the target resolved by its rule
    *   ({@link resolveByRule}).
@@ -1902,9 +2051,12 @@ export class BuildContextImpl implements InternalBuildContext {
     if (implementation) {
       const context = this.targetContextFor(target, stack);
       const requirements = requirementsOf(implementation, context);
-      this.resolvedRepositories.set(declName(target), requirements);
+      this.resolvedTargets.set(
+        declName(target),
+        requirements.then(resolved => repositoryNode(context, resolved))
+      );
       return provided(implementation, context, requirements).then(
-        (provided): SourceRef[] => [sourceOf(provided, context.name)],
+        (provided): SourceRef[] => [new NamespaceRef(provided, context.name)],
         err => {
           throw new DependencyFailedError(target, err);
         }
@@ -1919,20 +2071,26 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   /** Resolve the target `context` evaluates with `rule`, and @return the reference to it. */
-  protected resolveByRule(context: DeclaredTargetContext, rule: RuleDefinition): Computable<SourceRef[]> {
+  protected resolveByRule(context: DeclaredTargetContext | SyntheticTargetContext, rule: RuleDefinition): Computable<SourceRef[]> {
     return this.holdResolved(context, this.resolvedTargetByRule(context, rule));
   }
 
   /** Hold `resolved` as what the target `context` evaluates resolves to, and @return the reference to it. */
-  protected holdResolved(context: DeclaredTargetContext, resolved: Computable<ResolvedTarget>): Computable<SourceRef[]> {
-    const name = declName(context.target);
+  protected holdResolved(
+    context: DeclaredTargetContext | SyntheticTargetContext,
+    resolved: Computable<ResolvedNode>
+  ): Computable<SourceRef[]> {
+    const name = context.declaredName;
     this.resolvedTargets.set(name, resolved);
     /* A reference to the target with nothing written on it. */
     return resolved.then((): SourceRef[] => [new TargetRef(this, name)]);
   }
 
   /** Resolve the target `context` evaluates with `rule`. */
-  protected resolvedTargetByRule(context: DeclaredTargetContext, rule: RuleDefinition): Computable<ResolvedTarget> {
+  protected resolvedTargetByRule(
+    context: DeclaredTargetContext | SyntheticTargetContext,
+    rule: RuleDefinition
+  ): Computable<ResolvedNode> {
     /* Every requirement is read and the lot resolved as one collection:
      * versions selected and the graph wired, nothing fetched or built. What
      * that fails with (a cycle, a name that resolves to nothing, versions that
@@ -1946,13 +2104,13 @@ export class BuildContextImpl implements InternalBuildContext {
 
   /** Make the resolved target `context` evaluates with `rule`, whose requirements resolve to `requirements`. A failure is the target's. */
   protected resolvedWith(
-    context: DeclaredTargetContext,
+    context: NodeContext,
     rule: RuleDefinition,
     requirements: Computable<ResolvedRequirements>
-  ): Computable<ResolvedTarget> {
+  ): Computable<ResolvedNode> {
     return requirements
       .then(resolved =>
-        DeclaredResolvedTarget.of(
+        targetNode(
           context,
           resolved,
           () => this.evaluateTarget(context, rule, resolved),
@@ -1964,12 +2122,30 @@ export class BuildContextImpl implements InternalBuildContext {
       });
   }
 
-  public resolvedTarget(name: string): Computable<ResolvedTarget> {
-    const resolved = this.resolvedTargets.get(name);
+  public resolvedTarget(name: string, make?: () => Computable<ResolvedNode>): Computable<ResolvedNode> {
+    const stated = this.statedTargets.get(name);
+    if (stated !== undefined) {
+      return this.getBase(new TargetRef(this, name)).then(base => {
+        if (base === undefined) {
+          throw new FabrError(`'${name}' names no target`);
+        }
+        return this.resolveAs(base, name, stated.creator);
+      });
+    }
+    let resolved = this.resolvedTargets.get(name);
     if (resolved === undefined) {
-      throw new FabrError(`internal: '${name}' is referred to before it is resolved`);
+      if (make === undefined) {
+        throw new FabrError(`internal: '${name}' is referred to before it is resolved`);
+      }
+      resolved = Computable.detached(make).labelled(new NameLabel(name));
+      this.resolvedTargets.set(name, resolved);
     }
     return resolved;
+  }
+
+  /** Get the resolved requirements of the declared target `name` where it has been resolved here, otherwise undefined. */
+  private heldRequirements(name: string): Computable<ResolvedRequirements> | undefined {
+    return this.resolvedTargets.get(name)?.then(getResolvedRequirements);
   }
 
   public isDeclared(ref: INameValue, prefix = false): Computable<boolean> {
@@ -2033,7 +2209,7 @@ export class BuildContextImpl implements InternalBuildContext {
           throw context.failure(err);
         });
       }
-      const resolved = this.resolvedTargets.get(declName(context.target))?.then(target => target.resolved);
+      const resolved = this.heldRequirements(context.declaredName);
       const applied = (parts?: ResolvedRequirements): Computable<BuildAction | undefined> =>
         this.applyRule(context, rule, parts)
           .then(result => (result instanceof BuildAction ? result : undefined))
@@ -2066,7 +2242,7 @@ export class BuildContextImpl implements InternalBuildContext {
         return undefined;
       }
       /* A target already resolved has its requirements read from there. */
-      const resolved = this.resolvedTargets.get(declName(context.target))?.then(target => target.resolved);
+      const resolved = this.heldRequirements(context.declaredName);
       return resolved === undefined
         ? this.describeWith(context, rule)
         : resolved.then(parts => this.describeWith(context, rule, parts));
@@ -2114,7 +2290,7 @@ export class BuildContextImpl implements InternalBuildContext {
     if (decl?.kind !== DeclKind.Target || !this.model.hasRepositoryType(decl.type)) {
       return undefined;
     }
-    return this.resolveTarget(name, stack).then(() => this.resolvedRepositories.get(declName(decl))!);
+    return this.resolveTarget(name, stack).then(() => this.heldRequirements(declName(decl))!);
   }
 
   /** Resolve what `ref` denotes, as one unnamed requirement. */
@@ -2123,8 +2299,8 @@ export class BuildContextImpl implements InternalBuildContext {
       /* The lot is one requirement, unnamed, resolved as one collection: a
        * target among it as its node, with each entry the reference it was
        * resolved for. */
-      resolveLists(this.resolutionContext(), [sources]).then(({ lists: [resolved], references: [written], conflicts, collection }) =>
-        ResolvedRequirements.of(resolved, written, conflicts, collection)
+      resolveLists(this.resolutionContext(), [sources]).then(({ lists: [resolved], conflicts, collection }) =>
+        ResolvedRequirements.of(resolved, conflicts, collection)
       )
     );
   }
@@ -2168,17 +2344,30 @@ export class BuildContextImpl implements InternalBuildContext {
   public buildSubTarget(
     owner: TargetContext,
     type: string,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     options?: { label?: string; constraints?: Constraints }
   ): Computable<SourceRef[]> {
-    const buildContext = this.getContextWithOverrides(options?.constraints);
+    return this.subTargetRule(owner, type, inputs, options).then(({ configuration, context, rule }) =>
+      configuration.evaluateTarget(context, rule)
+    );
+  }
+
+  /** Make the sub-target of `type` that `owner` makes from `inputs`
+   * (see {@link buildSubTarget}), and select its rule in its configuration. */
+  private subTargetRule(
+    owner: TargetContext,
+    type: string,
+    inputs: SyntheticTargetInputs,
+    options?: { label?: string; constraints?: Constraints }
+  ): Computable<{ configuration: BuildContextImpl; context: TargetContext; rule: RuleDefinition }> {
+    const configuration = this.getContextWithOverrides(options?.constraints);
     /* A sub-target's type without a targetdef is a plugin's internal error. */
     const targetDef = this.model.getTargetDef(type);
     if (!targetDef) {
       throw new FabrError(`Internal error: sub-target type '${type}' has no registered targetdef`);
     }
-    const context = new AnonymousTargetContext(
-      buildContext,
+    const context = new SyntheticTargetContext(
+      configuration,
       targetDef,
       inputs,
       owner.getDeclaredContext(),
@@ -2186,9 +2375,19 @@ export class BuildContextImpl implements InternalBuildContext {
       owner.stack,
       owner
     );
-    return buildContext
-      .ruleFor(type, context, () => new FabrError(`No rule found for anonymous target type '${type}'`))
-      .then(rule => buildContext.evaluateTarget(context, rule));
+    return configuration.ruleFor(type, context, () => this.noRuleError(context)).then(chosen => ({ configuration, ...chosen }));
+  }
+
+  /** Make the error for the target `context` (a sub-target, or a target resolved as another is), for which no rule applies. */
+  private noRuleError(context: TargetContext): Error {
+    return new FabrError(`No rule matches target '${context.name}' of type '${context.type}' under '${context.operation}'`);
+  }
+
+  /** @return true if `name` is a name within a repository declared where this configuration looks names up, otherwise false. */
+  private isWithinRepository(name: string): boolean {
+    const match = this.getPrefixTargetIfExists(parseName(name));
+    const decl = match === undefined ? undefined : this.lookupDecl(match.name);
+    return decl?.kind === DeclKind.Target && this.model.hasRepositoryType(decl.type);
   }
 
   public hasRepositoryType(type: string): boolean {
@@ -2199,7 +2398,7 @@ export class BuildContextImpl implements InternalBuildContext {
     owner: TargetContext,
     type: string,
     { name, properties = {}, url, credential }: IRepositoryMember
-  ): Computable<Repository> {
+  ): Computable<Namespace> {
     const implementation = this.model.getRepositoryImplementation(type);
     const targetDef = this.model.getTargetDef(type);
     const written = `${owner.name}:${name}`;
@@ -2207,37 +2406,18 @@ export class BuildContextImpl implements InternalBuildContext {
       return Computable.reject(new FabrError(`'${written}' is a ${type}, which no plugin in use defines`));
     }
     const context = new MemberTargetContext(this, targetDef, properties, owner.getDeclaredContext(), name, owner.stack, owner);
-    return provided(implementation, context, requirementsOf(implementation, context), url, credential).then(made => {
-      if (!isRepository(made)) {
-        throw new FabrError(`internal: '${written}' is a ${type}, which makes no repository`);
-      }
-      return made;
-    });
+    return provided(implementation, context, requirementsOf(implementation, context), url, credential);
   }
 
   public describeSubTarget(
     owner: TargetContext,
     type: string,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     options?: { label?: string; constraints?: Constraints }
   ): Computable<FileSet | undefined> {
-    const buildContext = this.getContextWithOverrides(options?.constraints);
-    const targetDef = this.model.getTargetDef(type);
-    if (!targetDef) {
-      throw new FabrError(`Internal error: sub-target type '${type}' has no registered targetdef`);
-    }
-    const context = new AnonymousTargetContext(
-      buildContext,
-      targetDef,
-      inputs,
-      owner.getDeclaredContext(),
-      options?.label,
-      owner.stack,
-      owner
+    return this.subTargetRule(owner, type, inputs, options).then(({ configuration, context, rule }) =>
+      rule.describe === undefined ? undefined : configuration.describeWith(context, rule)
     );
-    return buildContext
-      .ruleFor(type, context, () => new FabrError(`No rule found for anonymous target type '${type}'`))
-      .then(rule => (rule.describe === undefined ? undefined : buildContext.describeWith(context, rule)));
   }
 
   /**
@@ -2358,20 +2538,20 @@ function unmatchedError(name: string, entry: IPropertyEntry): Error {
 }
 
 /**
- * @return `source`, or, where it is a reference to a registry's package that
- * states no version, has no marker and selects no files, a
- * {@link PartialRepositoryRef} naming the package's published versions
- * (`fabr ls @mvn:g:a`), where the registry can list them.
+ * @return `source`, or, where it is a reference to a reader's package that
+ * states no version, has no marker and selects no files, an
+ * {@link IncompleteRef} naming the package's published versions
+ * (`fabr ls @mvn:g:a`), where the reader can list them.
  */
 function versionsOf(source: SourceRef): SourceRef {
-  return source instanceof RepositoryRef &&
+  return source instanceof ResolvableRef &&
     source.versionConstraint === undefined &&
     source.override === undefined &&
     source.projections.length === 0 &&
     isRepositoryReader(source.source) &&
-    isRepository(source.source) &&
+    isNamespace(source.source) &&
     source.source.children !== undefined
-    ? new PartialRepositoryRef(source.source, source.name, undefined, source.repositoryName)
+    ? new IncompleteRef(source.source, source.name, undefined, source.repositoryName)
     : source;
 }
 
@@ -2454,10 +2634,16 @@ function builtBy(node: Unbuilt | undefined): Builds | undefined {
     return undefined;
   }
   const { declared, plain } = node.content;
-  if (plain === true || declared === "files") {
+  if (plain === true) {
     return "files";
   }
-  return declared === undefined ? undefined : { ...declared, version: declared.version ?? node.version };
+  return declared === undefined
+    ? undefined
+    : {
+        package: node.packageName,
+        ...(declared.format === undefined ? {} : { format: declared.format }),
+        ...(node.version === undefined ? {} : { version: node.version }),
+      };
 }
 
 /** A Windows absolute path as the command line reads one (`C:/x`). */
@@ -2497,7 +2683,7 @@ function isAbsoluteName(name: Name): boolean {
 }
 
 /** @return the sources of a requirement as read. */
-function sourcesOf(read: Read): SourceRef[] {
+function sourcesOf(read: Read): Array<SourceRef | Unbuilt> {
   return Array.isArray(read) ? read : read.sources;
 }
 
@@ -2623,7 +2809,7 @@ class RuleScope {
    */
   public evaluate(requirements: Unmaterialized<Record<string, RequiredSources>>): Computable<RuleResult> {
     this.given = requirements.resolved;
-    return requirements.resolved.sources.has(EXTENDS_KEY)
+    return requirements.resolved.entries.has(EXTENDS_KEY)
       ? requirements.materialize(EXTENDS_KEY)
       : requirements.materialize(RESULT_KEY).then((sets): FileSet => (sets.length === 1 ? sets[0] : FileSet.unionAll(...sets)));
   }
@@ -2655,7 +2841,7 @@ class RuleScope {
   private collection(): Computable<ResolvedRequirements> {
     const { matched } = this;
     if (matched instanceof DeclaredTargetContext) {
-      return matched.resolvedSelf().then(target => target.resolved);
+      return matched.resolvedSelf().then(getResolvedRequirements);
     }
     return this.given === undefined
       ? Computable.reject(new FabrError(`internal: the requirements of '${matched.name}' are read before it is evaluated`))
@@ -2684,7 +2870,7 @@ class RuleScope {
   }
 
   /** Resolve the block's target `name` in the block's ordinary configuration of `constraints`, and @return it resolved. */
-  public resolvedTarget(name: string, constraints: Constraints, stack?: IDependencyStack): Computable<ResolvedTarget> {
+  public resolvedTarget(name: string, constraints: Constraints, stack?: IDependencyStack): Computable<ResolvedNode> {
     const config = this.config(constraints);
     return config.resolveTarget(name, stack).then(() => config.resolvedTarget(name));
   }
@@ -2716,7 +2902,7 @@ class RuleScope {
     }
     return this.resultConfiguration().then(constraints => {
       const at = this.config(constraints, true);
-      const named = (sources: ReadonlyArray<SourceRef>): ITargetDecl[] => [
+      const named = (sources: ReadonlyArray<SourceRef | Unbuilt>): ITargetDecl[] => [
         ...new Set(
           sources.flatMap(source =>
             source instanceof TargetRef && source.source === at.nodes ? (this.rule.localTarget(source.name) ?? []) : []
@@ -2801,13 +2987,13 @@ class RuleScope {
    * target reads them, so a cycle among the block's targets is found here. A
    * failure is the target's.
    */
-  public blockTargetNode(context: DeclaredTargetContext, rule: RuleDefinition, constraints: Constraints): Computable<TargetNode> {
+  public blockTargetNode(context: DeclaredTargetContext, rule: RuleDefinition, constraints: Constraints): Computable<ResolvedNode> {
     const name = declName(context.target);
-    const target = (): Computable<ResolvedTarget> => this.resolvedTarget(name, constraints, context.stack);
-    const edgesOf = (sources: ReadonlyArray<SourceRef>): Computable<Dependency[]> =>
+    const target = (): Computable<ResolvedNode> => this.resolvedTarget(name, constraints, context.stack);
+    const edgesOf = (sources: ReadonlyArray<SourceRef | Unbuilt>): Computable<Dependency[]> =>
       Computable.forAll(
         sources.map((source): Computable<Dependency[]> =>
-          source instanceof RepositoryRef
+          source instanceof ResolvableRef
             ? Computable.resolve([{ reference: source }])
             : source instanceof TargetRef
               ? source
@@ -2836,8 +3022,8 @@ class RuleScope {
         const material =
           made === undefined || sourcesOf(made).length === 0
             ? Computable.resolve<ReadonlyArray<Resolved>>([])
-            : resolveRequirements(context, { build: new Map([[EXTENDS_KEY, made]]) }).then(
-                resolved => resolved.sources.get(EXTENDS_KEY) ?? []
+            : resolveRequirements(context, { build: new Map([[EXTENDS_KEY, made]]) }).then(resolved =>
+                resolved.getSources(EXTENDS_KEY)
               );
         const transitive = [DEPENDENCIES_KEY, PROVIDED_KEY, OPTIONAL_PROVIDED_KEY];
         const edges = Computable.forAll(
@@ -2845,7 +3031,7 @@ class RuleScope {
           (...each: Dependency[][]) => new Map(transitive.map((key, index) => [key, each[index]]))
         );
         return Computable.forAll([material, edges] as const, (madeFrom, byName) =>
-          BlockTargetNode.of(
+          blockTargetNode(
             context,
             passedOn(madeFrom, key => byName.get(key) ?? []),
             target,
@@ -2969,14 +3155,25 @@ abstract class ScopedConfiguration extends BuildContextImpl {
     return !this.owns(name) && super.constrains(name);
   }
 
+  /** @return true if `name` is one of the scope's own names or a name within
+   * one (a target a repository the scope declares answers with), otherwise
+   * false. */
+  private ownsTarget(name: string): boolean {
+    return this.owns(name) || this.ownPrefixMatch(Name.fromLiteral(name)) !== undefined;
+  }
+
   public resolveTarget(name: string, stack?: IDependencyStack, callerOverrides?: Constraints): Computable<SourceRef[]> {
-    return this.owns(name)
+    return this.ownsTarget(name)
       ? super.resolveTarget(name, stack, callerOverrides)
       : this.parent.resolveTarget(name, stack, callerOverrides);
   }
 
-  public resolvedTarget(name: string): Computable<ResolvedTarget> {
-    return this.owns(name) ? super.resolvedTarget(name) : this.parent.resolvedTarget(name);
+  public resolvedTarget(name: string, make?: () => Computable<ResolvedNode>): Computable<ResolvedNode> {
+    return this.ownsTarget(name) ? super.resolvedTarget(name, make) : this.parent.resolvedTarget(name, make);
+  }
+
+  public getTargetRef(creator: TargetContext, name: string, target: () => Computable<SyntheticTarget | TargetRef>): TargetRef {
+    return this.ownsTarget(name) ? super.getTargetRef(creator, name, target) : this.parent.getTargetRef(creator, name, target);
   }
 
   public getProperty(name: string, stack?: IDependencyStack, callerOverrides?: Constraints): Computable<Property> {
@@ -3031,7 +3228,7 @@ class ScopedBuildContext extends ScopedConfiguration {
   }
 
   /** The node made for each of the block's targets in this configuration, by name. */
-  private readonly blockTargetNodes = new Map<string, Computable<TargetNode>>();
+  private readonly blockTargetNodes = new Map<string, Computable<ResolvedNode>>();
 
   /** Where a reference to one of the block's targets in the unresolved configuration finds its node. */
   public readonly nodes: TargetSource = {
@@ -3040,7 +3237,7 @@ class ScopedBuildContext extends ScopedConfiguration {
       Computable.reject(new FabrError(`internal: '${name}' is referred to before its node is made`)),
   };
 
-  protected resolveByRule(context: DeclaredTargetContext, rule: RuleDefinition): Computable<SourceRef[]> {
+  protected resolveByRule(context: DeclaredTargetContext | SyntheticTargetContext, rule: RuleDefinition): Computable<SourceRef[]> {
     if (!(context instanceof ScopedTargetContext) || !this.scope.rule.declares(context.target)) {
       return super.resolveByRule(context, rule);
     }
@@ -3172,9 +3369,7 @@ class ScopedBuildContext extends ScopedConfiguration {
     const matched = name.getLiteralPathPrefix().substring(0, written.length + 1);
     const colon = matched.lastIndexOf(":");
     const prefix = colon === -1 ? matched : matched.substring(colon + 1);
-    return read.then(
-      sources => this.projectSources(sources, { pattern: rest, prefix }, undefined) as SourceRef[] | Computable<SourceRef[]>
-    );
+    return read.then(sources => this.project(sources, { pattern: rest, prefix }, undefined) as SourceRef[] | Computable<SourceRef[]>);
   }
 
   public lookupNameProperty(
@@ -3249,7 +3444,7 @@ class FileScopedContext extends ScopedConfiguration {
     constraints: Constraints,
     execution: ExecutionContext,
     private readonly file: string,
-    private readonly names: Namespace,
+    private readonly names: DeclaredNamespace,
     parent: BuildContextImpl
   ) {
     super(model, constraints, execution, parent);
@@ -3285,13 +3480,17 @@ class FileScopedContext extends ScopedConfiguration {
 }
 
 /** Wait for each of `references` that is a Computable, and @return them all in order, flattened. */
-function had(
-  references: ReadonlyArray<SourceRef | Unbuilt | Computable<Array<SourceRef | Unbuilt>>>
-): Computable<Array<SourceRef | Unbuilt>> {
+function had<T>(references: ReadonlyArray<T | Computable<T[]>>): Computable<T[]> {
   return Computable.forAll(
-    references.map(reference =>
-      reference instanceof Computable ? reference : Computable.resolve<Array<SourceRef | Unbuilt>>([reference])
-    ),
-    (...held: Array<Array<SourceRef | Unbuilt>>) => held.flat()
+    references.map(reference => (reference instanceof Computable ? reference : Computable.resolve<T[]>([reference]))),
+    (...held: T[][]) => held.flat()
   );
+}
+
+/** What a target may be made from: a declaration, a synthetic target, or a repository's own target. */
+type Base = ITargetDecl | SyntheticTarget | TargetRef;
+
+/** @return true if `base` is a target's declaration, otherwise false. */
+function isTargetDecl(base: ITargetDecl | SyntheticTarget): base is ITargetDecl {
+  return (base as ITargetDecl).kind === DeclKind.Target;
 }

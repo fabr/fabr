@@ -25,15 +25,20 @@ import {
   Credential,
   FileSet,
   MemoryFile,
+  Name,
   Property,
   PublishableFileSet,
   PublishStatus,
+  ResolvableRef,
+  ResolvedNode,
   SecureString,
   SILENT_REPORT,
   TargetContext,
+  TargetRef,
+  TargetSource,
 } from "@fabr-build/core";
 import { MavenPublishRef, packageClassifiedMember, packageMavenMember } from "./MavenPublish";
-import { MavenPublishing, MavenRepository, publishingOf } from "./MavenRepository";
+import { markedRequirements, MavenPublishing, MavenRepository, publishingOf } from "./MavenRepository";
 import { userSettingsPath } from "./MavenAuth";
 
 const SETTINGS = `<settings><servers>
@@ -41,12 +46,12 @@ const SETTINGS = `<settings><servers>
   <server><id>releases</id><username>deploy</username><password>pw</password></server>
 </servers></settings>`;
 
-/** Make the context a repository named `name` is declared in, reading `settings.xml` as {@link SETTINGS}. */
-function repositoryContext(name = "@central"): TargetContext {
+/** Make the context a repository named `name` is declared in under `operation`, reading `settings.xml` as {@link SETTINGS}. */
+function repositoryContext(name = "@central", operation = "build"): TargetContext {
   const plugins = new Map<unknown, unknown>();
   return {
     name,
-    operation: "build",
+    operation,
     execution: {
       getOrCreatePluginContext: (key: unknown, create: () => unknown) => {
         if (!plugins.has(key)) {
@@ -85,6 +90,24 @@ function rejection(computable: Computable<unknown>): Promise<string | undefined>
     )
   );
 }
+
+describe("markedRequirements", () => {
+  it("marks a requirement only one usage states with that usage, and leaves one both state unmarked", () => {
+    const api = [
+      { name: "g/both", versionConstraint: "1" },
+      { name: "g/compile-only", versionConstraint: "1" },
+    ];
+    const runtime = [
+      { name: "g/both", versionConstraint: "1" },
+      { name: "g/runtime-only", versionConstraint: "1" },
+    ];
+    expect(markedRequirements(api, runtime)).to.deep.equal([
+      { name: "g/both", versionConstraint: "1" },
+      { name: "g/runtime-only", versionConstraint: "1", usage: "run" },
+      { name: "g/compile-only", versionConstraint: "1", usage: "build" },
+    ]);
+  });
+});
 
 describe("publishingOf", () => {
   const url = SecureString.of("https://nexus.example.com/public");
@@ -176,6 +199,80 @@ function stubServer(served: string[]): Promise<StubServer> {
     });
   });
 }
+
+describe("MavenRepository.resolve", () => {
+  /** Make a repository at an address nothing serves, under `operation`. */
+  const repositoryUnder = (operation: string, context = repositoryContext("@central", operation)): MavenRepository => {
+    const url = SecureString.of("http://127.0.0.1:9/m2");
+    return new MavenRepository(
+      context,
+      url,
+      "@central",
+      [],
+      credentialOf("own"),
+      publishingOf(context, url, "@central", credentialOf("own"), {})
+    );
+  };
+
+  /** Make the node a resolution of `repository` gives the version 1.0.0 of `name`, naming `variant` where given. */
+  const selectionOf = (repository: MavenRepository, name: string, variant?: string): ResolvedNode =>
+    new ResolvedNode(
+      {
+        key: `${repository.identity} ${name}@1.0.0`,
+        selection: new ResolvableRef(repository, { name: "com.example/app", versionConstraint: "[1.0.0]", variant }),
+        files: () => Computable.reject(new Error("fetched")),
+      },
+      name,
+      "1.0.0"
+    );
+
+  /** @return the node `computable` resolves to. */
+  const nodeOf = (computable: Computable<ResolvedNode>): Promise<ResolvedNode> =>
+    new Promise((resolve, reject) => computable.then(resolve, reject));
+
+  it("resolves a version under build to the selection itself", async () => {
+    const repository = repositoryUnder("build");
+    const selection = selectionOf(repository, "com.example/app");
+    expect(await nodeOf(repository.resolve(selection))).to.equal(selection);
+  });
+
+  it("names a version under run as the target it is: a maven_package of no properties, named under the repository", () => {
+    const context = Object.assign(repositoryContext("@central", "run"), {
+      getTargetRef: (name: string) => new TargetRef({} as TargetSource, name),
+    });
+    const repository = repositoryUnder("run", context);
+    const ref = repository.lookup(Name.fromLiteral("com.example:app:1.0.0"));
+    expect(ref).to.be.instanceOf(TargetRef);
+    expect((ref as TargetRef).name).to.equal("@central:com.example/app:1.0.0");
+    expect(repository.getTarget("com.example/app:1.0.0")).to.deep.equal({
+      type: "maven_package",
+      name: "@central:com.example/app:1.0.0",
+      properties: {},
+    });
+  });
+
+  it("resolves a version under doc and sources to plain files of its classified jar, fetching nothing until asked", async () => {
+    for (const [operation, classifier] of [
+      ["doc", "javadoc"],
+      ["sources", "sources"],
+    ]) {
+      const repository = repositoryUnder(operation);
+      const node = await nodeOf(repository.resolve(selectionOf(repository, "com.example/app")));
+      expect([node.packageName, node.version, node.content.plain, node.content.key]).to.deep.equal([
+        "com.example/app",
+        "1.0.0",
+        true,
+        `${repository.identity} com.example/app@1.0.0 ${classifier}`,
+      ]);
+    }
+  });
+
+  it("refuses a variant under doc, naming the variant to ask for instead", async () => {
+    const repository = repositoryUnder("doc");
+    const message = await rejection(repository.resolve(selectionOf(repository, "com.example/app/tests", "tests")));
+    expect(message).to.match(/publishes nothing for 'doc' beside the variant com\.example\/app\/tests/);
+  });
+});
 
 describe("MavenRepository publishing to the Portal", () => {
   const files = (entries: Record<string, string>): FileSet =>

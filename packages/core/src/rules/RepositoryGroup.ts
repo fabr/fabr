@@ -20,18 +20,22 @@
 import { Computable } from "../core/Computable";
 import { FabrError } from "../core/Errors";
 import { Name } from "../core/Name";
-import { PackageFileSet } from "../core/PackageFileSet";
-import { FileSet } from "../core/FileSet";
-import { isRepositoryReader, Repository, RepositoryPublishRef, RepositoryReader, RepositoryRef, SourceRef } from "../core/Repository";
+import { PackageFileSet, ResolvedNode, UsedFor } from "../core/PackageFileSet";
+import { isRepository, Namespace, SourceRef } from "../core/Namespace";
+import { isRepositoryReader, RepositoryReader } from "../core/RepositoryReader";
+import { RepositoryPublishRef } from "../core/RepositoryWriter";
+import { ResolvableRef } from "../core/ResolvableRef";
 import { TargetContext } from "../context/index";
 import { Requirement, Selected } from "../resolver/Types";
 import { PackageFormat } from "../resolver/PackageFormat";
-import { publishesNothingFor, vendPackageRef, versionChildren } from "../resolver/PackageResolver";
+import { vendPackageRef, versionChildren, getTargetRef, resolveSelection } from "../resolver/PackageResolver";
 import { contentPackageMember } from "./ContentPackage";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
+import { IncompleteRef } from "../core/IncompleteRef";
 import { NamespaceRef } from "../core/NamespaceRef";
 import type { Reference } from "../core/Reference";
+import { TargetRef } from "../core/TargetRef";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
+import type { SyntheticTarget } from "../context/TargetContext";
 
 /**
  * A parsed route key: a literal package name, matched against a name's leading
@@ -137,17 +141,17 @@ export function bestRoute<R extends { key: RouteKey }>(routes: readonly R[], nam
 }
 
 /**
- * The repository a `repository_group` declares: a registry made of other
- * registries. Each per-package read is passed to the member the package's name
+ * The repository a `repository_group` declares: a reader made of other
+ * readers. Each per-package read is passed to the member the package's name
  * routes to ({@link bestRoute}). References written against the group are
- * resolved with the group as their registry, so every requirement in their
+ * resolved with the group as their reader, so every requirement in their
  * closure is answered through the routes too.
  *
  * A read of a name no route matches rejects, the routes listed in the
  * message. Keep the list in the message, not in help: a MetadataFetchError
  * wrapping it keeps only the cause's message.
  */
-export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C> {
+export class RepositoryGroup<V, C> implements Namespace, RepositoryReader<V, C> {
   constructor(
     private readonly context: TargetContext,
     /** The format every member shares: one instance, checked when the group is made. */
@@ -165,15 +169,35 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
     return this.context.name;
   }
 
-  /** Vend the reference `name` names, addressed to the group, so a consumer resolves every reference to the group together. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-    return vendPackageRef(this, this.format, name);
+  /** Look up `name`: a reference addressed to the group, so a consumer
+   * resolves every reference to the group together; under `run`, a reference
+   * to the target of the version it names ({@link getTarget}). */
+  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
+    const vended = vendPackageRef(this, this.format, name);
+    return this.operation === "run"
+      ? getTargetRef(vended, identity =>
+          this.context.getTargetRef(`${this.groupName}:${identity}`, () =>
+            Computable.resolve(identity).then(written => this.getTarget(written))
+          )
+        )
+      : vended;
+  }
+
+  /** Get the target the version `name` is, named under the group, as
+   * {@link targetMember} makes it. Throws where no member makes one. */
+  public getTarget(name: string): SyntheticTarget {
+    const member = this.targetMember(this.format.splitReference(Name.fromLiteral(name)).name);
+    const target = member?.getTarget?.(name);
+    if (target === undefined) {
+      throw new FabrError(`${this.groupName} has no member that runs '${name}'`);
+    }
+    return { ...target, name: `${this.groupName}:${name}` };
   }
 
   /** List a package's versions as the member it routes to lists them, each
    *  version's reference addressed to the group. Rejects for the whole group,
    *  and where no route serves the package. */
-  public children({ name: namespace }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(namespace: string): Computable<Map<string, Reference>> {
     if (namespace === "") {
       return Computable.reject(
         new FabrError(`${this.groupName} cannot list every package it serves`).withHelp(
@@ -185,19 +209,19 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
     if (member instanceof Error) {
       return Computable.reject(member);
     }
-    const listing = (member as Partial<Repository>).children;
+    const listing = (member as Partial<Namespace>).children;
     if (listing === undefined) {
       return versionChildren(this, this.format, namespace, member.availableVersions?.(namespace) ?? Computable.resolve(undefined));
     }
     return listing
-      .call(member, new PartialRepositoryRef(member as Repository & typeof member, namespace))
+      .call(member, namespace, `${this.groupName}:${namespace}`)
       .then(
         children =>
           new Map(
             [...children].map(([name, child]): [string, Reference] => [
               name,
-              child instanceof RepositoryRef
-                ? new RepositoryRef(this, { name: child.name, versionConstraint: child.versionConstraint })
+              child instanceof ResolvableRef
+                ? new ResolvableRef(this, { name: child.name, versionConstraint: child.versionConstraint })
                 : child,
             ])
           )
@@ -217,11 +241,11 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
         `its routes are: ${this.routes.map(route => routeKeyText(route.key)).join(", ")}`
       );
     }
-    const destination = member as Partial<Repository>;
-    if (typeof destination.getRepositoryPublishRef !== "function") {
+    const destination = member as Partial<Namespace>;
+    if (destination.getRepositoryPublishRef === undefined) {
       throw new FabrError(
         `publish coordinate '${name.toDisplayString()}' routes to a member of ${this.groupName} that is not a publish destination`
-      ).withHelp("a content route serves declared files and cannot be published to — route the name to a registry to publish it");
+      ).withHelp("a content route serves declared files and cannot be published to — route the name to a repository to publish it");
     }
     return destination.getRepositoryPublishRef(name);
   }
@@ -231,12 +255,12 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
     return this.routes.map(route => `${routeKeyText(route.key)}=${route.member.identity}`).join(" ");
   }
 
-  /** Find the registry serving `pkg`, undefined when no route claims it. */
+  /** Find the reader serving `pkg`, undefined when no route claims it. */
   private memberFor(pkg: string): RepositoryReader<V, C> | undefined {
     return bestRoute(this.routes, pkg)?.member;
   }
 
-  /** Find the registry serving `pkg`, or make the error for a name no route serves, listing the routes. */
+  /** Find the reader serving `pkg`, or make the error for a name no route serves, listing the routes. */
   private routed(pkg: string): RepositoryReader<V, C> | Error {
     const member = this.memberFor(pkg);
     if (member) {
@@ -249,9 +273,9 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
     );
   }
 
-  public getRequirements(pkg: string, version: V, operation?: string): Computable<Requirement[]> {
+  public getRequirements(pkg: string, version: V, usage?: UsedFor): Computable<Requirement[]> {
     const member = this.routed(pkg);
-    return member instanceof Error ? Computable.reject(member) : member.getRequirements(pkg, version, operation);
+    return member instanceof Error ? Computable.reject(member) : member.getRequirements(pkg, version, usage);
   }
 
   public lowestAvailable(pkg: string, constraint: string): Computable<V | undefined> {
@@ -264,20 +288,30 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
     return member?.availableVersions ? member.availableVersions(pkg) : Computable.resolve(undefined);
   }
 
+  /** Resolve what `selection` is under this group's operation as the member
+   * its name routes to resolves it. Rejects where no route serves it. */
+  public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+    const member = this.routed(selection.content.selection?.name ?? selection.packageName);
+    return member instanceof Error ? Computable.reject(member) : resolveSelection(member, selection);
+  }
+
+  /** Find the member that makes the target of a version of `pkg`: the one its
+   * name routes to where it makes one, else (a content route) the first
+   * member that does. */
+  private targetMember(pkg: string): RepositoryReader<V, C> | undefined {
+    const routed = this.memberFor(pkg);
+    return routed?.getTarget !== undefined ? routed : this.routes.find(route => route.member.getTarget !== undefined)?.member;
+  }
+
   /** The operation of this group's configuration, which its members are made in too. */
   public get operation(): string {
     return this.context.operation;
   }
 
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    const member = this.routed(reference.name);
-    return member instanceof Error ? Computable.reject(member) : member.fetchFiles(reference);
-  }
-
   /** @return the members' distinct environment keys, joined. */
-  public environmentKey(operation?: string): Computable<string> {
+  public environmentKey(usage: UsedFor): Computable<string> {
     return Computable.forAll(
-      this.routes.map(route => route.member.environmentKey(operation)),
+      this.routes.map(route => route.member.environmentKey(usage)),
       (...keys: string[]) => [...new Set(keys)].join(",")
     );
   }
@@ -305,24 +339,14 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
     const member = this.routed(pkg);
     return member instanceof Error ? Computable.reject(member) : member.fetch(pkg, version);
   }
-
-  public fetchFor(pkg: string, version: V, operation: string): Computable<FileSet> {
-    const member = this.routed(pkg);
-    if (member instanceof Error) {
-      return Computable.reject(member);
-    }
-    return member.fetchFor === undefined
-      ? Computable.reject(publishesNothingFor(member, pkg, operation))
-      : member.fetchFor(pkg, version, operation);
-  }
 }
 
 /**
  * Make the repository a `repository_group` declares: one ecosystem's packages,
- * served by several registries. Each property of the declaration is a route, a
- * literal package-name prefix mapped to a registry, and references written
+ * served by several readers. Each property of the declaration is a route, a
+ * literal package-name prefix mapped to a reader, and references written
  * against the group resolve together, each package's reads answered by the
- * registry its name routes to (the longest literal match; `*`, the empty
+ * reader its name routes to (the longest literal match; `*`, the empty
  * prefix, matches every name least specifically):
  *
  * ```
@@ -335,24 +359,24 @@ export class RepositoryGroup<V, C> implements Repository, RepositoryReader<V, C>
  * }
  * ```
  *
- * A requirement found in one registry's metadata is answered by whichever
- * registry its name routes to.
+ * A requirement found in one reader's metadata is answered by whichever
+ * reader its name routes to.
  *
  * A route's value may instead be package content (a fetched archive expanded,
  * a local directory): the one package the key names, read from the manifest
  * in it ({@link contentPackageMember}; `amperize = @dl:amperize.tgz:*:**;`).
  * Its key must be a literal name. Content routes take the group's format from
- * its registry routes, so a group needs at least one.
+ * its reader routes, so a group needs at least one.
  *
  * No property name is reserved (a route may be named `default`). A name no
  * route matches is served by no member; a group without a `*` route serves
  * only the names its routes match.
  *
  * Rejects where a key is malformed, two keys are the same once parsed (`a:b`
- * and `a/b`), a route's value is neither one registry nor one package's
- * content, a registry is another group, or registries' formats differ.
+ * and `a/b`), a route's value is neither one reader nor one package's
+ * content, a reader is another group, or readers' formats differ.
  */
-function createRepositoryGroup(context: TargetContext): Computable<Repository> {
+function createRepositoryGroup(context: TargetContext): Computable<Namespace> {
   const groupName = context.name;
   /* Routes are the properties the targetdef does not declare, each key
    * substituted (`${SCOPE}/* = @fa;`) and its value read under the property
@@ -393,17 +417,17 @@ function createRepositoryGroup(context: TargetContext): Computable<Repository> {
           canonical.set(text, route.name);
         }
         const classified = routes.map((route, index) => routeValue(groupName, route.name, values[index]));
-        /* Every registry route must hold the same format object (one per
-         * ecosystem). Content routes take theirs from the first registry
+        /* Every reader route must hold the same format object (one per
+         * ecosystem). Content routes take theirs from the first reader
          * route. */
-        const anchor = classified.findIndex(value => "registry" in value);
+        const anchor = classified.findIndex(value => "reader" in value);
         if (anchor === -1) {
-          throw new FabrError(`${groupName} has no registry route — content routes borrow their package ecosystem from one`).withHelp(
-            "declare at least one route naming a registry (e.g. `* = @npm;`) alongside the content routes"
-          );
+          throw new FabrError(
+            `${groupName} has no repository route — content routes borrow their package ecosystem from one`
+          ).withHelp("declare at least one route naming a repository (e.g. `* = @npm;`) alongside the content routes");
         }
-        const format = (classified[anchor] as RegistryRoute).registry.format;
-        const foreign = classified.findIndex(value => "registry" in value && value.registry.format !== format);
+        const format = (classified[anchor] as ReaderRoute).reader.format;
+        const foreign = classified.findIndex(value => "reader" in value && value.reader.format !== format);
         if (foreign > anchor) {
           throw new FabrError(
             `route '${routes[foreign].name}' in ${groupName} names a repository speaking a different package format than ` +
@@ -412,8 +436,8 @@ function createRepositoryGroup(context: TargetContext): Computable<Repository> {
         }
         const table: Route<unknown, unknown>[] = routes.map((route, index) => {
           const value = classified[index];
-          if ("registry" in value) {
-            return { key: route.key, member: value.registry };
+          if ("reader" in value) {
+            return { key: route.key, member: value.reader };
           }
           /* A content route serves the one package its key names: refuse a prefix key. */
           if (route.key.prefix) {
@@ -429,9 +453,9 @@ function createRepositoryGroup(context: TargetContext): Computable<Repository> {
   );
 }
 
-/** A registry route's member, classified by {@link routeValue}. */
-interface RegistryRoute {
-  readonly registry: RepositoryReader<unknown, unknown>;
+/** A reader route's member, classified by {@link routeValue}. */
+interface ReaderRoute {
+  readonly reader: RepositoryReader<unknown, unknown>;
 }
 
 /** A content route's declared source, classified by {@link routeValue}. */
@@ -440,37 +464,37 @@ interface ContentRoute {
 }
 
 /**
- * Classify one route's value. A value naming a repository is a registry route:
- * it must name exactly one repository, a package registry (an
+ * Classify one route's value. A value naming a repository is a reader route:
+ * it must name exactly one repository, a {@link RepositoryReader} (an
  * `npm_repository`), not a group. A value naming none is a content route: it
  * must be one source, the content of the package the key names
  * (`amperize = @dl:amperize.tgz:*:**;`, or a local directory). Throws for
  * anything else, a namespace of a repository included.
  */
-function routeValue(groupName: string, routeName: string, sources: readonly SourceRef[]): RegistryRoute | ContentRoute {
-  const named = sources.filter((source): source is PartialRepositoryRef => source instanceof PartialRepositoryRef);
-  const within = named.find(source => source.name !== "");
+function routeValue(groupName: string, routeName: string, sources: readonly SourceRef[]): ReaderRoute | ContentRoute {
+  const within = sources.find((source): source is IncompleteRef => source instanceof IncompleteRef);
   if (within !== undefined) {
     throw new FabrError(
       `route '${routeName}' in ${groupName} names a namespace of a repository ('${within.toString()}'), not a repository`
     ).withHelp(
-      "a route's value is a reference to a declared registry, e.g. `@fortawesome/* = @fa;`: the key selects the package names"
+      "a route's value is a reference to a declared repository, e.g. `@fortawesome/* = @fa;`: the key selects the package names"
     );
   }
-  const holding = sources.find((source): source is NamespaceRef => source instanceof NamespaceRef);
+  const named = sources.filter((source): source is NamespaceRef => source instanceof NamespaceRef);
+  const holding = named.find(source => !isRepository(source.namespace));
   if (holding !== undefined) {
     throw new FabrError(`route '${routeName}' in ${groupName} names a namespace ('${holding.toString()}'), not a repository`).withHelp(
       `name one of its repositories, as in '${holding.toString()}:<name>'`
     );
   }
-  const repositories = named.map(source => source.repository);
+  const repositories = named.map(source => source.namespace);
   if (repositories.length === 0) {
     if (sources.length !== 1) {
       throw new FabrError(
-        `route '${routeName}' in ${groupName} must name a registry or one package's content` +
+        `route '${routeName}' in ${groupName} must name a repository or one package's content` +
           (sources.length === 0 ? " (its value resolves to nothing)" : ` (its value resolves to ${sources.length} sources)`)
       ).withHelp(
-        "a route's value is a reference to a declared registry (`@fortawesome/* = @fa;`) or the content of the one package " +
+        "a route's value is a reference to a declared repository (`@fortawesome/* = @fa;`) or the content of the one package " +
           "the key names (`amperize = @dl:amperize.tgz:*:**;`)"
       );
     }
@@ -480,20 +504,20 @@ function routeValue(groupName: string, routeName: string, sources: readonly Sour
     throw new FabrError(
       `route '${routeName}' in ${groupName} must name exactly one repository` +
         (repositories.length > 1 ? ` (it names ${repositories.length})` : " (its value carries more than the repository)")
-    ).withHelp("a route's value is a reference to a declared registry, e.g. `@fortawesome/* = @fa;`");
+    ).withHelp("a route's value is a reference to a declared repository, e.g. `@fortawesome/* = @fa;`");
   }
   const member = repositories[0];
   if (!isRepositoryReader(member) || member instanceof RepositoryGroup) {
     throw new FabrError(
-      `route '${routeName}' in ${groupName} does not name a package registry` +
+      `route '${routeName}' in ${groupName} does not name a repository that resolves versions` +
         (member instanceof RepositoryGroup ? " (it names another repository group)" : "")
     ).withHelp(
       member instanceof RepositoryGroup
-        ? "routes name registries directly (an npm_repository), never another group — flatten the routes into one group"
-        : "a route's value must be a registry declaration such as an npm_repository (a fetch or catalog repository does not resolve package names)"
+        ? "routes name repositories directly (an npm_repository), never another group — flatten the routes into one group"
+        : "a route's value must be a repository declaration such as an npm_repository (a fetch or catalog repository does not resolve package names)"
     );
   }
-  return { registry: member };
+  return { reader: member };
 }
 
 export const repositoryGroupRegistration: RepositoryRegistration = { type: "repository_group", provider: createRepositoryGroup };

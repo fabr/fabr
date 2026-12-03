@@ -35,27 +35,25 @@ import {
   FabrError,
   FILES_OVERRIDE,
   FileSet,
+  lookupMember,
   Name,
   Namespace,
   NamespaceRef,
-  NO_REFERENCE_FIELDS,
   PackageFileSet,
   parseJson,
-  PartialRepositoryRef,
+  IncompleteRef,
   Reference,
-  Repository,
   RepositoryImplementation,
-  RepositoryPublishRef,
   RepositoryReader,
-  RepositoryRef,
+  ResolvableRef,
   Requirement,
-  resolveBarePackage,
   SecureString,
   TargetContext,
   toJsonObject,
   urlRoot,
   vendPackageRef,
   VersionNotFoundError,
+  TargetRef,
 } from "@fabr-build/core";
 import * as path from "path";
 import { ChromeForTesting } from "./ChromeForTesting";
@@ -179,7 +177,7 @@ export function browserQueryOf(packages: ReadonlyArray<PackageFileSet>): string 
  * The repository a `browser_repository` declaration builds: a
  * {@link RepositoryReader} over its browser data document.
  */
-export class BrowserRepository implements Repository, RepositoryReader<BrowserVersion, BrowserConstraint> {
+export class BrowserRepository implements Namespace, RepositoryReader<BrowserVersion, BrowserConstraint> {
   public readonly format = BROWSER_FORMAT;
   /** Each package's versions, oldest first. */
   private readonly versions = new Map<string, BrowserVersion[]>();
@@ -219,12 +217,8 @@ export class BrowserRepository implements Repository, RepositoryReader<BrowserVe
     return this.context.operation;
   }
 
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): ResolvableRef | IncompleteRef {
     return vendPackageRef(this, this.format, name);
-  }
-
-  public getRepositoryPublishRef(): RepositoryPublishRef {
-    throw new FabrError(`${this.name} cannot be published to`);
   }
 
   /** @return the empty key: a browser is the same whatever the build's platform. */
@@ -263,10 +257,6 @@ export class BrowserRepository implements Repository, RepositoryReader<BrowserVe
     return Computable.resolve(this.versions.get(pkg));
   }
 
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(undefined).then(() => resolveBarePackage(this, reference));
-  }
-
   /** Fetch a version: a package with no files. */
   public fetch(pkg: string, version: BrowserVersion): Computable<PackageFileSet> {
     return Computable.resolve(new PackageFileSet(new Map(), pkg, BROWSER_FORMAT.versionToString(version)));
@@ -283,7 +273,7 @@ export class BrowserRepository implements Repository, RepositoryReader<BrowserVe
  * from its `data` ({@link createCompatibilityRepository}); otherwise the
  * browsers fabr can fetch.
  */
-function createRepository(context: TargetContext): Computable<Repository | Namespace> {
+function createRepository(context: TargetContext): Computable<Namespace> {
   return context.operation === COMPATIBILITY_OPERATION
     ? createCompatibilityRepository(context)
     : context.getString("chrome_url").then(url => {
@@ -295,22 +285,20 @@ function createRepository(context: TargetContext): Computable<Repository | Names
 }
 
 /** The browsers fabr can fetch, each a distribution made the first time it is asked for. */
-class FetchableBrowsers extends Namespace {
+class FetchableBrowsers implements Namespace {
   private chrome?: ChromeForTesting;
 
   constructor(
     private readonly context: TargetContext,
     /** Where Chrome for Testing publishes its version list. */
     private readonly chromeUrl: SecureString
-  ) {
-    super();
-  }
+  ) {}
 
   /** Get the distribution of the browser `name`, made the first time it is asked for. Rejects for a browser fabr cannot fetch. */
-  public get(name: string): Computable<Repository> {
+  public get(name: string): Computable<Namespace> {
     if (name === CHROME) {
       this.chrome ??= new ChromeForTesting(this.context, this.chromeUrl, `${this.context.name}:${CHROME}`);
-      return Computable.resolve<Repository>(this.chrome);
+      return Computable.resolve<Namespace>(this.chrome);
     }
     return Computable.reject(
       new FabrError(`${this.context.name} has no '${name}' to fetch: only ${FETCHABLE.join(", ")} is fetched`).withHelp(
@@ -320,16 +308,17 @@ class FetchableBrowsers extends Namespace {
   }
 
   /** List the browsers fabr can fetch, each as the namespace of its releases. */
-  public children(ref: NamespaceRef): Computable<Map<string, Reference>> {
+  public children(_name: string, written: string): Computable<Map<string, Reference>> {
     return Computable.forAll(
       FETCHABLE.map(browser =>
-        this.get(browser).then((made): [string, Reference] => [
-          browser,
-          new PartialRepositoryRef(made, "", NO_REFERENCE_FIELDS, `${ref.name}:${browser}`),
-        ])
+        this.get(browser).then((made): [string, Reference] => [browser, new NamespaceRef(made, `${written}:${browser}`)])
       ),
       (...members: Array<[string, Reference]>) => new Map(members)
     );
+  }
+
+  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return lookupMember(name, written, first => this.get(first));
   }
 }
 
@@ -344,7 +333,7 @@ const FETCHABLE = [CHROME];
  * there, Can I Use's for its
  * browsers' releases and baseline-browser-mapping's for the Baseline years.
  */
-function createCompatibilityRepository(context: TargetContext): Computable<Repository> {
+function createCompatibilityRepository(context: TargetContext): Computable<Namespace> {
   return context
     .getFileProperty("data", FILES_OVERRIDE)
     .then(sources => context.materializeSources(sources))

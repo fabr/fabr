@@ -25,7 +25,7 @@ import {
   IBuildFile,
   IBuildFileContents,
   IFabrDecl,
-  IResolvableDecl,
+  ILookupDecl,
   IIncludeDecl,
   IMapItemDecl,
   IPluginDecl,
@@ -2486,7 +2486,7 @@ export class BuildParser {
    * be an IDENTIFIER. `default targetdef`, `default repository` and
    * `default private` are reported, as is `private` before any keyword.
    */
-  private parsePrefixedDecl(keyword: "default" | "private", docComment: string | undefined): IResolvableDecl {
+  private parsePrefixedDecl(keyword: "default" | "private", docComment: string | undefined): ILookupDecl {
     const name = this.token;
     const expected = `a property name or target type after '${keyword}'`;
     if (name.type !== TokenType.IDENTIFIER || (keyword === "private" && PRIVATE_REFUSED.has(name.text))) {

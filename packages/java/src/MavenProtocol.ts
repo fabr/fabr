@@ -29,7 +29,6 @@
  */
 
 import { Computable, FabrError, IProjection, markerOnProjection, Name, PackageFormat, Requirement } from "@fabr-build/core";
-import { jarMainClass, makeJarRunnable } from "./JarPackage";
 import { MAVEN_VERSIONS, MavenConstraint, MavenVersion } from "./MavenVersion";
 
 /** @return a Maven package's name as fabr writes it: `group/artifact`. */
@@ -203,22 +202,19 @@ export const MAVEN_FORMAT: PackageFormat<MavenVersion, MavenConstraint> = {
   splitReference: splitMavenReference,
   validateRequirement: validateMavenRequirement,
   parsePublishCoordinate: parseMavenPublishCoordinate,
-  purl: (name, version) => {
+  purl: (name, version, variant) => {
     const { groupId, artifactId } = splitMavenName(name);
-    return `pkg:maven/${encodeURIComponent(groupId)}/${encodeURIComponent(artifactId)}@${encodeURIComponent(version)}`;
+    const purl = `pkg:maven/${encodeURIComponent(groupId)}/${encodeURIComponent(artifactId)}@${encodeURIComponent(version)}`;
+    if (variant === undefined) {
+      return purl;
+    }
+    /* A variant is named by the purl spec's qualifiers, sorted by key; `type` defaults to `jar`. */
+    const { classifier, extension } = mavenVariantOf(variant);
+    const qualifiers = [
+      ...(classifier === undefined ? [] : [`classifier=${encodeURIComponent(classifier)}`]),
+      ...(extension === "jar" ? [] : [`type=${encodeURIComponent(extension)}`]),
+    ];
+    return qualifiers.length === 0 ? purl : `${purl}?${qualifiers.join("&")}`;
   },
   readContentPackage: () => Computable.reject(new FabrError("content cannot be read as a Maven package yet")),
-  makeRunnable: (pkg, context) =>
-    jarMainClass(pkg).then(mainClass => {
-      const name = pkg.packageName ?? "the package";
-      if (![...pkg].some(([file]) => file.endsWith(".jar"))) {
-        throw new FabrError(`${name} cannot be run: it publishes no jar`);
-      }
-      if (mainClass === undefined) {
-        throw new FabrError(`${name} cannot be run: its jar's manifest names no Main-Class`).withHelp(
-          "declare a jar_package with a `main_class`, and this package among its deps"
-        );
-      }
-      return makeJarRunnable(context, [pkg], mainClass);
-    }),
 };

@@ -33,14 +33,14 @@ import {
   reportFailure,
   ResolutionWalkError,
   ResolvedRequirements,
-  ResolvedTarget,
+  ownRequirements,
   StringReader,
   syntheticValue,
   FabrError,
   BuildContext,
   INameValue,
-  isIncompleteRef,
   FILES_OPERATION,
+  Reference,
 } from "@fabr-build/core";
 import { Catalog, highest } from "./Catalog";
 import { Lockfile } from "./Lockfile";
@@ -131,8 +131,9 @@ export function observe(root: string, cacheRoot: string, targets: ReadonlyArray<
   const failed: string[] = [];
   const take = (title: string, resolved: ResolvedRequirements): Computable<void> => {
     for (const denoted of resolved.denoted) {
-      if (denoted instanceof ResolvedTarget) {
-        for (const [name, versions] of denoted.resolved.conflicts.versions) {
+      const own = ownRequirements(denoted);
+      if (own !== undefined) {
+        for (const [name, versions] of own.conflicts.versions) {
           const held = conflicts.get(name) ?? new Set();
           versions.forEach(version => held.add(version));
           conflicts.set(name, held);
@@ -188,7 +189,7 @@ export function latestPublished(root: string, cacheRoot: string, packages: Reado
       [...packages].map(([name, repository]) =>
         config.materialize(reference(`${repository}:${name}`)).then(
           ([found]) =>
-            isIncompleteRef(found)
+            found instanceof Reference && found.namesNamespace()
               ? found.children().then(
                   children => {
                     const version = [...children.keys()].find(each => !each.includes("-"));

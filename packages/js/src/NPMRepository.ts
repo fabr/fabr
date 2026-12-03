@@ -43,7 +43,7 @@ import {
   packToTarball,
   parseJson,
   parseVersion,
-  PartialRepositoryRef,
+  IncompleteRef,
   provenanceStatement,
   PUBLIC_SIGSTORE,
   PublishableFileSet,
@@ -51,14 +51,13 @@ import {
   PublishStatus,
   readJsonFile,
   Reference,
-  Repository,
+  Namespace,
   RepositoryImplementation,
   RepositoryPublishRef,
   RepositoryReader,
-  RepositoryRef,
+  ResolvableRef,
   RepositoryWriter,
   Requirement,
-  resolveBarePackage,
   SecureString,
   select,
   Selected,
@@ -82,6 +81,13 @@ import {
   versionChildren,
   VersionNotFoundError,
   versionToString,
+  ResolvedNode,
+  publishesNothingFor,
+  getTargetRef,
+  SyntheticTarget,
+  TargetRef,
+  DOC_OPERATION,
+  SOURCES_OPERATION,
 } from "@fabr-build/core";
 import {
   expectedTarballDigest,
@@ -162,7 +168,7 @@ function packagePath(pkg: string): string {
  * Its requests are signed with the credential it is made with, else with
  * `.npmrc`'s for each request's URL.
  */
-export class NPMRepository implements Repository, RepositoryWriter, RepositoryReader<SemverVersion, SemverConstraint> {
+export class NPMRepository implements Namespace, RepositoryWriter, RepositoryReader<SemverVersion, SemverConstraint> {
   public readonly format = NPM_FORMAT;
   private readonly url: SecureString;
   private readonly context: TargetContext;
@@ -220,13 +226,26 @@ export class NPMRepository implements Repository, RepositoryWriter, RepositoryRe
     return this.context.name;
   }
 
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-    return vendPackageRef(this, this.format, name);
+  /** Vend the reference `name` makes; under `run`, a reference to the
+   * target of the version it names ({@link getTarget}). */
+  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
+    const vended = vendPackageRef(this, this.format, name);
+    return this.operation === "run"
+      ? getTargetRef(vended, identity =>
+          this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)))
+        )
+      : vended;
+  }
+
+  /** Get the target the version `name` is: an `npm_package` of the type's
+   * defaults, which makes a program of the version. */
+  public getTarget(name: string): SyntheticTarget {
+    return { type: "npm_package", name: `${this.context.name}:${name}`, properties: {} };
   }
 
   /** List a package's published versions, from its packument read again.
    *  Rejects for the whole registry or a scope, which cannot be listed. */
-  public children({ name: namespace }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(namespace: string): Computable<Map<string, Reference>> {
     if (namespace === "" || /^@[^/]*$/.test(namespace)) {
       return Computable.reject(
         new FabrError(
@@ -476,12 +495,6 @@ export class NPMRepository implements Repository, RepositoryWriter, RepositoryRe
     return this.context.operation;
   }
 
-  /** Fetch the package's own files at the reference's lower bound, with no
-   * closure (RepositoryReader implementation). */
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(undefined).then(() => resolveBarePackage(this, reference));
-  }
-
   /**
    * Read the requirements of `pkg@version`, from its metadata with this
    * registry's package extensions applied ({@link declaredDependencies}): its
@@ -712,6 +725,17 @@ export class NPMRepository implements Repository, RepositoryWriter, RepositoryRe
     });
   }
 
+  /** Resolve what `selection` is under this instance's operation: itself.
+   * Rejects under `doc` and `sources`, for which npm publishes nothing beside
+   * a package. */
+  public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+    const { operation } = this;
+    if (operation === DOC_OPERATION || operation === SOURCES_OPERATION) {
+      return Computable.reject(publishesNothingFor(this, selection.packageName, operation));
+    }
+    return Computable.resolve(selection);
+  }
+
   public fetch(pkg: string, version: SemverVersion): Computable<PackageFileSet> {
     const exact = versionToString(version);
     /* Key by registry and version, not tarball URL: a package fetched before
@@ -737,7 +761,7 @@ export class NPMRepository implements Repository, RepositoryWriter, RepositoryRe
  * namespace makes with `url` and `credential`: the declaration's own `url`
  * takes precedence, and `credential` replaces `.npmrc`'s. Rejects where there
  * is no URL, or `provenance` or `staging` is neither `on` nor `off`. */
-function createRepository(context: TargetContext, url?: SecureString, credential?: Credential): Computable<Repository> {
+function createRepository(context: TargetContext, url?: SecureString, credential?: Credential): Computable<Namespace> {
   return Computable.forAll(
     [context.getProperty("url"), context.getString("access"), context.getString("provenance"), context.getString("staging")],
     (declared, access, provenance, staging) => {

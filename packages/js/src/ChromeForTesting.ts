@@ -203,7 +203,7 @@ export class ChromeForTesting extends Distribution<BrowserVersion, BrowserConstr
   }
 
   /** Make a build runnable: the build is the install, its executable the one entry, run as `chrome`. */
-  public override makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
+  protected override makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
     const entry = EXECUTABLES.find(name => pkg.getFile(name) !== undefined);
     if (entry === undefined) {
       return Computable.reject(new FabrError(`Chrome for Testing ${pkg.version ?? ""} holds no Chrome executable`));

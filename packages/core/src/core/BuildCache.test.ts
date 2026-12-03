@@ -59,7 +59,7 @@ import { SymlinkFile } from "./SymlinkFile";
 import { Log } from "../support/Log";
 import { expect } from "chai";
 import { SecureString } from "./SecureString";
-import { dependenciesOn } from "./Repository";
+import { dependenciesOn } from "./ResolvableRef";
 import { ISourcePathStep, SOURCE_PATH_PROVENANCE } from "./Provenance";
 import { deleteTree, deleteTreeSync } from "./FSWrapper";
 import { writeFileSet } from "./Staging";

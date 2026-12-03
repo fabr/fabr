@@ -18,28 +18,32 @@
  */
 
 /**
- * The js_package[run] rule: make the package that js_package[build] builds
- * runnable by the bins its `package.json` declares (every executable directly
- * under `bin/`). The package and every package it requires are installed as
- * `node_modules` and the bin is launched under node: the sole bin, or the one
- * a projection names (`fabr run pkg:cmd`).
+ * The maven_package[run] rule: start the class the jar's manifest names
+ * (`Main-Class`), with the package the target builds under `build` and every
+ * package it requires on the classpath. A `jar_package` has its own rule,
+ * which reads `main_class`.
  */
 
-import { BUILD_OVERRIDE, FabrError, PackageFileSet, defineRule } from "@fabr-build/core";
-import { makeNpmRunnable } from "../JSPackage";
+import { BUILD_OVERRIDE, defineRule, FabrError, PackageFileSet } from "@fabr-build/core";
+import { manifestProgram } from "../JarPackage";
+import { MAVEN_FORMAT } from "../MavenProtocol";
 
-/** The `js_package` rule, under `run`. */
+/** The `maven_package` rule, under `run`. */
 export default defineRule({
   /* Require this package under `build`, in this target's `run` collection, so
-   * the packages it requires resolve together there. */
+   * what it requires is resolved for its runtime, permissively: a program is a
+   * sealed install, so versions that conflict do not refuse it. */
   requirements(context) {
-    return { run: { pkg: context.resolveSelfWithOverrides(BUILD_OVERRIDE) } };
+    return {
+      run: { pkg: context.getPackageSelf(BUILD_OVERRIDE, MAVEN_FORMAT) },
+      permissive: true,
+    };
   },
   evaluateMaterialized(context, { pkg }) {
     const built = pkg.find((source): source is PackageFileSet => source instanceof PackageFileSet);
     if (!built) {
-      throw new FabrError("internal: js_package[build] did not yield a package");
+      throw new FabrError(`internal: ${context.name} did not build a package under build`);
     }
-    return makeNpmRunnable(context, built);
+    return manifestProgram(context, built);
   },
 });

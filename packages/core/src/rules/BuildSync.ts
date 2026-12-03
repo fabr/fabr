@@ -22,7 +22,8 @@ import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints } from "../model/Constrain
 import { SyncSources } from "../context/Collection";
 import { Computable, ComputableSource } from "../core/Computable";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
-import { PackagePublishRef, PublishStatus, RepositoryPublishRef, RepositoryWriter, SourceRef } from "../core/Repository";
+import { PackagePublishRef, PublishStatus, RepositoryPublishRef, RepositoryWriter } from "../core/RepositoryWriter";
+import { SourceRef } from "../core/Namespace";
 import { ITaskReport } from "../support/Execute";
 import { soleWholeTarget } from "../core/TargetRef";
 import { refuseNamespaces } from "../core/NamespaceRef";
@@ -86,7 +87,7 @@ interface Member {
  * npm's are package names), across all destinations, so a consumer installing
  * mid-release finds every dependency published. A dependant follows every
  * carrier providing its token (a package at two major versions, or at two
- * registries). A dependency cycle is broken where the walk meets it, not
+ * repositories). A dependency cycle is broken where the walk meets it, not
  * reported. Carriers otherwise keep their order.
  */
 export function publishOrder(carriers: ReadonlyArray<PublishableFileSet>): PublishableFileSet[] {
@@ -435,17 +436,32 @@ function attachmentsOf(context: TargetContext, declared: Map<string, Member>): C
   return Computable.forAll(
     all.map(member => context.getFileProperty(contentKey(member.decl), BUILD_OVERRIDE)),
     (...contents: SourceRef[][]) => {
-      const table = new Map(declared);
-      all.forEach((member, index) => {
+      /* Each attachment a member's destination adds, with whether a rule builds the
+       * member's target under the attachment's operation. */
+      const candidates = all.flatMap((member, index) => {
         const target = soleWholeTarget(contents[index])?.name;
-        for (const { destination, operation } of member.assigned.source.attachments?.(member.assigned) ?? []) {
-          const path = memberPath(destination.toString());
-          if (target !== undefined && !table.has(path) && context.hasTargetRule(target, operation)) {
-            table.set(path, { assigned: destination, decl: member.decl, content: `${member.content} ${operation}`, operation });
-          }
-        }
+        return target === undefined
+          ? []
+          : (member.assigned.source.attachments?.(member.assigned) ?? []).map(({ destination, operation }) => ({
+              member,
+              destination,
+              operation,
+              built: context.hasTargetRule(target, operation),
+            }));
       });
-      return table;
+      return Computable.forAll(
+        candidates.map(({ built }) => built),
+        (...built: boolean[]) => {
+          const table = new Map(declared);
+          candidates.forEach(({ member, destination, operation }, index) => {
+            const path = memberPath(destination.toString());
+            if (built[index] && !table.has(path)) {
+              table.set(path, { assigned: destination, decl: member.decl, content: `${member.content} ${operation}`, operation });
+            }
+          });
+          return table;
+        }
+      );
     }
   );
 }

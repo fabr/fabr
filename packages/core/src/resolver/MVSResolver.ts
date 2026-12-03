@@ -38,7 +38,7 @@ import {
  * Resolve `roots` by minimal version selection, as Go modules do: each
  * constraint's lower bound is a demand, and each package selects the highest
  * version demanded of it. The walk reads the requirements of every demanded
- * version (`registry.getRequirements`), including a version a higher demand
+ * version (`source.getRequirements`), including a version a higher demand
  * displaces, and the result keeps only the selections the roots reach, sorted
  * by package and version. Each root's entry in `rootBindings` names the
  * selection it binds to among those it reaches.
@@ -73,9 +73,9 @@ import {
  * package whose only reachable selection is a fork takes that version as its
  * selection, and the violations it satisfies are dropped.
  *
- * A lower bound the registry never published (it answers VersionNotFoundError)
+ * A lower bound never published (`source` answers VersionNotFoundError)
  * is met by an existing selection that satisfies the constraint, if there is
- * one. Otherwise, where the registry offers `lowestAvailable`, it is raised to
+ * one. Otherwise, where `source` offers `lowestAvailable`, it is raised to
  * the lowest published version that satisfies the constraint, in any major
  * version, and listed in `raises`. The first pass raises nothing; a package
  * still selected at an unpublished version when the walk settles is raised in
@@ -86,17 +86,17 @@ import {
  * resolution is still returned: an unparseable constraint, a package required
  * only without a lower bound, or two different packages required under one
  * name. Rejects with a MetadataFetchError, naming the package and the
- * requirement chain that reached it, where the registry fails to answer, or a
+ * requirement chain that reached it, where `source` fails to answer, or a
  * package is left selected at an unpublished version.
  */
 export function resolveMVS<V, C>(
   roots: Requirement[],
   domain: VersionDomain<V, C>,
-  registry: RequirementSource<V>
+  source: RequirementSource<V>
 ): Computable<MVSResolution<V>> {
-  return forcedByBoms(roots, domain, registry).then(managed => {
+  return forcedByBoms(roots, domain, source).then(managed => {
     const attempt = (repairable: ReadonlySet<string>): Computable<MVSResolution<V>> =>
-      resolvePhase(roots, domain, registry, repairable, managed).catch(err => {
+      resolvePhase(roots, domain, source, repairable, managed).catch(err => {
         if (err instanceof RepairsRequired) {
           return attempt(new Set([...repairable, ...err.nodes]));
         }
@@ -114,7 +114,7 @@ export function resolveMVS<V, C>(
 function forcedByBoms<V, C>(
   roots: readonly Requirement[],
   domain: VersionDomain<V, C>,
-  registry: RequirementSource<V>
+  source: RequirementSource<V>
 ): Computable<Map<string, V>> {
   const forcedRoots = roots.filter(root => root.override === "force");
   const explicit = new Set(forcedRoots.map(root => requiredAs(root)));
@@ -132,7 +132,7 @@ function forcedByBoms<V, C>(
         return Computable.resolve<Requirement[]>([]);
       }
       try {
-        return registry.getRequirements(root.name, version).catch(toleratingFailure<Requirement[]>([]));
+        return source.getRequirements(root.name, version).catch(toleratingFailure<Requirement[]>([]));
       } catch {
         return Computable.resolve<Requirement[]>([]);
       }
@@ -191,7 +191,7 @@ function publishedBy(req: Requirement): { publishedName?: string } {
 function resolvePhase<V, C>(
   roots: Requirement[],
   domain: VersionDomain<V, C>,
-  registry: RequirementSource<V>,
+  source: RequirementSource<V>,
   /** Node ids ({@link nodeId}) whose lower bounds this walk may raise: those
    * a previous walk settled on at an unpublished version. Empty on the first
    * walk. */
@@ -199,8 +199,8 @@ function resolvePhase<V, C>(
   /** The versions forced BOMs force, by package ({@link forcedByBoms}). */
   managed: ReadonlyMap<string, V> = new Map()
 ): Computable<MVSResolution<V>> {
-  /* The walk knows a package by the name it is required as (its slot); the
-   * registry is asked for it by the name it is published under. */
+  /* The walk knows a package by the name it is required as (its slot);
+   * `source` is asked for it by the name it is published under. */
   return Computable.from((resolve, reject) => {
     /* Forced packages (a `!` root): every requirement on the package is
      * answered by exactly this version, as npm's `overrides` do. Callers allow
@@ -239,10 +239,10 @@ function resolvePhase<V, C>(
       return raised !== undefined && domain.compare(raised, minimum) > 0 ? raised : minimum;
     };
     /** @return true if this walk may raise the lower bounds demanding `id`,
-     * otherwise false: the registry offers `lowestAvailable`, `id` is in
+     * otherwise false: `source` offers `lowestAvailable`, `id` is in
      * `repairable`, and its package is not forced. */
     const canRepair = (id: string): boolean =>
-      registry.lowestAvailable !== undefined && repairable.has(id) && !forced.has(packageOf(id));
+      source.lowestAvailable !== undefined && repairable.has(id) && !forced.has(packageOf(id));
     /* The highest lower bound demanded so far, per package name: its
      * selection without a fork. */
     const selected = new Map<string, Selected<V>>();
@@ -269,7 +269,7 @@ function resolvePhase<V, C>(
     /* The requirement(s) whose minimum demanded each node — the floor(s) to
      * raise if the node turns out to be unpublished */
     const nodeDemands = new Map<string, Demand[]>();
-    /* Nodes the registry reported unpublished. A demand arriving after the
+    /* Nodes `source` reported unpublished. A demand arriving after the
      * report is raised as one before it would be; such a node is left out of
      * the result; and the terminal failure takes its cause from here. */
     const notPublished = new Map<string, VersionNotFoundError>();
@@ -430,7 +430,7 @@ function resolvePhase<V, C>(
        * metadata failure is. */
       Computable.forAll(
         fresh.map(demand =>
-          registry.lowestAvailable!(demand.req.name, statedConstraint(demand.req)).then(raised => {
+          source.lowestAvailable!(demand.req.name, statedConstraint(demand.req)).then(raised => {
             /* Nothing published satisfies it: judged when the walk settles. */
             if (raised === undefined) {
               return;
@@ -562,7 +562,7 @@ function resolvePhase<V, C>(
         }
       };
       try {
-        registry.getRequirements(req.name, version).then(requirements => {
+        source.getRequirements(req.name, version).then(requirements => {
           /* A BOM's dependencies are no edges of the node: they only offer
            * floors (see enqueue). A requirement every path to the node
            * excludes waits for a path that does not. */
@@ -580,7 +580,7 @@ function resolvePhase<V, C>(
           }
         }, onMetadataError);
       } catch (err) {
-        /* A registry that throws instead of rejecting gets the same treatment */
+        /* A `source` that throws instead of rejecting gets the same treatment */
         onMetadataError(err);
       }
     };
@@ -811,9 +811,7 @@ function resolvePhase<V, C>(
         const unarmed = needed.filter(([id, info]) => !repairable.has(id) && !forced.has(info.name)).map(([id]) => id);
         const [id, info] = needed[0];
         fail(
-          registry.lowestAvailable && unarmed.length > 0
-            ? new RepairsRequired(unarmed)
-            : annotate(id, info.name, info.version, info.err)
+          source.lowestAvailable && unarmed.length > 0 ? new RepairsRequired(unarmed) : annotate(id, info.name, info.version, info.err)
         );
         return undefined;
       }
@@ -863,20 +861,20 @@ function resolvePhase<V, C>(
 
       /** Get the raise answer for a fork candidate constraint, requesting it on
        * first ask: the raised version, null when nothing satisfies or the
-       * registry offers no hook, or "pending" while in flight. */
+       * `source` offers no hook, or "pending" while in flight. */
       const raiseAnswer = (pkg: string, constraint: string, provokedBy: PackEdge): V | null | "pending" => {
         const sig = `${pkg}\n${constraint}`;
         const known = forkRaises.get(sig);
         if (known !== undefined) {
           return known;
         }
-        if (!registry.lowestAvailable) {
+        if (!source.lowestAvailable) {
           forkRaises.set(sig, null);
           return null;
         }
         forkRaises.set(sig, "pending");
         pending++;
-        registry
+        source
           .lowestAvailable(provokedBy.req.name, constraint)
           .then(raised => {
             forkRaises.set(sig, raised ?? null);
@@ -906,7 +904,7 @@ function resolvePhase<V, C>(
         }
         if (notPublished.has(id)) {
           if (declared === undefined) {
-            /* A raised version the registry rejects: unrepairable. */
+            /* A raised version `source` rejects: unrepairable. */
             unrepairable.add(edgeSig(floorEdge));
             step.progressed = true;
             return;

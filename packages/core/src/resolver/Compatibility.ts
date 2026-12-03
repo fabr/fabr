@@ -18,7 +18,7 @@
  */
 
 /**
- * The `compatibility` reading of a registry: each reference names a runtime
+ * The `compatibility` reading of a reader: each reference names a runtime
  * the output must be compatible with, from the lower bound it states up
  * (`@browser:chrome:120`, Chrome 120 and newer). Of each package the lowest
  * version any requirement states is selected, and nothing is fetched.
@@ -26,13 +26,14 @@
 
 import { Computable } from "../core/Computable";
 import { FabrError } from "../core/Errors";
-import { FileSet } from "../core/FileSet";
 import { Name } from "../core/Name";
-import { PackageFileSet } from "../core/PackageFileSet";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
-import { Repository, RepositoryPublishRef, RepositoryReader, RepositoryRef } from "../core/Repository";
+import { PackageFileSet, UsedFor } from "../core/PackageFileSet";
+import { IncompleteRef } from "../core/IncompleteRef";
+import { Namespace } from "../core/Namespace";
+import { RepositoryReader } from "../core/RepositoryReader";
+import { ResolvableRef } from "../core/ResolvableRef";
 import { PackageFormat } from "./PackageFormat";
-import { resolveBarePackage, vendPackageRef } from "./PackageResolver";
+import { vendPackageRef } from "./PackageResolver";
 import { Requirement } from "./Types";
 
 /** A constraint read for compatibility: the lower bound it states (`floor`), absent where it states none. */
@@ -72,66 +73,61 @@ export function compatibilityFormat<V, C>(format: PackageFormat<V, C>): PackageF
       throw new FabrError("a compatibility reading cannot be published to");
     },
     readContentPackage: () => Computable.reject(new FabrError("content cannot be read for compatibility")),
-    makeRunnable: () => Computable.reject(new FabrError("a package read for compatibility is not a program fabr can run")),
     purl: format.purl === undefined ? undefined : (name, version) => format.purl!(name, version),
   };
 }
 
 /**
- * Make the compatibility reading of `registry`, the registry a repository
+ * Make the compatibility reading of `reader`, the reader a repository
  * provides under the `compatibility` operation: its packages and their
- * requirements as `registry` publishes them, resolved over
- * {@link compatibilityFormat}, apart from the registry's other readings (its
+ * requirements as `reader` publishes them, resolved over
+ * {@link compatibilityFormat}, apart from the reader's other readings (its
  * own identity), and fetched as packages with no files.
  */
 export function compatibilityReader<V, C>(
-  registry: RepositoryReader<V, C>
-): RepositoryReader<V, CompatibilityConstraint<V>> & Repository {
-  return new CompatibilityReader(registry);
+  reader: RepositoryReader<V, C>
+): RepositoryReader<V, CompatibilityConstraint<V>> & Namespace {
+  return new CompatibilityReader(reader);
 }
 
-class CompatibilityReader<V, C> implements RepositoryReader<V, CompatibilityConstraint<V>>, Repository {
+class CompatibilityReader<V, C> implements RepositoryReader<V, CompatibilityConstraint<V>>, Namespace {
   public readonly format: PackageFormat<V, CompatibilityConstraint<V>>;
 
-  constructor(private readonly registry: RepositoryReader<V, C>) {
-    this.format = compatibilityFormat(registry.format);
+  constructor(private readonly reader: RepositoryReader<V, C>) {
+    this.format = compatibilityFormat(reader.format);
   }
 
   public get identity(): string {
-    return `${this.registry.identity} compatibility`;
+    return `${this.reader.identity} compatibility`;
   }
 
   public get name(): string | undefined {
-    return this.registry.name;
+    return this.reader.name;
   }
 
   public get operation(): string {
-    return this.registry.operation;
+    return this.reader.operation;
   }
 
   /** Vend the reference to the package `name` names; a reference selecting files is refused, as a package read for compatibility has none. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): ResolvableRef | IncompleteRef {
     const ref = vendPackageRef(this, this.format, name);
-    if (ref instanceof RepositoryRef && ref.projections.length > 0) {
+    if (ref instanceof ResolvableRef && ref.projections.length > 0) {
       throw new FabrError(`'${name.toDisplayString()}' selects files, and a package read for compatibility has none`);
     }
     return ref;
   }
 
-  public getRepositoryPublishRef(): RepositoryPublishRef {
-    throw new FabrError(`${this.registry.name ?? "a registry"} cannot be published to for compatibility`);
+  public environmentKey(usage: UsedFor): Computable<string> {
+    return this.reader.environmentKey(usage);
   }
 
-  public environmentKey(operation?: string): Computable<string> {
-    return this.registry.environmentKey(operation);
-  }
-
-  public getRequirements(name: string, version: V, operation?: string): Computable<Requirement[]> {
-    return this.registry.getRequirements(name, version, operation);
+  public getRequirements(name: string, version: V, usage?: UsedFor): Computable<Requirement[]> {
+    return this.reader.getRequirements(name, version, usage);
   }
 
   public availableVersions(name: string): Computable<V[] | undefined> {
-    return this.registry.availableVersions?.(name) ?? Computable.resolve(undefined);
+    return this.reader.availableVersions?.(name) ?? Computable.resolve(undefined);
   }
 
   /** Find the lowest version, in this reading's order, satisfying `versionConstraint`: the newest published at or below its lower bound, or the newest of all where it states none. */
@@ -145,10 +141,6 @@ class CompatibilityReader<V, C> implements RepositoryReader<V, CompatibilityCons
     return this.availableVersions(name).then(
       versions => versions?.filter(version => this.format.satisfies(version, constraint)).sort(this.format.compare)[0]
     );
-  }
-
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(undefined).then(() => resolveBarePackage(this, reference));
   }
 
   /** Fetch a version: a package with no files. */

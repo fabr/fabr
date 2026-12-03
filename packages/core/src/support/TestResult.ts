@@ -19,7 +19,7 @@
 
 import { Computable } from "../core/Computable";
 import { FileSet, IFile } from "../core/FileSet";
-import type { SourceRef } from "../core/Repository";
+import type { SourceRef } from "../core/Namespace";
 import { isJsonObject, readJsonFile } from "./Json";
 import { SecureString } from "../core/SecureString";
 import { FabrError, TestsFailedError } from "../core/Errors";

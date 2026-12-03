@@ -29,7 +29,7 @@ import {
   TargetNotPackageError,
 } from "../core/Errors";
 import { chainSteps, IProvenanceStep, renderProvenance } from "../core/Provenance";
-import { RepositoryRef } from "../core/Repository";
+import { ResolvableRef } from "../core/ResolvableRef";
 import type { Reference } from "../core/Reference";
 import { Diagnostic, IDiagnosticDetail, IDiagnosticNote, ISourceSpan, Log } from "../support/Log";
 import { declName, declPosn } from "./AST";
@@ -240,7 +240,7 @@ export class DiagnosticErrorFormatter implements ErrorFormatter {
     }
     if (cause instanceof TargetNotPackageError) {
       /* Where the requirement came from, and where the target was named. */
-      const requirer = cause.requirer instanceof RepositoryRef ? chainSteps(cause.requirer.steps, undefined) : cause.requirer.origin;
+      const requirer = cause.requirer instanceof ResolvableRef ? chainSteps(cause.requirer.steps, undefined) : cause.requirer.origin;
       const notes = [...this.chainNotes(requirer), ...this.chainNotes(cause.dependency.origin)];
       return owner
         ? {
@@ -316,7 +316,7 @@ export class DiagnosticErrorFormatter implements ErrorFormatter {
   private describeRequirement(cause: RequirementResolutionError, owner: DependencyFailedError | undefined): IDiagnostic {
     const help = helpOf(cause);
     const [first, ...rest] = cause.refs;
-    const chain = first ? (cause.delivered.get(first) ?? chainSteps(first.steps, undefined)) : undefined;
+    const chain = first ? chainSteps(first.steps, undefined) : undefined;
     const written = chain?.kind === MODEL_PROVENANCE && (owner === undefined || (chain as IModelStep).target === owner.target);
     if (!written) {
       const anchor = owner
@@ -324,7 +324,7 @@ export class DiagnosticErrorFormatter implements ErrorFormatter {
         : { message: cause.message };
       return {
         ...anchor,
-        notes: [...this.refNotes(cause.refs, cause.delivered), ...cause.builds.flatMap(origin => this.chainNotes(origin))],
+        notes: [...this.refNotes(cause.refs), ...cause.builds.flatMap(origin => this.chainNotes(origin))],
         help,
       };
     }
@@ -336,7 +336,7 @@ export class DiagnosticErrorFormatter implements ErrorFormatter {
       notes: [
         ...substitutionNotes(head),
         ...this.chainNotes(chain.parent),
-        ...this.refNotes(rest, cause.delivered),
+        ...this.refNotes(rest),
         ...cause.builds.flatMap(origin => this.chainNotes(origin)),
       ],
       help,
@@ -363,10 +363,9 @@ export class DiagnosticErrorFormatter implements ErrorFormatter {
     return notes;
   }
 
-  /** Render the provenance chain of each reference as notes: the chain
-   * `delivered` records for what it resolved to, else the reference's own steps. */
-  private refNotes(refs: ReadonlyArray<Reference>, delivered: ReadonlyMap<Reference, IProvenanceStep> = new Map()): IDiagnosticNote[] {
-    return refs.flatMap(ref => this.chainNotes(delivered.get(ref) ?? chainSteps(ref.steps, undefined), ref.toString()));
+  /** Render the provenance chain of each reference as notes. */
+  private refNotes(refs: ReadonlyArray<Reference>): IDiagnosticNote[] {
+    return refs.flatMap(ref => this.chainNotes(chainSteps(ref.steps, undefined), ref.toString()));
   }
 }
 

@@ -20,25 +20,26 @@
 import { Computable } from "./Computable";
 import { ConflictError, FabrError, TargetNotPackageError, toleratingFailure } from "./Errors";
 import { FileSet, IFile } from "./FileSet";
+import type { FileSetRef } from "./FileSetRef";
 import { hashString } from "./FSWrapper";
 import { IProvenanceStep, rootedAt } from "./Provenance";
-/* Type-only: importing Repository's values here would make a module cycle. */
-import type { Reference } from "./Reference";
-import type { RepositoryRef, SourceRef, IVersionMetadata } from "./Repository";
+/* Type-only: importing Reference's values here would make a module cycle. */
+import type { IProjection, Miss, Reference } from "./Reference";
+import { ResolvableRef } from "./ResolvableRef";
+import type { Materialized, SourceRef } from "./Namespace";
+import type { TargetRef } from "./TargetRef";
 import type { Requirement } from "../resolver/Types";
+import type { Conflicts } from "../resolver/StrictCollection";
 import type { PackageFormat } from "../resolver/PackageFormat";
+import type { Resolution } from "../resolver/PackageResolver";
 
 /** How strongly a provided requirement is expected (see Requirement.provided). */
 export type Provided = NonNullable<Requirement["provided"]>;
-
-const NOTHING_PROVIDED: ReadonlyMap<string, Provided> = new Map();
 
 /** The one collection of a consumer's that a package's dependency is passed
  * on to, where not both: what the consumer compiles against (`build`), or
  * what it runs with (`run`). */
 export type UsedFor = "build" | "run";
-
-const USED_FOR_BOTH: ReadonlyMap<string, UsedFor> = new Map();
 
 /**
  * What a package says about itself for publishing, beyond its name, version
@@ -53,28 +54,47 @@ const NO_METADATA: MetadataMap = new Map();
 
 /**
  * A package without its files: its name, its version, its direct
- * dependencies and what each is bound to, which of them are provided
- * requirements, and where it came from. A resolution produces it, and reading
- * a package graph needs nothing more. A {@link ResolvedNode} is this alone; a
+ * dependencies and what each is bound to, and where it came from. A
+ * resolution produces it, and reading a package graph needs nothing more. A {@link ResolvedNode} is this alone; a
  * {@link PackageFileSet} is this with the files.
  */
 export interface PackageMetadata {
   readonly packageName: string;
   readonly version?: string;
-  /** Its direct dependencies, each the reference that asked and what it is
-   *  bound to. */
+  /** Its direct dependencies, each the reference that asked, what it is
+   *  bound to, whether it is provided, and the usage it is passed on for. */
   readonly dependencies: ReadonlyArray<Dependency>;
-  /** The names among `dependencies` that are provided requirements. */
-  readonly provided: ReadonlyMap<string, Provided>;
-  /** The names among `dependencies` passed on to one of a consumer's
-   * collections only, with which: a collection resolved for the other leaves
-   * the dependency out. */
-  readonly usedFor: ReadonlyMap<string, UsedFor>;
   readonly origin?: IProvenanceStep;
   /** `name@version`, the package's identity. */
   readonly packageId: string;
   /** The packages its dependencies are bound to. */
   readonly packages: readonly Package[];
+}
+
+/**
+ * What a target's rule required, resolved, as a node holds it
+ * ({@link PackageContent.requirements}): each requirement's sources with the
+ * written reference each was resolved for, what conflicts among them, and
+ * what the rule declares of its build.
+ */
+export interface NodeRequirements {
+  readonly entries: ReadonlyMap<string, ReadonlyArray<{ readonly source: Resolved; readonly reference?: Reference }>>;
+  readonly conflicts: Conflicts;
+  readonly fixes: ReadonlyArray<string>;
+  readonly result?: Builds;
+  /** Get the sources of the requirement `name`: an empty list where it is none of these. */
+  getSources(name: string): Resolved[];
+}
+
+/** @return true if `pkg` is the node of a target whose own rule's
+ * requirements were resolved, otherwise false. */
+export function hasOwnRequirements(pkg: unknown): pkg is ResolvedNode {
+  return ownRequirements(pkg) !== undefined;
+}
+
+/** @return the requirements of `pkg`'s own rule, where it is a target's node that has them, otherwise undefined. */
+export function ownRequirements(pkg: unknown): NodeRequirements | undefined {
+  return pkg instanceof ResolvedNode ? pkg.content.requirements : undefined;
 }
 
 /** A package at either level: resolved, or resolved and holding its files. */
@@ -88,6 +108,32 @@ export type Package = ResolvedNode | PackageFileSet;
 export interface Dependency<P extends Package = Package> {
   readonly reference: Reference;
   readonly package?: P;
+  /** Set where it is a provided requirement: bound by the package's consumer,
+   * with how strongly it is expected. */
+  readonly provided?: Provided;
+  /** Set where it is passed on to one of a consumer's collections only: a
+   * collection of the other usage leaves it out. */
+  readonly usage?: UsedFor;
+}
+
+/** @return true if any of `pkg`'s dependencies is a provided requirement, otherwise false. */
+export function hasProvided(pkg: PackageMetadata): boolean {
+  return pkg.dependencies.some(dep => dep.provided !== undefined);
+}
+
+/** List the names of `pkg`'s dependencies that are provided requirements. */
+export function providedNames(pkg: PackageMetadata): string[] {
+  return pkg.dependencies.flatMap(dep => (dep.provided === undefined ? [] : [dependencyName(dep)]));
+}
+
+/** Make `dep` bound to `pkg`, keeping what else it says. */
+export function boundTo<P extends Package>(dep: Dependency, pkg: P): Dependency<P> {
+  return { ...dep, package: pkg } as Dependency<P>;
+}
+
+/** Make `dep` unbound, keeping what else it says. */
+export function unbound<P extends Package>(dep: Dependency): Dependency<P> {
+  return { ...dep, package: undefined } as Dependency<P>;
 }
 
 /**
@@ -99,35 +145,22 @@ export interface Dependency<P extends Package = Package> {
 export type Builds =
   { readonly package: string; readonly format?: PackageFormat<unknown, unknown>; readonly version?: string } | "files";
 
-/**
- * The selection a registry's node is: the registry, and the package at the
- * version it selected, under the name it is published as. A collection that
- * reaches the node through a dependency already bound to it takes it as an
- * exact requirement (a `Pin`) of its own resolution for that registry.
- */
-export interface RegistrySelection {
-  /** The registry's identity ({@link RepositoryReader.identity}). */
-  readonly registry: string;
-  /** The registry's format. */
-  readonly format: PackageFormat<unknown, unknown>;
-  /** The name the package is published under. */
-  readonly name: string;
-  /** The name it is required as, where a rename gives it another. */
-  readonly renameTo?: string;
-  /** The version, as the registry's format writes it. */
-  readonly version: string;
-}
-
 /** How the files of a package that does not hold them are had. */
 export interface PackageContent {
   /** Names the files without reading them: one key, one set of files. */
   readonly key: string;
-  /** The registry's selection the node is, or for a variant's node the
-   * selection of its package, where it is one. */
-  readonly selection?: RegistrySelection;
+  /** The selection the node is, or with {@link builds} is built from: its
+   * exact reference, the package's published name at exactly the version a
+   * resolution chose, addressed to the {@link RepositoryReader} that chose it
+   * and renamed as it is required. A collection that reaches a node with a
+   * selection and no build through a dependency already bound to it takes it
+   * as an exact requirement (a `Pin`) of its own resolution for that reader. */
+  readonly selection?: ResolvableRef;
+  /** The resolution that chose {@link selection}, where one did. */
+  readonly resolution?: Resolution;
   /** Get the files, fetching or building them on first demand: one set, or,
    * where a target's build is no package, its sources as they stand. */
-  files(): Computable<FileSet | ReadonlyArray<SourceRef>>;
+  files(): Computable<FileSet | ReadonlyArray<SourceRef | FileSetRef>>;
   /**
    * The target whose build the files are, by name. What the target builds is
    * what its rule declares ({@link declared}), and otherwise known once it is
@@ -142,8 +175,10 @@ export interface PackageContent {
    * its files, or its rule declares it builds files). Such a node claims no
    * package name. */
   readonly plain?: true;
-  /** What the target's rule declares it builds, where it declares it. */
-  readonly declared?: Builds;
+  /** Set where the target's rule declares it builds a package (named and
+   * versioned as the node is), with the package's format where the rule
+   * states it. */
+  readonly declared?: { readonly format?: PackageFormat<unknown, unknown> };
   /**
    * Get the target's description (see context/Description), where its rule
    * describes it: what {@link describePackages} gives the node in place of
@@ -151,11 +186,15 @@ export interface PackageContent {
    */
   describe?(): Computable<FileSet>;
   /**
-   * Get what the registry publishes about the version besides its files (its
-   * licence and digests), where the package is a registry's and the registry
-   * states them: read for a bill of materials, fetching none of the package.
+   * Build what the node stands for and return it as its rule yields it, not
+   * yet checked against what the rule states (what `fabr build` of the target
+   * gives). Built on first demand, once. Absent, {@link ResolvedNode.materialize}
+   * returns the node's files.
    */
-  metadata?(): Computable<IVersionMetadata>;
+  build?(): Computable<Array<SourceRef | FileSetRef>>;
+  /** Set where the node is a target whose own rule's requirements were
+   * resolved: those requirements. */
+  readonly requirements?: NodeRequirements;
 }
 
 /** @return the packages `dependencies` are bound to, in order. */
@@ -176,15 +215,13 @@ export interface NodeFields {
   readonly version?: string;
   readonly dependencies: ReadonlyArray<Dependency>;
   readonly origin?: IProvenanceStep;
-  readonly provided: ReadonlyMap<string, Provided>;
-  readonly usedFor: ReadonlyMap<string, UsedFor>;
 }
 
 /**
  * A node of a resolved graph: a name, a version where one is known, its
  * dependencies, each bound where something has bound it, and no files, only
  * how to have them ({@link content}), which materialization calls and nothing
- * that reads the graph does. A registry's node is a package. A target's node
+ * that reads the graph does. A reader's node is a package. A target's node
  * is whatever the target builds, a package or plain files, which its rule
  * declares or which is known once it is built ({@link PackageContent.builds}).
  * The graph may be cyclic; build one with a {@link PackageGraphBuilder}.
@@ -195,19 +232,17 @@ export class ResolvedNode implements PackageMetadata {
     public readonly packageName: string,
     public readonly version?: string,
     public readonly dependencies: ReadonlyArray<Dependency> = [],
-    public readonly origin?: IProvenanceStep,
-    public readonly provided: ReadonlyMap<string, Provided> = NOTHING_PROVIDED,
-    public readonly usedFor: ReadonlyMap<string, UsedFor> = USED_FOR_BOTH
+    public readonly origin?: IProvenanceStep
   ) {}
 
   public get packageId(): string {
     return `${this.packageName}@${this.version ?? "*"}`;
   }
 
-  /** The format the package is in, where it is known: its registry's, or the one its target's rule declares. */
+  /** The format the package is in, where it is known: its reader's, or the one its target's rule declares. */
   public get format(): PackageFormat<unknown, unknown> | undefined {
     const { selection, declared } = this.content;
-    return selection?.format ?? (declared === undefined || declared === "files" ? undefined : declared.format);
+    return selection?.source.format ?? declared?.format;
   }
 
   /** The packages its dependencies are bound to, provided ones included: made
@@ -239,10 +274,9 @@ export class ResolvedNode implements PackageMetadata {
       return this;
     }
     const { content } = this;
-    /* A rename names a package: what the rule declared is that package,
-     * renamed, and where it declared nothing, the package of the new name. */
-    const declared: Builds | undefined =
-      content.declared === "files" ? content.declared : { ...content.declared, package: packageName };
+    /* A rename names a package: where the build is not known to be files, the
+     * node is then declared one (its name the new one, as the node's is). */
+    const declared = content.plain === true ? content.declared : (content.declared ?? {});
     return this.copy({
       packageName,
       content: {
@@ -257,15 +291,7 @@ export class ResolvedNode implements PackageMetadata {
   /** Make a copy with `changes` made, of the same kind as this node. */
   public copy(changes: Partial<NodeFields>): ResolvedNode {
     const fields = { ...this.fields(), ...changes };
-    return new ResolvedNode(
-      fields.content,
-      fields.packageName,
-      fields.version,
-      fields.dependencies,
-      fields.origin,
-      fields.provided,
-      fields.usedFor
-    );
+    return new ResolvedNode(fields.content, fields.packageName, fields.version, fields.dependencies, fields.origin);
   }
 
   /** Get what this node is made of, for a copy. */
@@ -276,14 +302,30 @@ export class ResolvedNode implements PackageMetadata {
       version: this.version,
       dependencies: this.dependencies,
       origin: this.origin,
-      provided: this.provided,
-      usedFor: this.usedFor,
     };
+  }
+
+  /** Build what the node stands for and return it: its content's
+   * {@link PackageContent.build}, or else its files. */
+  public materialize(): Computable<Array<SourceRef | FileSetRef>> {
+    const { build, files } = this.content;
+    return build !== undefined ? build() : files().then(made => (made instanceof FileSet ? [made] : [...made]));
   }
 
   public getDependency(name: string): Dependency | undefined {
     return this.dependencies.find(dep => dependencyName(dep) === name);
   }
+}
+
+/** @return true if `pkg` is the node of a target built in the project, otherwise false. */
+export function isBuild(pkg: unknown): pkg is ResolvedNode {
+  return pkg instanceof ResolvedNode && pkg.content.builds !== undefined;
+}
+
+/** @return true if `pkg` is a version a resolution chose (a node with a
+ * selection and no build), otherwise false. */
+export function isSelection(pkg: unknown): pkg is ResolvedNode {
+  return pkg instanceof ResolvedNode && pkg.content.selection !== undefined && pkg.content.builds === undefined;
 }
 
 /** @return true if `source` is a package at either level, otherwise false. */
@@ -311,7 +353,7 @@ type PackageClass = new (...args: ConstructorParameters<typeof PackageFileSet>) 
  * - A package built in the project lists its own dependencies: built packages
  *   as packages, and external requirements as references or as the packages a
  *   collection point bound them to.
- * - A package from a registry lists every one of its dependencies, each bound
+ * - A package from a reader lists every one of its dependencies, each bound
  *   to the instance the resolution chose ({@link edgeBinding}). This graph may
  *   be cyclic (made with a {@link PackageGraphBuilder}), so a walk over it
  *   must be cycle-safe. The consumer lays the packages out from these
@@ -332,14 +374,7 @@ export class PackageFileSet extends FileSet {
     public readonly version?: string,
     public readonly dependencies: ReadonlyArray<Dependency<PackageFileSet>> = [],
     origin?: IProvenanceStep,
-
-    /* The names among `dependencies` that are provided requirements, each with
-     * how strongly it is expected. */
-    public readonly provided: ReadonlyMap<string, Provided> = NOTHING_PROVIDED,
-    metadata?: MetadataMap,
-    /* The names among `dependencies` passed on to one of a consumer's
-     * collections only (see {@link PackageMetadata.usedFor}). */
-    public readonly usedFor: ReadonlyMap<string, UsedFor> = USED_FOR_BOTH
+    metadata?: MetadataMap
   ) {
     /* An existing FileSet's content is shared, not copied or checked; any
      * other iterable is new names. */
@@ -384,18 +419,22 @@ export class PackageFileSet extends FileSet {
     return this.remade(packageName, this.origin);
   }
 
-  /** @return a copy of this package, of its own class, under `packageName` and `origin`. */
-  private remade(packageName: string, origin: IProvenanceStep | undefined): PackageFileSet {
+  /** @return this package with `files` in place of its own: its class, name,
+   * version, dependencies, origin and metadata kept. */
+  public withContent(files: FileSet): PackageFileSet {
     return new (this.constructor as PackageClass)(
-      this,
-      packageName,
+      files,
+      this.packageName,
       this.version,
       this.dependencies,
-      origin,
-      this.provided,
-      undefined,
-      this.usedFor
+      this.origin,
+      this.metadata
     );
+  }
+
+  /** @return a copy of this package, of its own class, under `packageName` and `origin`. */
+  private remade(packageName: string, origin: IProvenanceStep | undefined): PackageFileSet {
+    return new (this.constructor as PackageClass)(this, packageName, this.version, this.dependencies, origin);
   }
 
   public getDependency(name: string): Dependency<PackageFileSet> | undefined {
@@ -660,10 +699,7 @@ export function packageNameConflict(held: PackageFileSet, arrived: PackageFileSe
  * The builder is single-use.
  */
 export class PackageGraphBuilder {
-  private readonly pending = new Map<
-    Package,
-    { dependencies: Array<Dependency>; provided: Map<string, Provided>; usedFor: Map<string, UsedFor> }
-  >();
+  private readonly pending = new Map<Package, Array<Dependency>>();
   private readonly wired = new Set<Package>();
   private sealed = false;
 
@@ -682,14 +718,12 @@ export class PackageGraphBuilder {
     /* The constructor keeps these lists by reference, so the builder fills
      * them in later. */
     const dependencies: Array<Dependency<PackageFileSet>> = [];
-    const provided = new Map<string, Provided>();
-    const usedFor = new Map<string, UsedFor>();
     /* A package is rebuilt as its own class, as {@link PackageFileSet.withOrigin} remakes it. */
     const made = files instanceof PackageFileSet ? (files.constructor as PackageClass) : PackageFileSet;
     const pkg = described
-      ? new DescribedPackage(files, packageName, version, dependencies, origin, provided, undefined, usedFor)
-      : new made(files, packageName, version, dependencies, origin, provided, undefined, usedFor);
-    this.pending.set(pkg, { dependencies, provided, usedFor });
+      ? new DescribedPackage(files, packageName, version, dependencies, origin)
+      : new made(files, packageName, version, dependencies, origin);
+    this.pending.set(pkg, dependencies);
     return pkg;
   }
 
@@ -699,10 +733,8 @@ export class PackageGraphBuilder {
       throw new FabrError("PackageGraphBuilder is sealed");
     }
     const dependencies: Array<Dependency> = [];
-    const provided = new Map<string, Provided>();
-    const usedFor = new Map<string, UsedFor>();
-    const pkg = new ResolvedNode(content, packageName, version, dependencies, origin, provided, usedFor);
-    this.pending.set(pkg, { dependencies, provided, usedFor });
+    const pkg = new ResolvedNode(content, packageName, version, dependencies, origin);
+    this.pending.set(pkg, dependencies);
     return pkg;
   }
 
@@ -717,40 +749,29 @@ export class PackageGraphBuilder {
       throw new FabrError("PackageGraphBuilder is sealed");
     }
     const dependencies: Array<Dependency> = [];
-    const provided = new Map<string, Provided>();
-    const usedFor = new Map<string, UsedFor>();
-    const node = pkg.copy({ dependencies, provided, usedFor, origin });
-    this.pending.set(node, { dependencies, provided, usedFor });
+    const node = pkg.copy({ dependencies, origin });
+    this.pending.set(node, dependencies);
     return node;
   }
 
-  /** Wire a node's dependencies, which of them are provided requirements, and
-   * which are passed on to one collection only. They may be bound to nodes of
-   * any graph.
+  /** Wire a node's dependencies. They may be bound to nodes of any graph.
    * @throws where `pkg` is no unwired node of this builder, or is already
    * wired (an empty wiring counts). */
-  public wire(
-    pkg: Package,
-    dependencies: ReadonlyArray<Dependency>,
-    provided: ReadonlyMap<string, Provided> = NOTHING_PROVIDED,
-    usedFor: ReadonlyMap<string, UsedFor> = USED_FOR_BOTH
-  ): void {
-    const lists = this.pending.get(pkg);
-    if (lists === undefined) {
+  public wire(pkg: Package, dependencies: ReadonlyArray<Dependency>): void {
+    const list = this.pending.get(pkg);
+    if (list === undefined) {
       throw new FabrError(this.sealed ? "PackageGraphBuilder is sealed" : "not an unwired node of this builder");
     }
     if (this.wired.has(pkg)) {
       throw new FabrError(`${pkg.packageId} is already wired`);
     }
     this.wired.add(pkg);
-    lists.dependencies.push(...dependencies);
-    provided.forEach((expected, name) => lists.provided.set(name, expected));
-    usedFor.forEach((side, name) => lists.usedFor.set(name, side));
+    list.push(...dependencies);
   }
 
   /** Freeze every node's lists; the graph is now immutable. */
   public seal(): void {
-    for (const { dependencies } of this.pending.values()) {
+    for (const dependencies of this.pending.values()) {
       Object.freeze(dependencies);
     }
     this.pending.clear();
@@ -775,12 +796,16 @@ export class PackageGraphBuilder {
  * Rejects with {@link TargetNotPackageError} where a dependency that must be
  * a package is bound to a target that builds none: any dependency of a
  * package that is no target's node, and a target's dependency on a
- * registry's reference.
+ * reader's reference.
  */
-export function materializePackages(roots: ReadonlyArray<Package>): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef>>>;
-/** As above, for roots known to be packages: a registry's. */
+export function materializePackages(
+  roots: ReadonlyArray<Package>
+): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef | FileSetRef>>>;
+/** As above, for roots known to be packages: a reader's. */
 export function materializePackages(roots: ReadonlyArray<Package>, packages: true): Computable<PackageFileSet[]>;
-export function materializePackages(roots: ReadonlyArray<Package>): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef>>> {
+export function materializePackages(
+  roots: ReadonlyArray<Package>
+): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef | FileSetRef>>> {
   return materializeGraph(roots, false);
 }
 
@@ -792,7 +817,9 @@ export function materializePackages(roots: ReadonlyArray<Package>): Computable<A
  * fails is left out — a root as no sources, an edge to it unbound — so a
  * description shows all it can; the failure is the target's own to report.
  */
-export function describePackages(roots: ReadonlyArray<Package>): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef>>> {
+export function describePackages(
+  roots: ReadonlyArray<Package>
+): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef | FileSetRef>>> {
   return materializeGraph(roots, true);
 }
 
@@ -800,7 +827,7 @@ export function describePackages(roots: ReadonlyArray<Package>): Computable<Arra
 function materializeGraph(
   roots: ReadonlyArray<Package>,
   describe: boolean
-): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef>>> {
+): Computable<Array<PackageFileSet | ReadonlyArray<SourceRef | FileSetRef>>> {
   const all = reachableNodes(roots);
   const nodes = all.filter((pkg): pkg is ResolvedNode => pkg instanceof ResolvedNode);
   if (nodes.length === 0) {
@@ -829,8 +856,8 @@ function materializeGraph(
     nodes.map(node =>
       describing(node) ? node.content.describe!().then(description => description, toleratingFailure(undefined)) : node.content.files()
     ),
-    (...files: Array<FileSet | ReadonlyArray<SourceRef> | undefined>) => {
-      const content = new Map<Package, FileSet | ReadonlyArray<SourceRef>>();
+    (...files: Array<FileSet | ReadonlyArray<SourceRef | FileSetRef> | undefined>) => {
+      const content = new Map<Package, FileSet | ReadonlyArray<SourceRef | FileSetRef>>();
       const descriptions = new Map<Package, FileSet>();
       /* The targets whose description failed. */
       const failed = new Set<Package>();
@@ -848,7 +875,7 @@ function materializeGraph(
       const made = new Map<Package, PackageFileSet>();
       /* A node's content where that is no package (what a target built as
        * files, or a program): its sources, as they stand. */
-      const plain = (pkg: Package): ReadonlyArray<SourceRef> | undefined => {
+      const plain = (pkg: Package): ReadonlyArray<SourceRef | FileSetRef> | undefined => {
         const files = content.get(pkg);
         if (!(pkg instanceof ResolvedNode) || files === undefined || files instanceof PackageFileSet) {
           return undefined;
@@ -869,7 +896,7 @@ function materializeGraph(
         if (held === undefined && description !== undefined) {
           held = builder.node(description, pkg.packageName, pkg.version, pkg.origin, true);
           made.set(pkg, held);
-          builder.wire(held, wiredDependencies(pkg), pkg.provided, pkg.usedFor);
+          builder.wire(held, wiredDependencies(pkg));
         }
         if (held === undefined) {
           const files = (content.get(pkg) ?? pkg) as FileSet;
@@ -882,7 +909,7 @@ function materializeGraph(
           const name = files instanceof PackageFileSet ? files.packageName : pkg.packageName;
           held = builder.node(files, name, version, builds === undefined ? pkg.origin : rootedAt(pkg.origin, files.origin));
           made.set(pkg, held);
-          builder.wire(held, wiredDependencies(pkg), pkg.provided, pkg.usedFor);
+          builder.wire(held, wiredDependencies(pkg));
         }
         return held;
       };
@@ -892,10 +919,10 @@ function materializeGraph(
         return pkg.dependencies.flatMap((dep): Array<Dependency<PackageFileSet>> => {
           const bound = dep.package;
           if (bound === undefined || failed.has(bound)) {
-            return [{ reference: dep.reference }];
+            return [unbound(dep)];
           }
           if (plain(bound) === undefined) {
-            return [{ reference: dep.reference, package: withFiles(bound) }];
+            return [boundTo(dep, withFiles(bound))];
           }
           /* What a package that is no target's node requires must be a
            * package, as must what a target requires by a reference to a
@@ -904,8 +931,8 @@ function materializeGraph(
           if (builds === undefined) {
             throw new TargetNotPackageError(pkg, bound);
           }
-          if (dep.reference.requiresPackage === true) {
-            throw new TargetNotPackageError(dep.reference as RepositoryRef, bound);
+          if (dep.reference instanceof ResolvableRef) {
+            throw new TargetNotPackageError(dep.reference, bound);
           }
           return [];
         });
@@ -926,3 +953,24 @@ function materializeGraph(
  * (https://build-server-protocol.github.io/docs/specification#buildtarget).
  */
 export class DescribedPackage extends PackageFileSet {}
+
+/**
+ * A projection pending over a package of a collection, while the collection is
+ * resolved: what a {@link FileSetRef} over a package is until the package has
+ * its files.
+ */
+export class ProjectedPackage {
+  constructor(
+    public readonly base: Package,
+    public readonly projections: ReadonlyArray<IProjection>,
+    public readonly miss?: Miss
+  ) {}
+}
+
+/**
+ * A collection's source, resolved. It is as {@link Materialized}, except that
+ * a package may be a {@link ResolvedNode} (resolved and wired, its files not
+ * yet had) or a {@link ProjectedPackage}; and a target whose files alone a
+ * list extracts is still its {@link TargetRef}, not built.
+ */
+export type Resolved = Materialized | ResolvedNode | ProjectedPackage | TargetRef;

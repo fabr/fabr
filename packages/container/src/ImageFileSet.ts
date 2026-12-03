@@ -30,10 +30,8 @@ import {
   MetadataMap,
   PackageFileSet,
   parseJson,
-  Provided,
   SymlinkFile,
   toJsonObject,
-  UsedFor,
 } from "@fabr-build/core";
 import { ILayerEntry, ILayerIndex } from "./LayerIndex";
 import { IImageConfig, toImageConfig, toLayerIndex } from "./OciProtocol";
@@ -87,18 +85,23 @@ export class ImageFileSet extends PackageFileSet {
     version?: string,
     dependencies?: ReadonlyArray<Dependency<PackageFileSet>>,
     origin?: IProvenanceStep,
-    provided?: ReadonlyMap<string, Provided>,
     metadata?: MetadataMap,
-    usedFor?: ReadonlyMap<string, UsedFor>,
     image?: { readonly config: IImageConfig; readonly layers: readonly ILayerRecord[] }
   ) {
-    super(files, packageName, version, dependencies, origin, provided, metadata, usedFor);
+    super(files, packageName, version, dependencies, origin, metadata);
     const from = image ?? (files instanceof ImageFileSet ? files : undefined);
     if (from === undefined) {
       throw new FabrError(`'${packageName}' is made as an image from files that are no image`);
     }
     this.config = from.config;
     this.layers = from.layers;
+  }
+
+  /** @return a plain package with `files` in place of the image's, named and
+   * required as the image is: files changed are no longer what its layers
+   * hold, so they make no image. */
+  public override withContent(files: FileSet): PackageFileSet {
+    return new PackageFileSet(files, this.packageName, this.version, this.dependencies, this.origin, this.metadata);
   }
 
   /** Make the image named `packageName` whose config is `config` and whose layers, lowest first, are `layers`. */
@@ -109,7 +112,7 @@ export class ImageFileSet extends PackageFileSet {
     version?: string,
     origin?: IProvenanceStep
   ): ImageFileSet {
-    return new ImageFileSet(filesystemOf(layers), packageName, version, [], origin, undefined, undefined, undefined, {
+    return new ImageFileSet(filesystemOf(layers), packageName, version, [], origin, undefined, {
       config,
       layers,
     });

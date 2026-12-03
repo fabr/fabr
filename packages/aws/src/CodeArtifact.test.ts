@@ -26,9 +26,10 @@ import {
   Name,
   NamespaceRef,
   parseName,
-  PartialRepositoryRef,
+  IncompleteRef,
   SecureString,
   TargetContext,
+  holdsNodes,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { codeArtifactToken, endpointUrl, formatCredential, tokenRequest, toCodeArtifactToken } from "./CodeArtifact";
@@ -48,7 +49,7 @@ function stubRef(
   return { name, repositoryName, withRepositoryName: (written: string) => stubRef(name, written) };
 }
 const STUB = {
-  getRepositoryRef: (name: Name) => stubRef(name.toUnmaskedString()),
+  lookup: (name: Name) => stubRef(name.toUnmaskedString()),
   getRepositoryPublishRef: (name: Name) => stubRef(name.toUnmaskedString()),
 };
 
@@ -64,21 +65,13 @@ function makingContext(
       made.push({ type, name: member.name, url: member.url?.toUnmaskedString(), credential: member.credential });
       return Computable.resolve(STUB);
     },
+    ...holdsNodes(),
   } as unknown as TargetContext;
 }
 
-/** Vend the reference `name`, written after `separator`, makes in `source`, following a namespace's members as looking it up does. */
+/** Look `name`, written after `separator`, up in `source`, a {@link NamespaceRef}. */
 function refIn(source: unknown, name: Name, separator: ":" | "/"): Computable<unknown> {
-  if (source instanceof NamespaceRef) {
-    const literal = name.getLiteralPrefix();
-    const end = literal.search(/[:/]/);
-    const first = end === -1 ? literal : literal.substring(0, end);
-    return source
-      .get(first, separator)
-      .then(member => (end === -1 ? member : refIn(member, name.substring(end + 1), literal[end] as ":" | "/")));
-  }
-  const ref = (source as PartialRepositoryRef).getRepositoryRef(name, separator);
-  return Computable.resolve(ref);
+  return (source as NamespaceRef).lookup(name, separator);
 }
 
 /** Vend the reference `name`, written after `@aws:`, makes in `account`, as looking it up does. */
@@ -209,7 +202,7 @@ describe("an account's CodeArtifact repositories", () => {
       accountId: "123456789012",
       repositoryTypes: TYPES,
     });
-    const npm = (await refOf(account, "codeartifact:acme:shared:npm")) as PartialRepositoryRef;
+    const npm = (await refOf(account, "codeartifact:acme:shared:npm")) as IncompleteRef;
     await refOf(account, "codeartifact:acme:shared:npm:lodash:4.17.21");
     await refOf(account, "codeartifact:acme:shared:maven:org.slf4j:slf4j-api:2.0.13");
     expect(made.map(({ type, name, url }) => ({ type, name, url }))).to.deep.equal([

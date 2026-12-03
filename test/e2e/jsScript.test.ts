@@ -328,6 +328,19 @@ describe("e2e: fabr run a package's bin", () => {
     expect(result.stdout).to.equal("tool:a,b");
   });
 
+  it("runs a package made from its files via the bin its package.json declares", () => {
+    const result = runFabr(
+      {
+        "PROJECT.fabr": "plugin @fabr-build/js;\n\nnpm_package vendored { srcs = vendor:**; }\n",
+        "vendor/package.json": JSON.stringify({ name: "vendored", version: "1.0.0", bin: { greet: "cli.js" } }),
+        "vendor/cli.js": 'process.stdout.write("greet:" + process.argv.slice(2).join(","));\n',
+      },
+      ["run", "vendored", "x"]
+    );
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout).to.equal("greet:x");
+  });
+
   it("errors clearly when a package declares no bin", () => {
     const result = runFabr(
       {

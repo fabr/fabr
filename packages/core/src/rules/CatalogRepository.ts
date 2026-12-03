@@ -20,33 +20,41 @@
 import type { SecureString } from "../core/SecureString";
 import { Computable } from "../core/Computable";
 import { FileSet } from "../core/FileSet";
-import { contentOf, isPackage, Package, UsedFor } from "../core/PackageFileSet";
-import { TargetRef } from "../core/TargetRef";
-import { RepositoryCollection, Repository, RepositoryPublishRef, RepositoryRef, SourceRef } from "../core/Repository";
-import { ResolvedCollection, ResolvedMember } from "../resolver/Types";
-import { FileSetRef } from "../core/FileSetRef";
-import { Requirement } from "../resolver/Types";
+import {
+  Dependency,
+  dependencyName,
+  isPackage,
+  Package,
+  PackageFileSet,
+  ResolvedNode,
+  UsedFor,
+  isBuild,
+} from "../core/PackageFileSet";
+import { TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
+import { Namespace, SourceRef } from "../core/Namespace";
+import { ResolvableRef } from "../core/ResolvableRef";
+import { ResolvedCollection } from "../resolver/Types";
 import { describeProvenance } from "../core/Provenance";
 import { FabrError, RequirementResolutionError } from "../core/Errors";
 import type { Credential } from "../core/Credential";
-import { isIncompleteRef } from "../core/NamespaceRef";
 import { Name } from "../core/Name";
 import { compareText } from "../support/Functional";
-import type { Reference } from "../core/Reference";
-import type { PartialRepositoryRef } from "../core/PartialRepositoryRef";
-import { usedForOf } from "../context/CollectionPoint";
+import { Reference } from "../core/Reference";
 import { ResolutionSpec, ResolvedRequirements, TargetContext } from "../context/index";
-import { BUILD_OVERRIDE } from "../model/Constraints";
-import { declaredRequirement, knownAs } from "../resolver/PackageResolver";
+import { BUILD_OVERRIDE, isFilesOperation } from "../model/Constraints";
+import { pinnedAlone, readForFiles } from "../context/CollectionPoint";
+import { resolveSelection } from "../resolver/PackageResolver";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 
 /**
- * A catalog entry: the reference written in `deps`, or the package node of a
- * target written there, unbuilt. A consumer that names the entry takes it from
- * the catalog's resolution, its requirements bound as that resolution bound
- * them.
+ * A catalog entry: the reference written in `deps`, and the package it
+ * resolved to in the catalog's collection, its requirements bound as that
+ * collection bound them (a build unbuilt).
  */
-type CatalogEntry = RepositoryRef | Package;
+interface CatalogEntry {
+  readonly reference: Reference;
+  readonly source: Package;
+}
 
 /** The catalog's entries, by the name each is addressed as, and the collection
  * they were resolved in. */
@@ -64,47 +72,62 @@ interface ResolvedCatalog {
  *
  * Each entry is addressed by its package name, or the name a written rename
  * gives it (`@npm:typescript:6.0.0-beta -> typescript-6`), so two versions of
- * one package may be entries under two names. A reference `@cat:pkg` names an
- * entry; the catalog fetches and builds nothing, and the consumer's collection
- * point takes the entry's node, with the catalog's selections, into its own
- * graph.
+ * one package may be entries under two names. A reference `@cat:pkg` is a
+ * target of the catalog: the entry as the catalog resolved it, one node for
+ * both of a consumer's collections, its requirements bound as the catalog
+ * bound them (under `files`, the entry read alone at the catalog's version;
+ * under `run`, the target the entry names, see {@link memberTarget}). The
+ * catalog fetches and builds nothing of its own.
  */
-export class CatalogRepository implements Repository, RepositoryCollection {
+export class CatalogRepository implements Namespace, TargetSource {
   constructor(
-    private readonly catalogName: string,
-    /* The operation of the configuration this instance was made in. */
-    private readonly operation: string,
+    /** The catalog declaration's context, in the configuration this instance was made in. */
+    private readonly context: TargetContext,
     /* The entries as each of a consumer's collections resolved them. */
     private readonly sides: ReadonlyMap<UsedFor, ResolvedCatalog>
   ) {}
 
-  /** Get the entries as the collection `side` resolved them. */
-  private resolved(side: UsedFor = "build"): Computable<ResolvedCatalog> {
-    return Computable.resolve(this.sides.get(side)!);
+  private get catalogName(): string {
+    return this.context.name;
+  }
+
+  /** Make the reference to the member `address`: under `run`, to the
+   * target the member is, named `<catalog>:<address>` in this configuration
+   * (see {@link memberTarget}); else to the member, a target of the catalog. */
+  private memberRef(address: string): TargetRef {
+    return this.context.operation === "run"
+      ? this.context.getTargetRef(`${this.catalogName}:${address}`, () => this.memberTarget(address))
+      : new TargetRef(this, address);
   }
 
   /**
-   * Look up the member `reference` names, in the catalog's resolution for a
-   * consumer's collection resolved for `operation`. The result carries this
-   * instance's operation, which says what the member is answered as (a
-   * package, its files, or a program). Rejects as {@link entryFor} throws.
+   * Get the target the member `address` is under `run`: its entry looked up
+   * in this configuration (a version's target, a target of the project, a
+   * repository's own target), which the configuration resolves under the
+   * member's name, so its requirement on itself under `build` is the member
+   * as the catalog bound it. Rejects where the entry names no one target
+   * here.
    */
-  public member(reference: RepositoryRef, operation: string): Computable<ResolvedMember> {
-    return this.resolved(usedForOf(operation)).then((catalog): ResolvedMember => ({
-      collection: catalog.collection,
-      entry: this.entryFor(reference, catalog),
-      operation: this.operation,
-    }));
+  private memberTarget(address: string): Computable<TargetRef> {
+    return Computable.resolve(address)
+      .then(name => this.context.lookupReference(this.entryFor(name, this.sides.get("build")!).reference))
+      .then(sources => {
+        const [target] = sources;
+        if (sources.length !== 1 || !(target instanceof TargetRef)) {
+          throw new FabrError(`'${this.catalogName}:${address}' is no program`);
+        }
+        return target;
+      });
   }
 
-  /** Look up the entry `reference` names. Throws a RequirementResolutionError,
-   *  naming the reference and listing the entries, where there is none. */
-  private entryFor(reference: RepositoryRef, { entries }: ResolvedCatalog): CatalogEntry {
-    const name = reference.name;
+  /** Look up the entry the target `name` names. Throws a
+   *  RequirementResolutionError, naming the reference and listing the
+   *  entries, where there is none. */
+  private entryFor(name: string, { entries }: ResolvedCatalog): CatalogEntry {
     const entry = entries.get(name);
     if (!entry) {
       throw new RequirementResolutionError(
-        [reference],
+        [new TargetRef(this, name)],
         new FabrError(`Catalog ${this.catalogName} has no member '${name}'`).withHelp(
           entries.size > 0 ? `it pins: ${[...entries.keys()].sort().join(", ")}` : "the catalog pins nothing"
         )
@@ -114,68 +137,119 @@ export class CatalogRepository implements Repository, RepositoryCollection {
   }
 
   /**
-   * Get the requirement the member `ref` names was written with in `deps`, for
-   * a manifest, not the version the catalog selected: for a registry
-   * reference, what it states (`@npm:pkg:1.2.3`); for a target, as
-   * {@link declaredRequirement} reads it. The member's address is set as the
-   * requirement's `renameTo` where it differs from the package's name
-   * (`@dep:typescript-6` is imported as `typescript-6`); a rename written on
-   * `ref` itself is the caller's to apply over it.
-   * @return the requirement, or undefined where `ref` names no member.
-   */
-  public declaredRequirement(ref: RepositoryRef): Computable<Requirement | undefined> {
-    const name = ref.name;
-    return this.resolved().then(({ entries }) => {
-      const entry = entries.get(name);
-      return entry === undefined
-        ? Computable.resolve(undefined)
-        : declaredRequirement(entry).then(requirement => (requirement === undefined ? undefined : knownAs(requirement, name)));
-    });
-  }
-
-  /**
-   * Vend the reference to a member. The member's address is the literal up to
+   * Look up a member ({@link memberRef}). The member's address is the literal up to
    * the first `:`, so a `/` in a scoped name (`@types/node`) is part of it; a
    * `:tail` after it projects into the member. A `?` or `!` ending the address
    * is the reference's marker; after a projection it is part of the pattern.
    */
-  public getRepositoryRef(name: Name): RepositoryRef {
+  public lookup(name: Name): TargetRef {
     /* A projection: any `?` or `!` is the pattern's. */
     const lit = name.getLiteralPrefix();
     const colon = lit.indexOf(":");
     if (colon !== -1) {
-      return new RepositoryRef(this, { name: lit.substring(0, colon), versionConstraint: undefined }).find(name.substring(colon + 1));
+      return this.memberRef(lit.substring(0, colon)).find(name.substring(colon + 1));
     }
     const override = name.getMarker();
     const member = name.withoutMarker();
-    return new RepositoryRef(this, {
-      name: member.toBaseString(),
-      versionConstraint: undefined,
-      renameTo: member.getRenameTo()?.toUnmaskedString(),
-      ...(override === undefined ? {} : { override }),
-    });
+    const renameTo = member.getRenameTo()?.toUnmaskedString();
+    const ref = this.memberRef(member.toBaseString());
+    const renamed = renameTo === undefined ? ref : ref.withRenameTo(renameTo);
+    return override === undefined ? renamed : renamed.marked(override);
   }
 
   /** List the catalog's members by address, in code-unit order, fetching and
    *  building nothing. Rejects for any namespace but the whole catalog. */
-  public children({ name: namespace }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(namespace: string): Computable<Map<string, Reference>> {
     if (namespace !== "") {
       return Computable.reject(new FabrError(`Catalog ${this.catalogName} has no namespace '${namespace}'`));
     }
-    return this.resolved().then(
-      ({ entries }) =>
-        new Map(
-          [...entries.keys()]
-            .sort(compareText)
-            .map((name): [string, Reference] => [name, new RepositoryRef(this, { name, versionConstraint: undefined })])
-        )
+    return Computable.resolve(
+      new Map(
+        [...this.sides.get("build")!.entries.keys()].sort(compareText).map((name): [string, Reference] => [name, this.memberRef(name)])
+      )
     );
   }
 
-  /** Throw: a catalog is no publish destination. */
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
-    throw new FabrError(`a catalog is not a publish destination (cannot sync to '${name.toDisplayString()}')`);
+  /**
+   * Get the node of the member the target `name` names, under this
+   * instance's operation: under `files` (and `doc`, `sources`), the member
+   * read alone at the catalog's version; under any other, the member as the
+   * catalog bound it, for both of a consumer's collections. Made once per
+   * name. Rejects where it names no member.
+   */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.context.resolvedTarget(`${this.catalogName}:${name}`, () => this.memberNode(name));
   }
+
+  /** Make the node of the member the target `name` names (see {@link resolvedTarget}). */
+  private memberNode(name: string): Computable<ResolvedNode> {
+    const build = this.sides.get("build")!;
+    const entry = this.entryFor(name, build);
+    const operation = this.context.operation;
+    if (isFilesOperation(operation)) {
+      const { reference } = entry;
+      /* Read alone at the catalog's version, as the reader that chose it
+       * resolves it in this configuration (what it publishes for `doc` or
+       * `sources`). */
+      return reference instanceof ResolvableRef
+        ? pinnedAlone(build.collection, reference).then(alone => this.resolvedHere(reference, alone))
+        : Computable.resolve(asNode(readForFiles(entry.source)));
+    }
+    const run = this.entryFor(name, this.sides.get("run")!);
+    return Computable.resolve(bothUsages(asNode(entry.source), asNode(run.source)));
+  }
+
+  /** Resolve `alone`, the version chosen for `reference`, as `reference`'s
+   * repository, looked up again in this configuration, resolves it. Throws
+   * where the reference names no one reader here. */
+  private resolvedHere(reference: ResolvableRef, alone: ResolvedNode): Computable<ResolvedNode> {
+    return this.context.lookupReference(reference).then(sources => {
+      const [here, ...rest] = sources;
+      if (!(here instanceof ResolvableRef) || rest.length > 0) {
+        throw new FabrError(`internal: ${this.catalogName}'s entry '${reference.toString()}' names no one reader here`);
+      }
+      return resolveSelection(here.source, alone);
+    });
+  }
+}
+
+/** @return `pkg` as a node: itself, or a package in hand as a node holding it. */
+function asNode(pkg: Package | FileSet): ResolvedNode {
+  if (pkg instanceof ResolvedNode) {
+    return pkg;
+  }
+  const content = {
+    key: pkg instanceof PackageFileSet ? pkg.toManifestHash() : `files ${pkg.toManifestHash()}`,
+    files: () => Computable.resolve(pkg),
+  };
+  return pkg instanceof PackageFileSet
+    ? new ResolvedNode(content, pkg.packageName, pkg.version, pkg.dependencies, pkg.origin)
+    : new ResolvedNode({ ...content, plain: true }, "", undefined, [], pkg.origin);
+}
+
+/**
+ * @return one node for the member `build` and `run` are as a consumer's two
+ * collections resolved it: `build` itself where they bind every requirement
+ * alike, else `build` with each requirement the two bind differently marked
+ * for its own collection alone.
+ */
+function bothUsages(build: ResolvedNode, run: ResolvedNode): ResolvedNode {
+  if (build === run) {
+    return build;
+  }
+  /* An edge both sides bind alike is shared; any other is marked for its own side. */
+  const alike = (dep: Dependency, other: ReadonlyArray<Dependency>): boolean =>
+    dep.usage === undefined &&
+    other.some(them => them.usage === undefined && dependencyName(them) === dependencyName(dep) && them.package === dep.package);
+  const dependencies = [
+    ...build.dependencies.map((dep): Dependency => (alike(dep, run.dependencies) ? dep : { ...dep, usage: dep.usage ?? "build" })),
+    ...run.dependencies
+      .filter(dep => dep.usage !== "build" && !alike(dep, build.dependencies))
+      .map((dep): Dependency => ({ ...dep, usage: "run" })),
+  ];
+  return dependencies.every((dep, index) => dep === build.dependencies[index]) && dependencies.length === build.dependencies.length
+    ? build
+    : build.copy({ dependencies });
 }
 
 /** The catalog's requirement each of a consumer's collections is answered from, by collection. */
@@ -202,39 +276,32 @@ function catalogRequirements(context: TargetContext): ResolutionSpec {
  * package, a reference to another catalog's member, and one naming no package
  * (a fetch table).
  */
-function checkEntries(context: TargetContext, sources: ReadonlyArray<SourceRef>): void {
+function checkEntries(context: TargetContext, sources: ReadonlyArray<SourceRef | Unbuilt>): void {
   /* An entry projecting into a package (`@npm:pkg:1.0.0:lib/*`,
    * `mylib:build/*`) would be plain files, not a package. */
-  const projectsInto = (what: string): Error =>
-    new FabrError(`Catalog entry ${what} projects into a package`).withHelp(
-      "a catalog pins whole packages — project at the point of use instead (`@catalog:pkg:path`)"
-    );
   const projected = sources.find(
-    (source): source is RepositoryRef | TargetRef =>
-      (source instanceof RepositoryRef || source instanceof TargetRef) && source.projections.length > 0
+    (source): source is ResolvableRef | TargetRef =>
+      (source instanceof ResolvableRef || source instanceof TargetRef) && source.projections.length > 0
   );
   if (projected) {
-    throw projectsInto(`'${projected.toString()}'`);
+    throw new FabrError(`Catalog entry '${projected.toString()}' projects into a package`).withHelp(
+      "a catalog pins whole packages — project at the point of use instead (`@catalog:pkg:path`)"
+    );
   }
-  const pendingLocal = sources.find((source): source is FileSetRef => source instanceof FileSetRef);
-  if (pendingLocal) {
-    throw projectsInto(isPackage(pendingLocal.source) ? `'${pendingLocal.source.packageName}'` : "of a local target");
-  }
-  const references = sources.filter((source): source is RepositoryRef => source instanceof RepositoryRef);
-  const member = references.find(reference => reference.source instanceof CatalogRepository);
+  const member = sources.find(
+    (source): source is TargetRef => source instanceof TargetRef && source.source instanceof CatalogRepository
+  );
   if (member) {
     throw new RequirementResolutionError(
-      references.filter(reference => reference.source === member.source),
+      [member],
       new FabrError(`Catalog entry '${member.toString()}' is a member of another catalog`).withHelp(
         "a catalog cannot pin another catalog's members — pin the package directly here, or reference the other catalog's member at the point of use"
       )
     );
   }
-  /* Anything neither a requirement, a target nor a package (a fetch table)
-   * names no package. */
-  const inert = sources.find(
-    source => !(source instanceof RepositoryRef) && !(source instanceof TargetRef) && !isIncompleteRef(source) && !isPackage(source)
-  );
+  /* Anything neither a reference nor a package (a fetch table) names no
+   * package. */
+  const inert = sources.find(source => !(source instanceof Reference) && !isPackage(source));
   if (inert) {
     throw new FabrError(`Catalog ${context.name} has an entry that names no packages`).withHelp(
       "each entry must name specific packages — an external requirement (`@npm:pkg:1.2.3`) or a built package target; a bare repository reference pins nothing"
@@ -245,25 +312,24 @@ function checkEntries(context: TargetContext, sources: ReadonlyArray<SourceRef>)
 /**
  * Key the entries of the catalog's requirement `requirement`, resolved, by the
  * name each is addressed as: its package name, or the alias a written rename
- * gives it. An entry is the reference written, or for a package built in the
- * project, the package as the collection holds it, unbuilt. An alternate
- * (`?`) is no entry, and one build written twice is one entry. Throws for an
- * entry that resolved to something other than a package, and for a
- * repository's package with no version (a registry's always has one).
+ * gives it. Each entry is the reference written and the package the
+ * collection resolved it to, a build unbuilt. An alternate (`?`) is no entry,
+ * and one build written twice is one entry. Throws for an entry that resolved
+ * to something other than a package or for no reference, and for a package
+ * not built in the project that has no version.
  */
 function catalogOf(catalogName: string, requirements: ResolvedRequirements, requirement: string): ResolvedCatalog {
   const collection = requirements.collectionOf(requirement);
-  const references = requirements.references.get(requirement) ?? [];
   const entries = new Map<string, CatalogEntry>();
-  (requirements.sources.get(requirement) ?? []).forEach((source, at) => {
-    const reference = references[at];
-    if (!isPackage(source)) {
+  (requirements.entries.get(requirement) ?? []).forEach(({ source, reference }) => {
+    if (!isPackage(source) || reference === undefined) {
       const from = source instanceof FileSet ? describeProvenance(source.origin) : undefined;
       throw new FabrError(`Catalog ${catalogName} has an entry with no name to address it by${from ? ` (${from})` : ""}`).withHelp(
         "a catalog entry is a package requirement (`@npm:pkg:1.2.3`) or a target, addressed by its name"
       );
     }
-    if (reference instanceof RepositoryRef && source.version === undefined) {
+    const built = isBuild(source);
+    if (!built && source.version === undefined) {
       throw new RequirementResolutionError(
         [reference],
         new FabrError(`Catalog entry '${reference.toString()}' is a package with no version`).withHelp(
@@ -271,10 +337,7 @@ function catalogOf(catalogName: string, requirements: ResolvedRequirements, requ
         )
       );
     }
-    entries.set(
-      source.packageName,
-      reference instanceof RepositoryRef ? reference : (collection.locals.get(contentOf(source).key) ?? source)
-    );
+    entries.set(source.packageName, { reference, source });
   });
   return { entries, collection };
 }
@@ -285,12 +348,11 @@ function createCatalog(
   _url: SecureString | undefined,
   _credential: Credential | undefined,
   requirements: ResolvedRequirements
-): Computable<Repository> {
+): Computable<Namespace> {
   return Computable.resolve(undefined).then(
     () =>
       new CatalogRepository(
-        context.name,
-        context.operation,
+        context,
         new Map([...SIDE_REQUIREMENTS].map(([side, requirement]) => [side, catalogOf(context.name, requirements, requirement)]))
       )
   );

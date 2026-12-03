@@ -18,27 +18,36 @@
  */
 
 import { expect } from "chai";
-import { FabrError, PartialRepositoryRef, parseName, RefSource, Repository, RepositoryRef, vendPackageRef } from "@fabr-build/core";
+import { FabrError, IncompleteRef, parseName, RefSource, Namespace, ResolvableRef, vendPackageRef } from "@fabr-build/core";
 import { MAVEN_FORMAT, mavenVariantOf, splitMavenName } from "./MavenProtocol";
 
-const vend = (written: string): RepositoryRef | PartialRepositoryRef =>
-  vendPackageRef({} as RefSource & Repository, MAVEN_FORMAT, parseName(written));
+const vend = (written: string): ResolvableRef | IncompleteRef =>
+  vendPackageRef({} as RefSource & Namespace, MAVEN_FORMAT, parseName(written));
 
-function refOf(written: string): RepositoryRef {
+function refOf(written: string): ResolvableRef {
   const ref = vend(written);
-  if (!(ref instanceof RepositoryRef)) {
+  if (!(ref instanceof ResolvableRef)) {
     throw new Error(`'${written}' names a namespace`);
   }
   return ref;
 }
 
-const projectionsOf = (ref: RepositoryRef): string[][] => ref.projections.map(p => [p.pattern.toBaseString(), p.prefix]);
+const projectionsOf = (ref: ResolvableRef): string[][] => ref.projections.map(p => [p.pattern.toBaseString(), p.prefix]);
 
 describe("MAVEN_FORMAT", () => {
   it("names a package by its purl, the group and artifact as its namespace and name", () => {
     expect(MAVEN_FORMAT.purl!("com.fasterxml.jackson.core/jackson-databind", "2.9.10")).to.equal(
       "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.9.10"
     );
+  });
+
+  it("names a variant by its purl's qualifiers, leaving out the default jar type", () => {
+    const purl = (variant: string): string => MAVEN_FORMAT.purl!("com.example/app", "1.0.0", variant);
+    expect([purl("sources"), purl("natives@zip"), purl("@pom")]).to.deep.equal([
+      "pkg:maven/com.example/app@1.0.0?classifier=sources",
+      "pkg:maven/com.example/app@1.0.0?classifier=natives&type=zip",
+      "pkg:maven/com.example/app@1.0.0?type=pom",
+    ]);
   });
 
   it("reads a coordinate written with a slash or with colons as one reference", () => {
@@ -72,7 +81,7 @@ describe("MAVEN_FORMAT", () => {
       expect(ref.toString()).to.equal("io.netty/netty-transport-native-epoll/linux-x86_64:4.1.110.Final");
       expect(ref.localName).to.equal("io.netty/netty-transport-native-epoll/linux-x86_64");
     }
-    const versionless = vend("io.netty:netty-transport-native-epoll/linux-x86_64") as RepositoryRef;
+    const versionless = vend("io.netty:netty-transport-native-epoll/linux-x86_64") as ResolvableRef;
     expect([versionless.name, versionless.variant, versionless.versionConstraint]).to.deep.equal([
       "io.netty/netty-transport-native-epoll",
       "linux-x86_64",
@@ -108,13 +117,13 @@ describe("MAVEN_FORMAT", () => {
   it("reads a package with no version as a requirement, for a BOM to give its version, and a group as a namespace", () => {
     for (const written of ["org.slf4j/slf4j-api", "org.slf4j:slf4j-api"]) {
       const ref = vend(written);
-      expect(ref).to.be.instanceOf(RepositoryRef);
-      expect([(ref as RepositoryRef).name, (ref as RepositoryRef).versionConstraint]).to.deep.equal([
+      expect(ref).to.be.instanceOf(ResolvableRef);
+      expect([(ref as ResolvableRef).name, (ref as ResolvableRef).versionConstraint]).to.deep.equal([
         "org.slf4j/slf4j-api",
         undefined,
       ]);
     }
-    expect(vend("org.slf4j")).to.be.instanceOf(PartialRepositoryRef);
+    expect(vend("org.slf4j")).to.be.instanceOf(IncompleteRef);
     expect(() =>
       MAVEN_FORMAT.validateRequirement({ name: "org.slf4j/slf4j-api", versionConstraint: undefined, override: "force" })
     ).to.throw(/states no version/);

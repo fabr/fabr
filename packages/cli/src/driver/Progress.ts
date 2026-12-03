@@ -431,7 +431,7 @@ export function describe(task: TaskDescription): string {
 
 /**
  * @return true if the task is incidental, otherwise false: a fetch whose
- * `role` is `index` (a registry index read). An incidental task is summarised
+ * `role` is `index` (a read of a repository's index). An incidental task is summarised
  * in the pane and never logged.
  */
 export function incidental(task: TaskDescription): task is IFetchTask {

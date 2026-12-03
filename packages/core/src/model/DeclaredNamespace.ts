@@ -38,7 +38,7 @@ export interface IPropertyEntry {
  * {@link IPropertyEntry} collecting every declaration of one property. */
 export type NamespaceEntry = NamespaceNode | ITargetDecl | IPropertyEntry;
 
-/** What one namespace holds: {@link NamespaceBuilder} adds to it, and a {@link Namespace} reads it. */
+/** What one namespace holds: {@link NamespaceBuilder} adds to it, and a {@link DeclaredNamespace} reads it. */
 export interface NamespaceNode {
   self?: INamedDecl;
   /** The property of this namespace's own name, which answers names nothing
@@ -54,7 +54,7 @@ export interface NamespaceNode {
    *  holds the name. */
   defaultTargets: Map<string, ITargetDecl>;
   /** The namespace reading this node, made the first time one is asked for. */
-  view?: Namespace;
+  view?: DeclaredNamespace;
 }
 
 /** Make a node holding nothing, for the namespace `self` declares, if any. */
@@ -67,8 +67,8 @@ export function isNamespaceNode(entry: NamespaceEntry): entry is NamespaceNode {
   return !("kind" in entry);
 }
 
-/** What a name in a {@link Namespace} names. */
-type ContentType = Namespace | ITargetDecl | IPropertyEntry;
+/** What a name in a {@link DeclaredNamespace} names. */
+type ContentType = DeclaredNamespace | ITargetDecl | IPropertyEntry;
 
 /** The declaration a prefix of a name names, and what is left of the name. */
 export interface IPrefixMatch {
@@ -93,16 +93,18 @@ export function writtenSeparator(retainedPrefix: string): ":" | "/" {
 
 /**
  * A read-only view of one namespace's declarations: targets, properties,
- * targetdefs and sub-namespaces. It reads its node live, so it sees what is
- * added later.
+ * targetdefs and sub-namespaces. A name looked up here answers with the
+ * declaration it names, the same in every configuration (what the declaration
+ * resolves to is each configuration's). It reads its node live, so it sees
+ * what is added later.
  */
-export class Namespace {
+export class DeclaredNamespace {
   /** Make the namespace reading `node`; use {@link of}, which keeps one per node. */
   constructor(private readonly node: NamespaceNode) {}
 
   /** @return the namespace reading `node`. */
-  public static of(node: NamespaceNode): Namespace {
-    return (node.view ??= new Namespace(node));
+  public static of(node: NamespaceNode): DeclaredNamespace {
+    return (node.view ??= new DeclaredNamespace(node));
   }
 
   /** The property of this namespace's own name: it answers the namespace's
@@ -115,7 +117,7 @@ export class Namespace {
   /** @return what `key` names here: what `content` holds, else a `default` target of the name. */
   private entry(key: string): ContentType | undefined {
     const found = this.node.content.get(key) ?? this.node.defaultTargets.get(key);
-    return found !== undefined && isNamespaceNode(found) ? Namespace.of(found) : found;
+    return found !== undefined && isNamespaceNode(found) ? DeclaredNamespace.of(found) : found;
   }
 
   /** @return every name here with what it names, those `content` holds first. */
@@ -195,7 +197,7 @@ export class Namespace {
     const result: { name: string; decl: ITargetDecl }[] = [];
     for (const [key, item] of this.entries()) {
       const qualified = prefix === "" ? key : prefix + NAME_COMPONENT_SEPARATOR + key;
-      if (item instanceof Namespace) {
+      if (item instanceof DeclaredNamespace) {
         result.push(...item.getTargets(qualified));
       } else if (item.kind === DeclKind.Target) {
         result.push({ name: qualified, decl: item });
@@ -219,7 +221,7 @@ export class Namespace {
     };
     for (const [key, item] of this.entries()) {
       const qualified = prefix === "" ? key : prefix + NAME_COMPONENT_SEPARATOR + key;
-      if (item instanceof Namespace) {
+      if (item instanceof DeclaredNamespace) {
         if (item.fallback !== undefined) {
           add(qualified, item.fallback);
         }
@@ -244,7 +246,7 @@ export class Namespace {
       return undefined;
     }
     const parts = literalPrefix.split(/[:/]/);
-    let node: Namespace = this;
+    let node: DeclaredNamespace = this;
 
     const matchAt = (decl: ITargetDecl | IPropertyEntry, count: number): IPrefixMatch => {
       const matched = parts.slice(0, count).join(NAME_COMPONENT_SEPARATOR);
@@ -257,7 +259,7 @@ export class Namespace {
 
     for (let idx = 0; idx < parts.length; idx++) {
       const next = node.entry(parts[idx]);
-      if (next instanceof Namespace) {
+      if (next instanceof DeclaredNamespace) {
         node = next;
       } else if (next?.kind === DeclKind.Target || next?.kind === DeclKind.Property) {
         return matchAt(next, idx + 1);
@@ -276,15 +278,15 @@ export class Namespace {
     const parts = name.split(NAME_COMPONENT_SEPARATOR);
     const targetName = parts.pop()!; /* Array must contain at least 1 element */
     const item = this.getNamespacePrefix(parts)?.entry(targetName);
-    return item instanceof Namespace ? item.fallback : item;
+    return item instanceof DeclaredNamespace ? item.fallback : item;
   }
 
   /** @return the namespace the path `parts` names, or undefined. */
-  private getNamespacePrefix(parts: string[]): Namespace | undefined {
-    let ns: Namespace = this;
+  private getNamespacePrefix(parts: string[]): DeclaredNamespace | undefined {
+    let ns: DeclaredNamespace = this;
     for (let idx = 0; idx < parts.length; ++idx) {
       const next = ns.entry(parts[idx]);
-      if (!(next instanceof Namespace)) {
+      if (!(next instanceof DeclaredNamespace)) {
         return undefined;
       }
       ns = next;

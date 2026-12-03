@@ -137,10 +137,13 @@ export function describeTarget(
 ): Computable<IDescription> {
   const declared = context.getDeclaredContext();
   const name = declared.name;
-  return Computable.resolve(undefined).then(() => {
+  return Computable.forAll(
+    ["build", "test", "run"].map(operation => context.hasTargetRule(name, operation)),
+    (canCompile: boolean, canTest: boolean, canRun: boolean) => ({ canCompile, canTest, canRun })
+  ).then(({ canCompile, canTest, canRun }) => {
     const dependencies = new Set<string>();
-    for (const references of requirements.references.values()) {
-      for (const reference of references) {
+    for (const entries of requirements.entries.values()) {
+      for (const { reference } of entries) {
         /* A target under another operation may require its own build: a test
          * target its package's. */
         if (reference instanceof TargetRef) {
@@ -157,9 +160,9 @@ export function describeTarget(
       languageIds: options.languageIds ?? [],
       dependencies: [...dependencies].sort().map(targetIdentifier),
       capabilities: {
-        canCompile: context.hasTargetRule(name, "build"),
-        canTest: context.hasTargetRule(name, "test"),
-        canRun: context.hasTargetRule(name, "run"),
+        canCompile,
+        canTest,
+        canRun,
         canDebug: false,
       },
       ...(options.dataKind === undefined ? {} : { dataKind: options.dataKind }),

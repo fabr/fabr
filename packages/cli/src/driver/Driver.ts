@@ -55,7 +55,6 @@ import {
   ISarifLocation,
   isFileSource,
   isGlob,
-  isIncompleteRef,
   isNameValue,
   ISourceSpan,
   isPropertyDecl,
@@ -149,7 +148,7 @@ const DIAG_AUDIT_UNMATCHED_FIX = Diagnostic.Warn<{ target: string; id: string; p
   "'{target}' declares it fixes {id}, which is not an advisory affecting {pkg}"
 );
 const DIAG_AUDIT_UNATTACHED_FIX = Diagnostic.Warn<{ target: string; id: string }>(
-  "'{target}' declares it fixes {id}, but is made from no registry package for an advisory to affect"
+  "'{target}' declares it fixes {id}, but is made from no published package for an advisory to affect"
 );
 const DIAG_WATCHING = Diagnostic.Info<Record<string, never>>("Watching for changes (Ctrl-C to stop)");
 const DIAG_UNHANDLED = Diagnostic.Warn<{ message: string }>("Unhandled error: {message}");
@@ -1128,7 +1127,9 @@ function listedNames(
   return options.targets.map(name =>
     config.materialize(options.commandLine.refFor(name, site)).then((sources): Computable<Map<string, Reference> | SourceRef[]> => {
       const [only] = sources;
-      return sources.length === 1 && isIncompleteRef(only) ? only.children() : openedAll(refuseNamespaces(sources));
+      return sources.length === 1 && only instanceof Reference && only.namesNamespace()
+        ? only.children()
+        : openedAll(refuseNamespaces(sources));
     })
   );
 }
@@ -1355,7 +1356,7 @@ function stdoutStyle(): ((code: string, text: string) => string) | undefined {
 /**
  * Write the bill of materials of the names (`fabr sbom`) to stdout, as one
  * CycloneDX document (core's {@link sbom}): what `fabr deps` prints, resolved
- * and not built, with each registry package's licence and digests from its
+ * and not built, with each published package's licence and digests from its
  * metadata.
  */
 function writeSbom(model: BuildModel, options: Options, execution: ExecutionContext, site: IInvocationSite): Computable<void> {
@@ -1388,7 +1389,7 @@ function vexStatements(config: BuildContext, options: Options, site: IInvocation
 
 /**
  * Check the dependencies of each name (`fabr audit`) against the advisory
- * database `ADVISORIES_URL` names (core's {@link audit}): each registry package
+ * database `ADVISORIES_URL` names (core's {@link audit}): each published package
  * `fabr deps` shows, resolved and not built, at its exact version. Resolves a
  * {@link Takeover}, run once the evaluation has settled, which queries the
  * database, writes the report to stdout (text, or SARIF with `--format
@@ -1735,7 +1736,7 @@ function renderTargetDefHeader(def: ITargetDefDecl, operations: string[]): strin
  * lists the same.
  */
 function renderChildren(children: Map<string, Reference>): string[] {
-  return [...children].map(([name, child]) => (isIncompleteRef(child) ? `${name}/` : name));
+  return [...children].map(([name, child]) => (child.namesNamespace() ? `${name}/` : name));
 }
 
 /**

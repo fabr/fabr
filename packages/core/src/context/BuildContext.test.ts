@@ -25,24 +25,20 @@ import { Computable } from "../core/Computable";
 import { EMPTY_FILESET, FileSet, FileSource } from "../core/FileSet";
 import { MemoryFile } from "../core/MemoryFS";
 import { SecretFile } from "../core/SecretFile";
+import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import {
-  ProjectedPackage,
   PublishMember,
   PublishStatus,
-  Repository,
   PackagePublishRef,
   RepositoryPublishRef,
-  RepositoryRef,
   RepositoryWriter,
   PublishAttachment,
-  RepositoryLookup,
-  SourceRef,
-  Resolved,
-} from "../core/Repository";
-import { dependencyName, isPackage, PackageFileSet, ResolvedNode, UsedFor } from "../core/PackageFileSet";
+} from "../core/RepositoryWriter";
+import { Namespace, SourceRef } from "../core/Namespace";
+import { ResolvableRef } from "../core/ResolvableRef";
+import { dependencyName, isPackage, ownRequirements, PackageFileSet, ResolvedNode, UsedFor } from "../core/PackageFileSet";
 import { buildOperation, describeOperation, prepareOperation, resolvedName } from "../Fabr";
-import { materializeTargets, TargetRef } from "../core/TargetRef";
-import { ResolvedTarget } from "./ResolvedTarget";
+import { materializeTargets, TargetRef, TargetSource } from "../core/TargetRef";
 import { PublishableFileSet } from "../core/PublishableFileSet";
 import sync, { SyncSource } from "../rules/BuildSync";
 import files from "../rules/DefaultFilesRule";
@@ -67,6 +63,7 @@ import {
   RuleDefinition,
   RuleImplementation,
 } from "../rules/Types";
+import type { SyntheticTarget } from "./TargetContext";
 import script from "../rules/RunScript";
 import { BuildContext, InternalBuildContext } from "./BuildContext";
 import { ResolvedRequirements } from "./Collection";
@@ -86,10 +83,11 @@ import { DESCRIPTION_FILE, describeTarget, descriptionFile, toDescription } from
 import { SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { PackageFormat } from "../resolver/PackageFormat";
 import { Requirement } from "../resolver/Types";
-import { publishesNothingFor, resolveBarePackage, vendPackageRef } from "../resolver/PackageResolver";
-import { dependenciesOn, RepositoryReader } from "../core/Repository";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
-import { IncompleteRef, Namespace, NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
+import { instantiatePackage, publishesNothingFor, vendPackageRef, getTargetRef } from "../resolver/PackageResolver";
+import { dependenciesOn } from "../core/ResolvableRef";
+import { RepositoryReader } from "../core/RepositoryReader";
+import { IncompleteRef } from "../core/IncompleteRef";
+import { lookupMember, NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
 import {
   CircularDependencyError,
   DependencyFailedError,
@@ -122,7 +120,7 @@ chai.use(chaiAsPromised);
 const testLog = new LogFormatter(LogLevel.Info, console.error);
 
 /* The runtime surroundings for evaluation: one throwaway store serves every
- * test here that does not need its own. A registry's resolution is memoized
+ * test here that does not need its own. A reader's resolution is memoized
  * through it, so it is written to even where nothing is built. */
 const cacheRoot = fs.mkdtempSync(nodePath.join(os.tmpdir(), "fabr-context-test-"));
 afterAll(() => deleteTreeSync(cacheRoot));
@@ -143,7 +141,12 @@ function requirementsOf(resolved: ResolvedRequirements): Map<string, Resolved[]>
   const sections = new Map<string, Resolved[]>();
   for (const source of resolved.denoted) {
     const entries: Array<[string, ReadonlyArray<Resolved>]> =
-      source instanceof ResolvedTarget ? [...source.resolved.sources] : [["", [source]]];
+      ownRequirements(source) !== undefined
+        ? [...ownRequirements(source)!.entries].map(([name, entries]): [string, Resolved[]] => [
+            name,
+            entries.map(each => each.source),
+          ])
+        : [["", [source]]];
     entries.forEach(([name, sources]) => sections.set(name, [...(sections.get(name) ?? []), ...sources]));
   }
   return sections;
@@ -262,7 +265,7 @@ testRules.push(
       }),
   })
 );
-/* Takes the packages of the test registry's format alone in its `deps`. */
+/* Takes the packages of the test reader's format alone in its `deps`. */
 testRules.push(
   defineRule({
     type: "test_formatted",
@@ -346,19 +349,11 @@ testRules.push(
       Computable.forAll(
         [requirements.packages("dependencies"), requirements.packages("runtime"), requirements.packages("compile")],
         (dependencies, runtime, compile) =>
-          new PackageFileSet(
-            new Map([["scoped.txt", MemoryFile.from("")]]),
-            context.name,
-            undefined,
-            [...dependencies, ...runtime, ...compile],
-            undefined,
-            undefined,
-            undefined,
-            new Map([
-              ...runtime.map((dep): [string, UsedFor] => [dependencyName(dep), "run"]),
-              ...compile.map((dep): [string, UsedFor] => [dependencyName(dep), "build"]),
-            ])
-          )
+          new PackageFileSet(new Map([["scoped.txt", MemoryFile.from("")]]), context.name, undefined, [
+            ...dependencies,
+            ...runtime.map(dep => ({ ...dep, usage: "run" as const })),
+            ...compile.map(dep => ({ ...dep, usage: "build" as const })),
+          ])
       ),
   })
 );
@@ -374,7 +369,7 @@ testRules.push(
           context.getRunnableProperty("tool"),
           context
             .getFileProperty("processors", BUILD_OVERRIDE)
-            .then(sources => context.materializeSources(sources, PERMISSIVE_RESOLUTION, "run")),
+            .then(sources => context.materializeSources(sources, PERMISSIVE_RESOLUTION)),
         ],
         () => EMPTY_FILESET
       ),
@@ -418,7 +413,10 @@ registerRule("test_fail", {}, () => Computable.reject(new Error("reasons")));
  * myself, then present the result differently). The hop is a dependency edge
  * like any other, so it must carry the stack; this rule is here to hold that. */
 registerRule("test_good", { [BUILD_OPERATION]: "run" }, context =>
-  context.buildSelfWithOverrides(BUILD_OVERRIDE).then(() => EMPTY_FILESET)
+  context
+    .getFileSelf(BUILD_OVERRIDE)
+    .then(sources => materializeTargets(context, sources))
+    .then(() => EMPTY_FILESET)
 );
 /* Passes on its `base`, as an image passes on the image it is built on. */
 testRules.push(
@@ -560,29 +558,62 @@ registerRule("test_map", {}, context =>
   })
 );
 
-/* Repository double: delivers each reference as a single file, and records
- * each reference it delivered. */
-/* One entry per delivered reference, labelled with the delivering repository's
- * declared name. Every reference a collection point gathers is delivered by
- * the repository it names. */
+/* One entry per name a repository double below was asked for, labelled with
+ * the repository's declared name. */
 const batchCalls: { repo: string; name: string }[] = [];
-class TestRepo implements Repository, RepositoryLookup {
+
+/* A repository double whose every name is a target of it, named by the whole
+ * name as written (no part of it is a projection), its node made from what
+ * `answer` gives for the name the first time it is asked for: plain files, a
+ * package, or a node. */
+abstract class TestTargets implements Namespace, TargetSource {
+  private readonly nodes = new Map<string, Computable<ResolvedNode>>();
+
+  public lookup(name: Name): TargetRef | IncompleteRef {
+    const ref = new TargetRef(this, name.toBaseString());
+    const renameTo = name.getRenameTo()?.toUnmaskedString();
+    return renameTo === undefined ? ref : ref.withRenameTo(renameTo);
+  }
+
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    let node = this.nodes.get(name);
+    if (node === undefined) {
+      node = Computable.detached(() =>
+        this.answer(name).then((answer): ResolvedNode => {
+          if (answer instanceof ResolvedNode) {
+            return answer;
+          }
+          const content = { key: `test ${name}`, files: () => Computable.resolve(answer) };
+          return answer instanceof PackageFileSet
+            ? new ResolvedNode(content, answer.packageName, answer.version, answer.dependencies, answer.origin)
+            : new ResolvedNode({ ...content, plain: true }, name, undefined, [], answer.origin);
+        })
+      );
+      this.nodes.set(name, node);
+    }
+    return node;
+  }
+
+  /** Get what the target `name` is. */
+  protected abstract answer(name: string): Computable<FileSet | ResolvedNode>;
+}
+
+/* Repository double: answers each name with one file, `<name>/data.txt`, and
+ * records the name in batchCalls. */
+class TestRepo extends TestTargets {
   private readonly cache = new Map<string, FileSet>();
 
-  constructor(private readonly label: string = "repo") {}
-
-  /* No sub-package grammar: the whole name is the requirement, nothing projects. */
-  public getRepositoryRef(name: Name): RepositoryRef {
-    return RepositoryRef.written(this, name);
+  constructor(private readonly label: string = "repo") {
+    super();
   }
 
   public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
     throw new Error(`test_repo is not a publish destination ('${name.toDisplayString()}')`);
   }
 
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    batchCalls.push({ repo: this.label, name: reference.name.toString() });
-    return Computable.resolve(this.filesFor(reference.name.toString()));
+  protected answer(name: string): Computable<FileSet> {
+    batchCalls.push({ repo: this.label, name });
+    return Computable.resolve(this.filesFor(name));
   }
 
   private filesFor(name: string): FileSet {
@@ -596,33 +627,28 @@ class TestRepo implements Repository, RepositoryLookup {
 }
 registerRepositoryProvider("test_repo", context => Computable.resolve(new TestRepo(context.name)));
 
-/* Repository double whose every reference reads one secret file, `key`. */
+/* Repository double that answers every name with one secret file, `key`. */
 class TestSecretRepo extends TestRepo {
-  public override resolve(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(
-      new FileSet(new Map([["key", new SecretFile(`vault:${reference.name}`, `${reference.name}:1`, Buffer.from("hidden"))]]))
-    );
+  protected override answer(name: string): Computable<FileSet> {
+    return Computable.resolve(new FileSet(new Map([["key", new SecretFile(`vault:${name}`, `${name}:1`, Buffer.from("hidden"))]])));
   }
 }
 registerRepositoryProvider("test_secret_repo", context => Computable.resolve(new TestSecretRepo(context.name)));
 
-/* A lookup that defers its fetch: it answers each reference with the node of a
- * package named for the repository and the reference, at the version `1`, and
- * records the reference in batchCalls only when its files are fetched. */
-class TestDeferringRepo implements Repository, RepositoryLookup {
-  constructor(private readonly label: string) {}
-
-  public getRepositoryRef(name: Name): RepositoryRef {
-    return RepositoryRef.written(this, name);
+/* Repository double that defers its fetch: it answers each name with the node
+ * of a package named for the repository and the name, at the version `1`, and
+ * records the name in batchCalls only when its files are fetched. */
+class TestDeferringRepo extends TestTargets {
+  constructor(private readonly label: string) {
+    super();
   }
 
   public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
     throw new Error(`test_deferring_repo is not a publish destination ('${name.toDisplayString()}')`);
   }
 
-  /* Each answer is one file, named for the repository and the reference. */
-  public resolve(reference: RepositoryRef): Computable<ResolvedNode> {
-    const name = reference.name.toString();
+  /* Each answer is one file, named for the repository and the name. */
+  protected answer(name: string): Computable<ResolvedNode> {
     const pkg = `${this.label}/${name}`;
     const files = (): Computable<FileSet> => {
       batchCalls.push({ repo: this.label, name });
@@ -633,21 +659,22 @@ class TestDeferringRepo implements Repository, RepositoryLookup {
 }
 registerRepositoryProvider("test_deferring_repo", context => Computable.resolve(new TestDeferringRepo(context.name)));
 
-/* Delivers a runnable rather than plain files, so the launch-bound accessors
+/* Answers each name with a runnable rather than plain files, so the launch-bound accessors
  * (getRunnableProperty / getGlobalRunnable / the run verb's materialize) can be
  * driven against a repository reference — what they ask FOR is recorded in
  * batchCalls by the base class. */
 class TestToolRepo extends TestRepo {
-  public override resolve(reference: RepositoryRef): Computable<FileSet> {
-    return super.resolve(reference).then(files => RunnableFileSet.forEntry(files, [...files].map(([name]) => name)[0]));
+  protected override answer(name: string): Computable<FileSet> {
+    return super.answer(name).then(files => RunnableFileSet.forEntry(files, [...files].map(([file]) => file)[0]));
   }
 }
 registerRepositoryProvider("test_tool_repo", context => Computable.resolve(new TestToolRepo(context.name)));
 
-/* A registry, whose references resolve jointly: a written name is the package
+/* A reader, whose references resolve jointly: a written name is the package
  * at 1.0.0, or `name:version`; what each version requires is what
- * `registryRequirements` holds for `name@version`, nothing where it holds
- * nothing. A package is one file; under `run` it is delivered as a runnable. */
+ * `readerRequirements` holds for `name@version`, nothing where it holds
+ * nothing. A package is one file; under `run` a version is a `test_version`
+ * target, a program. */
 const REGISTRY_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
   ...SEMVER,
   name: "test",
@@ -669,46 +696,74 @@ const REGISTRY_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
   readContentPackage: () => {
     throw new Error("not used");
   },
-  makeRunnable: pkg =>
-    Computable.resolve(RunnableFileSet.forEntry(pkg, `${pkg.packageName}/data.txt`, [], new HostLink("node", process.execPath))),
 };
-const registryRequirements = new Map<string, Requirement[]>();
-/* Every `<pkg>@<version> <operation>` a TestRegistry was asked the requirements of. */
+const readerRequirements = new Map<string, Requirement[]>();
+/* Every `<pkg>@<version> <usage>` a TestReader was asked the requirements of. */
 const requirementsAsked: string[] = [];
-class TestRegistry implements Repository, RepositoryReader<SemverVersion, SemverConstraint> {
+class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverConstraint> {
   public readonly format = REGISTRY_FORMAT;
 
   constructor(
     public readonly identity: string,
     public readonly operation: string,
-    public readonly name: string
+    public readonly name: string,
+    /** The context of its declaration, which its versions are resolved as targets in under `run`. */
+    private readonly context?: TargetContext
   ) {}
 
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-    return vendPackageRef(this, REGISTRY_FORMAT, name);
+  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
+    return this.asTarget(vendPackageRef(this, REGISTRY_FORMAT, name));
+  }
+
+  /** @return `vended`, under `run` as the target of the version it names. */
+  protected asTarget(vended: ResolvableRef | IncompleteRef): ResolvableRef | IncompleteRef | TargetRef {
+    return this.operation === "run"
+      ? getTargetRef(vended, identity =>
+          this.context!.getTargetRef(`${this.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)))
+        )
+      : vended;
+  }
+
+  /** Get the target a version is: a `test_version` of no properties, whose `run` rule makes the program of its `data.txt`. */
+  public getTarget(name: string): SyntheticTarget {
+    return { type: "test_version", name: `${this.name}:${name}`, properties: {} };
   }
 
   public getRepositoryPublishRef(name: Name): never {
-    throw new Error(`test_registry is not a publish destination ('${name.toDisplayString()}')`);
+    throw new Error(`test_reader is not a publish destination ('${name.toDisplayString()}')`);
   }
 
-  public environmentKey(operation?: string): Computable<string> {
-    return Computable.resolve(`test-env ${operation ?? ""}`);
+  public environmentKey(usage?: string): Computable<string> {
+    return Computable.resolve(`test-env ${usage ?? ""}`);
   }
 
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    return resolveBarePackage(this, reference);
-  }
-
-  /** Answer what `registryRequirements` holds for the package under `operation` (`<pkg>@<version> <operation>`), else for any. */
-  public getRequirements(pkg: string, version: SemverVersion, operation?: string): Computable<Requirement[]> {
+  /** Answer what `readerRequirements` holds for the package for `usage`
+   * (`<pkg>@<version> <usage>`), else for any. */
+  public getRequirements(pkg: string, version: SemverVersion, usage?: string): Computable<Requirement[]> {
     const key = `${pkg}@${versionToString(version)}`;
-    requirementsAsked.push(`${key} ${operation}`);
-    return Computable.resolve(registryRequirements.get(`${key} ${operation}`) ?? registryRequirements.get(key) ?? []);
+    requirementsAsked.push(`${key} ${usage}`);
+    return Computable.resolve(readerRequirements.get(`${key} ${usage}`) ?? readerRequirements.get(key) ?? []);
   }
 
   public fetch(pkg: string, version: SemverVersion): Computable<PackageFileSet> {
     return Computable.resolve(new PackageFileSet(new Map([[`${pkg}/data.txt`, MemoryFile.from(pkg)]]), pkg, versionToString(version)));
+  }
+
+  /** Resolve a version under `doc` to one page for the version, and refuse it
+   * under `sources`; under any other operation, to itself. */
+  public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+    const { operation } = this;
+    const { packageName: pkg, version } = selection;
+    if (operation === "doc") {
+      const page = new FileSet(new Map([[`${pkg}/index.html`, MemoryFile.from(`doc of ${pkg}@${version}`)]]));
+      return Computable.resolve(
+        new ResolvedNode({ key: `doc ${selection.content.key}`, plain: true, files: () => Computable.resolve(page) }, pkg, version)
+      );
+    }
+    if (operation === "sources") {
+      return Computable.reject(publishesNothingFor(this, pkg, operation));
+    }
+    return Computable.resolve(selection);
   }
 
   /** Answer a variant with one file naming it. */
@@ -717,27 +772,32 @@ class TestRegistry implements Repository, RepositoryReader<SemverVersion, Semver
       new FileSet(new Map([[`${pkg}-${variant}.txt`, MemoryFile.from(`${pkg}@${versionToString(version)}`)]]))
     );
   }
-
-  /** Answer `doc` with one page per version, and publish nothing for any other operation. */
-  public fetchFor(pkg: string, version: SemverVersion, operation: string): Computable<FileSet> {
-    if (operation !== "doc") {
-      return Computable.reject(publishesNothingFor(this, pkg, operation));
-    }
-    return Computable.resolve(
-      new FileSet(new Map([[`${pkg}/index.html`, MemoryFile.from(`doc of ${pkg}@${versionToString(version)}`)]]))
-    );
-  }
 }
 /* A fresh identity per instance: a resolution is memoized by it through the
- * cache, and each test's model is a fresh registry. */
-let registries = 0;
+ * cache, and each test's model is a fresh reader. */
+let readers = 0;
 /* Core's catalog, under a type of its own here. */
 testRepos.push({ ...catalogRepositoryRegistration, type: "test_catalog" });
-registerRepositoryProvider("test_registry", context =>
-  Computable.resolve(new TestRegistry(`${context.name}#${++registries}`, context.operation, context.name))
+registerRepositoryProvider("test_reader", context =>
+  Computable.resolve(new TestReader(`${context.name}#${++readers}`, context.operation, context.name, context))
+);
+/* A test reader's version under `run`: the program of its `data.txt`, its closure inside it. */
+testRules.push(
+  defineRule({
+    type: "test_version",
+    properties: { [BUILD_OPERATION]: "run" },
+    requirements: context => ({
+      run: { pkg: context.getPackageSelf(BUILD_OVERRIDE) },
+      permissive: true,
+    }),
+    evaluateMaterialized: (_context, { pkg }) => {
+      const built = pkg.find((source): source is PackageFileSet => source instanceof PackageFileSet)!;
+      return RunnableFileSet.forEntry(built, `${built.packageName}/data.txt`, [], new HostLink("node", process.execPath));
+    },
+  })
 );
 
-/* A registry whose references must state a version, as npm's must: a name with
+/* A reader whose references must state a version, as npm's must: a name with
  * none is not yet a complete reference. */
 const VERSIONED_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
   ...REGISTRY_FORMAT,
@@ -756,36 +816,36 @@ const VERSIONED_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
     }
   },
 };
-class TestVersionedRegistry extends TestRegistry {
+class TestVersionedReader extends TestReader {
   public override readonly format = VERSIONED_FORMAT;
 
-  public override getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-    return vendPackageRef(this, VERSIONED_FORMAT, name);
+  public override lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
+    return this.asTarget(vendPackageRef(this, VERSIONED_FORMAT, name));
   }
 }
-registerRepositoryProvider("test_versioned_registry", context =>
-  Computable.resolve(new TestVersionedRegistry(`${context.name}#${++registries}`, context.operation, context.name))
+registerRepositoryProvider("test_versioned_reader", context =>
+  Computable.resolve(new TestVersionedReader(`${context.name}#${++readers}`, context.operation, context.name, context))
 );
-/* A registry of one identity in every configuration, as a registry's url is. */
-registerRepositoryProvider("test_url_registry", context =>
-  Computable.resolve(new TestRegistry(`url:${context.name}`, context.operation, context.name))
+/* A reader of one identity in every configuration, as npm's, named by its URL, is. */
+registerRepositoryProvider("test_url_reader", context =>
+  Computable.resolve(new TestReader(`url:${context.name}`, context.operation, context.name, context))
 );
 
 /** A repository answering every name with the package of that name, marked as
  * its answer, and a bare scope with the namespace of it — a stand-in for
  * `fabr_home`. */
-class TestNamespaceRepo implements Repository, RepositoryLookup {
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+class TestNamespaceRepo extends TestTargets {
+  public override lookup(name: Name): TargetRef | IncompleteRef {
     const literal = name.toUnmaskedString();
-    return /^@[^/:]+$/.test(literal) ? new PartialRepositoryRef(this, literal) : RepositoryRef.written(this, name);
+    return /^@[^/:]+$/.test(literal) ? new IncompleteRef(this, literal) : super.lookup(name);
   }
 
   public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
     throw new Error(`not a publish destination: ${name.toDisplayString()}`);
   }
 
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(new PackageFileSet(new Map([["from-fallback", MemoryFile.from("")]]), reference.name, "1.0.0"));
+  protected answer(name: string): Computable<FileSet> {
+    return Computable.resolve(new PackageFileSet(new Map([["from-fallback", MemoryFile.from("")]]), name, "1.0.0"));
   }
 }
 registerRepositoryProvider("test_ns_repo", () => Computable.resolve(new TestNamespaceRepo()));
@@ -869,13 +929,13 @@ registerRepositoryProvider("test_member", (context, url, credential) =>
   })
 );
 /* A namespace holding a repository of the type `memberType` as `m`, made as the namespace is made, and as `n` a namespace like this one. */
-class TestAccountRepo extends Namespace {
-  constructor(public readonly member: Computable<Repository>) {
-    super();
-  }
+class TestAccountRepo implements Namespace {
+  constructor(public readonly member: Computable<Namespace>) {}
 
-  public get(name: string): Computable<Repository | Namespace> {
-    return name === "n" ? Computable.resolve<Namespace>(new TestAccountRepo(this.member)) : this.member;
+  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
+    return lookupMember(name, written, first =>
+      first === "n" ? Computable.resolve<Namespace>(new TestAccountRepo(this.member)) : this.member
+    );
   }
 }
 const accountProvider =
@@ -1077,7 +1137,9 @@ registerRule("test_reads_global", {}, context =>
   Computable.forAll([context.getString("wait"), context.getString("mode")], (wait, mode) =>
     (wait ? Computable.from<void>(resolve => setTimeout(resolve, 5)) : Computable.resolve(undefined))
       .then((): Computable<unknown> =>
-        mode ? context.getGlobalString("MODE") : context.getGlobalFileProperty("TOOL").then(materializeTargets)
+        mode
+          ? context.getGlobalString("MODE")
+          : context.getGlobalFileProperty("TOOL").then(sources => materializeTargets(context, sources))
       )
       .then(() => EMPTY_FILESET)
   )
@@ -1216,12 +1278,12 @@ describe("BuildContext", () => {
   });
 
   it("describes a target whose versions conflict as the resolution selected them, where its build refuses them", async () => {
-    registryRequirements.set("cx-raiser@1.0.0", [{ name: "cx", versionConstraint: "^2.0.0" }]);
+    readerRequirements.set("cx-raiser@1.0.0", [{ name: "cx", versionConstraint: "^2.0.0" }]);
     try {
       const errors: string[] = [];
       const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
       const input =
-        "MODE = m;\ntargetdef test_registry { }\ntest_registry @reg { }\ntargetdef test_carrier { deps = PACKAGES; }\n" +
+        "MODE = m;\ntargetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_carrier { deps = PACKAGES; }\n" +
         "test_carrier app { deps = @reg:cx:^1.0.0 @reg:cx-raiser:^1.0.0; }\n";
       const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
       expect(errors).to.deep.equal([]);
@@ -1234,7 +1296,7 @@ describe("BuildContext", () => {
       const described = await config.describe(writtenOnCommandLine("app"));
       expect(described?.getFile(DESCRIPTION_FILE)).to.not.equal(undefined);
     } finally {
-      registryRequirements.delete("cx-raiser@1.0.0");
+      readerRequirements.delete("cx-raiser@1.0.0");
     }
   });
 
@@ -1245,7 +1307,7 @@ describe("BuildContext", () => {
       const errors: string[] = [];
       const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
       const input =
-        "MODE = m;\ntargetdef test_url_registry { }\ntest_url_registry @reg { }\n" +
+        "MODE = m;\ntargetdef test_url_reader { }\ntest_url_reader @reg { }\n" +
         "targetdef test_carrier { deps = PACKAGES; }\ntargetdef test_holds { deps = PACKAGES; }\n" +
         "test_carrier lib { deps = @reg:util:^1.0.0; }\ntest_holds app { deps = lib @reg:dep:^1.0.0; }\n";
       const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
@@ -2856,8 +2918,8 @@ describe("BuildContext", () => {
     const config = model.getConfig(Constraints.of({}), execution);
 
     const [lower] = requirementsOf(await config.resolve(writtenOnCommandLine("upper"))).get("dependencies")!;
-    expect(lower).to.be.instanceOf(ResolvedTarget);
-    const [image] = (lower as ResolvedTarget).packages;
+    expect(ownRequirements(lower)).to.not.equal(undefined);
+    const [image] = (lower as ResolvedNode).packages;
     expect(image).to.be.instanceOf(ResolvedNode);
     expect((image as ResolvedNode).packageId).to.equal("repo/one@1");
     expect(batchCalls).to.deep.equal([]);
@@ -3037,24 +3099,24 @@ describe("BuildContext", () => {
     beforeEach(() => {
       root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "fabr-split-test-"));
       splitExecution = new ExecutionContext(new BuildCache(root, testLog), testLog, EMPTY_FILESET, EMPTY_FILESET);
-      registryRequirements.clear();
-      registryRequirements.set("lib@1.0.0", [{ name: "x", versionConstraint: "^1.0.0" }]);
-      registryRequirements.set("lib@1.0.0 run", [
+      readerRequirements.clear();
+      readerRequirements.set("lib@1.0.0", [{ name: "x", versionConstraint: "^1.0.0" }]);
+      readerRequirements.set("lib@1.0.0 run", [
         { name: "x", versionConstraint: "^1.0.0" },
         { name: "y", versionConstraint: "^1.0.0" },
       ]);
       lastSplit = undefined;
     });
     afterEach(() => {
-      registryRequirements.clear();
+      readerRequirements.clear();
       deleteTreeSync(root);
     });
 
     const input =
-      "targetdef test_registry { }\n" +
+      "targetdef test_reader { }\n" +
       "targetdef test_split { deps = PACKAGES; }\n" +
       "targetdef test_split_twice { deps = PACKAGES; }\n" +
-      "test_registry @reg { }\n" +
+      "test_reader @reg { }\n" +
       "test_split app { deps = @reg:lib; }\n" +
       "targetdef test_catalog { deps = PACKAGES; }\n" +
       "test_catalog @cat { deps = @reg:lib; }\n" +
@@ -3098,7 +3160,7 @@ describe("BuildContext", () => {
       const errors: string[] = [];
       const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
       const tools =
-        "targetdef test_registry { }\ntest_registry @reg { }\n" +
+        "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_version { }\n" +
         "targetdef test_tool_user { tool = FILES; processors = PACKAGES; }\n" +
         "test_tool_user app { tool = @reg:lib:1.0.0; processors = @reg:proc:1.0.0; }\n";
       const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", tools, logger)], logger, testContributions);
@@ -3111,16 +3173,33 @@ describe("BuildContext", () => {
       ]);
     });
 
+    it("carries each requirement an instance declares for one usage to a collection of that usage alone", async () => {
+      readerRequirements.set("lib@1.0.0 undefined", [
+        { name: "x", versionConstraint: "^1.0.0" },
+        { name: "y", versionConstraint: "^1.0.0", usage: "run" },
+      ]);
+      const reader = new TestReader("reg", "build", "@reg");
+      const node = await instantiatePackage(reader, reader.lookup(Name.fromLiteral("lib:1.0.0")) as ResolvableRef);
+      expect(node.dependencies.map(dep => [dep.reference.localName, dep.usage])).to.deep.equal([
+        ["x", undefined],
+        ["y", "run"],
+      ]);
+      const [compiled] = sidedNodes([node], "build", new Map());
+      expect((compiled as ResolvedNode).dependencies.map(dep => dep.reference.localName)).to.deep.equal(["x"]);
+      const [run] = sidedNodes([node], "run", new Map());
+      expect(run).to.equal(node);
+    });
+
     it("leaves an edge for the other collection out of a node a projection pends over", () => {
-      const nodeOf = (name: string, deps: ResolvedNode[] = [], usedFor = new Map<string, UsedFor>()): ResolvedNode =>
+      const nodeOf = (name: string, deps: ResolvedNode[] = [], usage = new Map<string, UsedFor>()): ResolvedNode =>
         new ResolvedNode(
           { key: name, files: () => Computable.resolve(EMPTY_FILESET) },
           name,
           "1.0.0",
-          dependenciesOn(...deps),
-          undefined,
-          undefined,
-          usedFor
+          dependenciesOn(...deps).map(dep => {
+            const only = usage.get(dep.reference.localName);
+            return only === undefined ? dep : { ...dep, usage: only };
+          })
         );
       const lib = nodeOf("lib", [nodeOf("driver"), nodeOf("api")], new Map<string, UsedFor>([["driver", "run"]]));
       const [projected] = sidedNodes([new ProjectedPackage(lib, [])], "build", new Map());
@@ -3153,9 +3232,9 @@ describe("BuildContext", () => {
     afterEach(() => deleteTreeSync(root));
 
     const input =
-      "targetdef test_registry { }\ntargetdef test_versioned_registry { }\ntargetdef test_catalog { deps = PACKAGES; }\n" +
+      "targetdef test_reader { }\ntargetdef test_versioned_reader { }\ntargetdef test_catalog { deps = PACKAGES; }\n" +
       "targetdef test_formatted { deps = PACKAGES; }\ntargetdef test_package { }\n" +
-      "test_registry @reg { }\ntest_versioned_registry @ver { }\n" +
+      "test_reader @reg { }\ntest_versioned_reader @ver { }\n" +
       "test_catalog @cat { deps = @reg:lib; }\ntest_catalog @vcat { deps = @ver:other:1.0.0; }\n" +
       "targetdef test_made { srcs = PACKAGES; }\ntest_made madeok { srcs = @reg:y; }\ntest_made madebad { srcs = @ver:other:1.0.0; }\n" +
       "test_package built { }\n" +
@@ -3206,26 +3285,27 @@ describe("BuildContext", () => {
     let root: string;
     let runExecution: ExecutionContext;
     beforeEach(() => {
-      /* Own cache root: a registry's resolution is memoized through the cache. */
+      /* Own cache root: a reader's resolution is memoized through the cache. */
       root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "fabr-closure-test-"));
       runExecution = new ExecutionContext(new BuildCache(root, testLog), testLog, EMPTY_FILESET, EMPTY_FILESET);
-      registryRequirements.clear();
-      registryRequirements.set("tool@1.0.0", [
+      readerRequirements.clear();
+      readerRequirements.set("tool@1.0.0", [
         { name: "a", versionConstraint: "^1.0.0" },
         { name: "b", versionConstraint: "^1.0.0" },
       ]);
-      registryRequirements.set("a@1.0.0", [{ name: "x", versionConstraint: "^2.0.0" }]);
-      registryRequirements.set("b@1.0.0", [{ name: "y", versionConstraint: "1.0.0" }]);
-      registryRequirements.set("y@1.0.0", [{ name: "x", versionConstraint: "^1.0.0" }]);
+      readerRequirements.set("a@1.0.0", [{ name: "x", versionConstraint: "^2.0.0" }]);
+      readerRequirements.set("b@1.0.0", [{ name: "y", versionConstraint: "1.0.0" }]);
+      readerRequirements.set("y@1.0.0", [{ name: "x", versionConstraint: "^1.0.0" }]);
     });
     afterEach(() => deleteTreeSync(root));
 
     const input =
-      "targetdef test_registry { }\n" +
+      "targetdef test_reader { }\n" +
+      "targetdef test_version { }\n" +
       "targetdef test_good { deps = PACKAGES; }\n" +
       "targetdef test_tool { tool = PACKAGES; }\n" +
       "targetdef test_globalrunnable { }\n" +
-      "test_registry @reg { }\n" +
+      "test_reader @reg { }\n" +
       "TOOLGLOBAL = @reg:tool;\n" +
       "test_good linked { deps = @reg:tool; }\n" +
       "test_tool byproperty { tool = @reg:tool; }\n" +
@@ -3260,6 +3340,22 @@ describe("BuildContext", () => {
     it("is accepted where a rule reads it as a tool, by property or by global", async () => {
       expect(await outcome("byproperty")).to.equal("accepted");
       expect(await outcome("byglobal")).to.equal("accepted");
+    });
+
+    it("is no conflict where a repository's own target is the version a catalog selected", async () => {
+      const errors: string[] = [];
+      const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+      const text =
+        "MODE = m;\ntargetdef test_reader { }\ntargetdef test_catalog { deps = PACKAGES; }\ntargetdef test_ns_repo { }\n" +
+        "targetdef test_carrier { deps = PACKAGES; }\ntest_reader @reg { }\ntest_ns_repo @home { }\n" +
+        "test_catalog @cat { deps = @reg:a:1.0.0 @reg:x:1.0.0; }\ntest_carrier app { deps = @cat:a @home:x; }\n";
+      const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", text, logger)], logger, testContributions);
+      expect(errors).to.deep.equal([]);
+      readerRequirements.clear();
+      const [built] = await model
+        .getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), runExecution)
+        .materialize(writtenOnCommandLine("app"));
+      expect((built as PackageFileSet).packages.map(pkg => pkg.packageId).sort()).to.deep.equal(["a@1.0.0", "x@1.0.0"]);
     });
 
     it("is accepted where it is the program named to run", async () => {
@@ -4345,9 +4441,9 @@ describe("contributed-lib-relative FILES", () => {
 
 describe("an incomplete reference", () => {
   const input =
-    "targetdef test_versioned_registry { }\n" + "test_versioned_registry @reg { }\n" + "A = @reg:foo;\n" + "T = @reg:@scope;\n";
+    "targetdef test_versioned_reader { }\n" + "test_versioned_reader @reg { }\n" + "A = @reg:foo;\n" + "T = @reg:@scope;\n";
 
-  function materialize(name: string): Computable<Array<FileSource | IncompleteRef>> {
+  function materialize(name: string): Computable<Array<FileSource | IncompleteRef | NamespaceRef>> {
     const errors: string[] = [];
     const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
     const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
@@ -4436,7 +4532,7 @@ describe("a namespace's fallback property", () => {
     const { model } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\n");
     const sources = await Promise.resolve(model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@ns")));
     expect(sources).to.have.lengthOf(1);
-    expect(sources[0]).to.be.instanceOf(PartialRepositoryRef);
+    expect(sources[0]).to.be.instanceOf(IncompleteRef);
     expect(() => refuseNamespaces(sources)).to.throw("'@root:@ns' is not a complete reference, so it names no package or files");
   });
 
@@ -4887,7 +4983,10 @@ describe("inspecting a target's collection", () => {
   const runRule: RuleDefinition = {
     type: "lib",
     properties: { BUILD_OPERATION: "run" },
-    requirements: context => Computable.resolve({ build: { pkg: context.resolveSelfWithOverrides(BUILD_OVERRIDE) } }),
+    requirements: context =>
+      Computable.resolve({
+        build: { pkg: context.getPackageSelf(BUILD_OVERRIDE) },
+      }),
     evaluate: (context, requirements) =>
       requirements.materializeAll().then(({ pkg }) => {
         proceeded.push(`${context.name}[run]`);
@@ -5000,15 +5099,15 @@ describe("inspecting a target's collection", () => {
   it("resolves a global to the targets it names, each resolved to its node without being built", async () => {
     const config = configOf("lib base { }\nDEPS = base;");
     const [base] = (await config.resolve(writtenOnCommandLine("DEPS"))).denoted;
-    expect(base).to.be.instanceOf(ResolvedTarget);
-    expect((base as ResolvedTarget).packageId).to.equal("base@*");
+    expect(ownRequirements(base)).to.not.equal(undefined);
+    expect((base as ResolvedNode).packageId).to.equal("base@*");
     expect(proceeded).to.deep.equal([]);
   });
 
   it("resolves a projection into a target to the projection pending over its node", async () => {
     const [selected] = (await configOf("lib base { }").resolve(writtenOnCommandLine("base:lib/*.js"))).denoted;
     expect(selected).to.be.instanceOf(ProjectedPackage);
-    expect(((selected as ProjectedPackage).base as ResolvedTarget).packageName).to.equal("base");
+    expect(((selected as ProjectedPackage).base as ResolvedNode).packageName).to.equal("base");
   });
 });
 
@@ -5092,14 +5191,11 @@ describe("a reference to a target", () => {
     requirements: context => Computable.resolve({ build: { dependencies: context.getPackageProperty("deps") } }),
     evaluate: (context, requirements) =>
       Computable.forAll([requirements.materializeAll(), requirements.packages("dependencies")], (_collected, packages) => {
-        const provided = new Map(packages.map(edge => [dependencyName(edge), "expected" as const]));
         return new PackageFileSet(
           [["index.js", new MemoryFile(Buffer.from(context.name))]],
           context.name,
           "1.0.0",
-          packages,
-          undefined,
-          provided
+          packages.map(edge => ({ ...edge, provided: "expected" as const }))
         );
       }),
   };
@@ -5199,10 +5295,10 @@ describe("a reference to a target", () => {
     expect((built as FileSet).sourcePathPrefix).to.equal("l:");
   });
 
-  it("gives each file a registry delivers the reference that resolves to it", async () => {
+  it("gives each file a reader delivers the reference that resolves to it", async () => {
     const log = new LogFormatter(LogLevel.Info, () => undefined);
     const model = toBuildModel(
-      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_registry { }\ntest_registry @reg { }\n", log)],
+      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_reader { }\ntest_reader @reg { }\n", log)],
       log,
       testContributions
     );
@@ -5214,10 +5310,10 @@ describe("a reference to a target", () => {
     expect((pkg as FileSet).sourcePathPrefix).to.equal("@reg:pkg:1.2.0:");
   });
 
-  it("gives the files of a registry's package read as files the references that resolve to them", async () => {
+  it("gives the files of a reader's package read as files the references that resolve to them", async () => {
     const log = new LogFormatter(LogLevel.Info, () => undefined);
     const model = toBuildModel(
-      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_registry { }\ntest_registry @reg { }\n", log)],
+      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_reader { }\ntest_reader @reg { }\n", log)],
       log,
       testContributions
     );
@@ -5228,10 +5324,10 @@ describe("a reference to a target", () => {
     ]);
   });
 
-  it("answers a registry's reference under doc with what its version publishes, and refuses one it publishes nothing for", async () => {
+  it("answers a reader's reference under doc with what its version publishes, and refuses one it publishes nothing for", async () => {
     const log = new LogFormatter(LogLevel.Info, () => undefined);
     const model = toBuildModel(
-      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_registry { }\ntest_registry @reg { }\n", log)],
+      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_reader { }\ntest_reader @reg { }\n", log)],
       log,
       testContributions
     );
@@ -5245,6 +5341,13 @@ describe("a reference to a target", () => {
       expect.fail("expected the sources of pkg to be refused");
     } catch (err) {
       expect(String(err)).to.match(/publishes nothing for 'sources' beside pkg/);
+      /* The refusal is the written reference's. */
+      let cause: unknown = err;
+      while (cause instanceof Error && !(cause instanceof RequirementResolutionError)) {
+        cause = (cause as { cause?: unknown }).cause;
+      }
+      expect(cause, "a RequirementResolutionError in the cause chain").to.be.instanceOf(RequirementResolutionError);
+      expect((cause as RequirementResolutionError).refs.map(ref => ref.toString())).to.deep.equal(["pkg:1.2.0"]);
     }
   });
 
@@ -5282,13 +5385,13 @@ describe("a reference to a target", () => {
   it("resolves to its node for the reference that asks, renamed as written", async () => {
     const config = configOf("lib base { }");
     const resolved = await config.resolve(writtenOnCommandLine("base"));
-    const [reference] = resolved.references.get("")!;
+    const [{ reference }] = resolved.entries.get("")!;
     expect(reference).to.be.instanceOf(TargetRef);
     expect(reference?.toString()).to.equal("base");
     /* Renamed, the package and the reference that asked for it agree. */
     const renamed = await config.resolve(writtenOnCommandLine("base -> other"));
     expect((renamed.denoted[0] as ResolvedNode).packageName).to.equal("other");
-    expect(renamed.references.get("")![0]?.localName).to.equal("other");
+    expect(renamed.entries.get("")![0].reference?.localName).to.equal("other");
   });
 
   it("is built once, however many name it", async () => {
@@ -5326,7 +5429,7 @@ describe("a reference to a target", () => {
 
   it("holds no target to a literal projection where its name reached several", async () => {
     /* BOTH names two targets: each is projected on its own, and one that has
-     * no such file yields none, as a registry reference among them would. */
+     * no such file yields none, as a reader reference among them would. */
     expect(await delivered(configOf("gen g { }\nnote n { }\nBOTH = g n;\nuser u { deps = BOTH:n.txt; }"))).to.equal("n.txt");
   });
 
@@ -5539,14 +5642,15 @@ describe("declared rules and repositories", () => {
 
   it("makes a declared repository type's instances with its implementation", async () => {
     const loaded: string[] = [];
-    const provider: RepositoryProvider = () => Computable.resolve(new FileSet(new Map([["out.txt", MemoryFile.from("repo")]])));
+    const provider: RepositoryProvider = () => Computable.resolve(new TestRepo("r"));
     const model = declaredModel(
       "targetdef dr { }\nrepository dr = @p/q:Repo;\ndr @r { }\n",
       new Map([["@p/q:Repo", { provider }]]),
       loaded
     );
     expect(model.getTargets().map(target => target.name)).to.not.include("@r");
-    expect(await built(model, "@r")).to.equal("repo");
+    const [files] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@r:repo"));
+    expect(await (files as FileSet).getFile("repo/data.txt")!.readString()).to.equal("repo");
     expect(loaded).to.deep.equal(["@p/q:Repo"]);
   });
 
@@ -5554,7 +5658,7 @@ describe("declared rules and repositories", () => {
     const given: unknown[] = [];
     const provider: RepositoryProvider = (_context, url, credential) => {
       given.push(url?.toUnmaskedString(), credential);
-      return Computable.resolve(new FileSet(new Map()));
+      return Computable.resolve(new TestRepo("r"));
     };
     const model = declaredModel("targetdef dr { }\nrepository dr = @p/q:Repo;\n", new Map([["@p/q:Repo", { provider }]]), []);
     await model
@@ -5705,11 +5809,11 @@ describe("rules written in .fabr", () => {
     ).to.deep.equal(["extends"]);
   });
 
-  it("installs a registry package's variant as a package of its own, at the version selected for the package", async () => {
-    registryRequirements.set("app@1.0.0", [{ name: "native", versionConstraint: "^1.0.0", variant: "linux" }]);
+  it("installs a reader package's variant as a package of its own, at the version selected for the package", async () => {
+    readerRequirements.set("app@1.0.0", [{ name: "native", versionConstraint: "^1.0.0", variant: "linux" }]);
     try {
       const model = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\ntest_holds h { deps = @reg:app:1.0.0 @reg:native/osx:^1.0.0 @reg:native:1.1.0; }\n"
+        "targetdef test_reader { }\ntest_reader @reg { }\ntest_holds h { deps = @reg:app:1.0.0 @reg:native/osx:^1.0.0 @reg:native:1.1.0; }\n"
       );
       await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("h"));
       const held = heldDeps.filter((pkg): pkg is PackageFileSet => pkg instanceof PackageFileSet);
@@ -5723,14 +5827,14 @@ describe("rules written in .fabr", () => {
       expect(dependencyName(edge)).to.equal("native/linux");
       expect(edge.package && `${edge.package.packageName}@${edge.package.version}`).to.equal("native/linux@1.1.0");
     } finally {
-      registryRequirements.delete("app@1.0.0");
+      readerRequirements.delete("app@1.0.0");
     }
   });
 
-  it("makes a registry's variant a node of the registry's selection of its package, not a build", async () => {
-    registryRequirements.set("app@1.0.0", [{ name: "native", versionConstraint: "^1.0.0", variant: "linux" }]);
+  it("makes a reader's variant a node of a selection of the variant, not a build", async () => {
+    readerRequirements.set("app@1.0.0", [{ name: "native", versionConstraint: "^1.0.0", variant: "linux" }]);
     try {
-      const model = modelOf("targetdef test_registry { }\ntest_registry @reg { }\ntest_holds h { deps = @reg:app:1.0.0; }\n");
+      const model = modelOf("targetdef test_reader { }\ntest_reader @reg { }\ntest_holds h { deps = @reg:app:1.0.0; }\n");
       const [app] = requirementsOf(await model.getConfig(Constraints.of({}), execution).resolve(writtenOnCommandLine("h"))).get(
         "deps"
       )!;
@@ -5738,14 +5842,16 @@ describe("rules written in .fabr", () => {
       expect(linux).to.be.instanceOf(ResolvedNode);
       const { content } = linux as ResolvedNode;
       expect(content.builds).to.equal(undefined);
-      expect(content.selection && `${content.selection.name}@${content.selection.version}`).to.equal("native@1.0.0");
+      expect(
+        content.selection && [content.selection.name, content.selection.variant, content.selection.versionConstraint]
+      ).to.deep.equal(["native", "linux", "1.0.0"]);
     } finally {
-      registryRequirements.delete("app@1.0.0");
+      readerRequirements.delete("app@1.0.0");
     }
   });
 
   it("answers what the block's targets require of the target from one resolution, with what each adds beside it", async () => {
-    registryRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
+    readerRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
     const versionsOf = (deps: FileSet[]): string[] =>
       deps
         .filter(pkg => pkg instanceof PackageFileSet)
@@ -5753,7 +5859,7 @@ describe("rules written in .fabr", () => {
         .sort();
     const build = async (rule: string): Promise<void> => {
       const model = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\n" + rule + "lintable a { srcs = @reg:shared:^1.0.0; }\n"
+        "targetdef test_reader { }\ntest_reader @reg { }\n" + rule + "lintable a { srcs = @reg:shared:^1.0.0; }\n"
       );
       await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
     };
@@ -5792,7 +5898,7 @@ describe("rules written in .fabr", () => {
       );
       expect(versionsOf(heldDeps)).to.deep.equal(["shared@1.0.0"]);
     } finally {
-      registryRequirements.delete("raiser@1.0.0");
+      readerRequirements.delete("raiser@1.0.0");
     }
   });
 
@@ -5860,11 +5966,11 @@ describe("rules written in .fabr", () => {
   });
 
   it("takes what a target of the block made from a package passes on from that package", async () => {
-    registryRequirements.set("base@1.0.0", [{ name: "shared", versionConstraint: "^1.0.0" }]);
-    registryRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
+    readerRequirements.set("base@1.0.0", [{ name: "shared", versionConstraint: "^1.0.0" }]);
+    readerRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
     try {
       const model = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\ntargetdef test_made { srcs = PACKAGES; }\n" +
+        "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_made { srcs = PACKAGES; }\n" +
           "rule lintable pkg = held { test_made base { srcs = @reg:base:1.0.0; } test_good held { deps = pkg.srcs base @reg:raiser; } }\n" +
           "lintable a { srcs = @reg:shared:^1.0.0; }\n"
       );
@@ -5878,16 +5984,16 @@ describe("rules written in .fabr", () => {
       const made = lastDepSets.find(pkg => (pkg as PackageFileSet).packageName === "a") as PackageFileSet;
       expect(made.packages.map(described)).to.deep.equal(["shared@1.2.0"]);
     } finally {
-      registryRequirements.delete("base@1.0.0");
-      registryRequirements.delete("raiser@1.0.0");
+      readerRequirements.delete("base@1.0.0");
+      readerRequirements.delete("raiser@1.0.0");
     }
   });
 
   it("resolves a nested subtarget's packages with the block's", async () => {
-    registryRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
+    readerRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
     try {
       const model = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\ntargetdef wrapper { deps = PACKAGES; }\n" +
+        "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef wrapper { deps = PACKAGES; }\n" +
           "rule wrapper w = f { test_good f { deps = w.deps @reg:raiser; } }\n" +
           "rule lintable pkg = held { test_holds held { deps = pkg.srcs inner; } wrapper inner { deps = pkg.srcs; } }\n" +
           "lintable a { srcs = @reg:shared:^1.0.0; }\n"
@@ -5903,7 +6009,7 @@ describe("rules written in .fabr", () => {
       expect(versionsOf(heldDeps)).to.deep.equal(["shared@1.2.0"]);
       expect(versionsOf(lastDepSets)).to.deep.equal(["raiser@1.0.0", "shared@1.2.0"]);
     } finally {
-      registryRequirements.delete("raiser@1.0.0");
+      readerRequirements.delete("raiser@1.0.0");
     }
   });
 
@@ -5922,10 +6028,10 @@ describe("rules written in .fabr", () => {
   });
 
   it("refuses a target of the block whose rule collects strictly for versions that conflict among what it uses", async () => {
-    registryRequirements.set("cx-raiser@1.0.0", [{ name: "cx", versionConstraint: "^2.0.0" }]);
+    readerRequirements.set("cx-raiser@1.0.0", [{ name: "cx", versionConstraint: "^2.0.0" }]);
     try {
       const model = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\n" +
+        "targetdef test_reader { }\ntest_reader @reg { }\n" +
           "rule lintable pkg = other { test_holds held { deps = pkg.srcs; } test_good other { deps = pkg.srcs @reg:cx-raiser held; } }\n" +
           "lintable a { srcs = @reg:cx:^1.0.0; }\n"
       );
@@ -5935,23 +6041,23 @@ describe("rules written in .fabr", () => {
       /* A target whose rule collects permissively is not refused, nor is one
        * that uses only some of the versions. */
       const loose = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\ntargetdef test_loose { deps = PACKAGES; }\n" +
+        "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_loose { deps = PACKAGES; }\n" +
           "rule lintable pkg = other { test_holds held { deps = pkg.srcs; } test_loose other { deps = pkg.srcs @reg:cx-raiser held; } }\n" +
           "lintable a { srcs = @reg:cx:^1.0.0; }\n"
       );
       await filesOf(loose, "a");
     } finally {
-      registryRequirements.delete("cx-raiser@1.0.0");
+      readerRequirements.delete("cx-raiser@1.0.0");
     }
   });
 
   it("binds what a target of the block passes on in the one collection", async () => {
-    registryRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
+    readerRequirements.set("raiser@1.0.0", [{ name: "shared", versionConstraint: "^1.2.0" }]);
     try {
       /* `lib` passes its requirement of `shared` on to `other`, which binds it
        * in the one collection, raised by what `other` adds. */
       const model = modelOf(
-        "targetdef test_registry { }\ntest_registry @reg { }\ntargetdef test_carrier { deps = PACKAGES; }\nMODE = m;\n" +
+        "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_carrier { deps = PACKAGES; }\nMODE = m;\n" +
           "rule lintable pkg = other { test_carrier lib { deps = pkg.srcs; } test_good other { deps = pkg.srcs lib @reg:raiser; } }\n" +
           "lintable a { srcs = @reg:shared:^1.0.0; }\n"
       );
@@ -5961,7 +6067,7 @@ describe("rules written in .fabr", () => {
       const lib = lastDepSets.find(pkg => (pkg as PackageFileSet).packageName === "a") as PackageFileSet;
       expect(lib.packages.map(described)).to.deep.equal(["shared@1.2.0"]);
     } finally {
-      registryRequirements.delete("raiser@1.0.0");
+      readerRequirements.delete("raiser@1.0.0");
     }
   });
 
@@ -6323,7 +6429,7 @@ describe("a repository a namespace makes", () => {
     "test_account_of_nothing @empty { }\n";
 
   /** Make the member the namespace `name` makes. */
-  async function memberOf(name: string): Promise<Repository> {
+  async function memberOf(name: string): Promise<Namespace> {
     const errors: string[] = [];
     const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
     const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", ACCOUNT_INPUT, logger)], logger, testContributions);
@@ -6346,8 +6452,8 @@ describe("a repository a namespace makes", () => {
     const [files] = await Promise.resolve(config.materialize(writtenOnCommandLine("@acct:m:thing")));
     expect(await (files as FileSet).readFile("thing/data.txt")).to.equal("thing");
     const [namespace] = await Promise.resolve(config.materialize(writtenOnCommandLine("@acct:m")));
-    expect((namespace as PartialRepositoryRef).toString()).to.equal("@acct:m");
-    expect((namespace as PartialRepositoryRef).repository).to.be.instanceOf(TestRepo);
+    expect((namespace as NamespaceRef).toString()).to.equal("@acct:m");
+    expect((namespace as NamespaceRef).namespace).to.be.instanceOf(TestRepo);
     const [account] = await Promise.resolve(config.materialize(writtenOnCommandLine("@acct")));
     expect(account).to.be.instanceOf(NamespaceRef);
     expect(() => refuseNamespaces([account])).to.throw("'@acct' names a namespace, not a package or files");
@@ -6361,9 +6467,9 @@ describe("a repository a namespace makes", () => {
     const [files] = await Promise.resolve(config.materialize(writtenOnCommandLine("@acct:n:m:deep")));
     expect(await (files as FileSet).readFile("deep/data.txt")).to.equal("deep");
     const [namespace] = await Promise.resolve(config.materialize(writtenOnCommandLine("@acct:n:m")));
-    expect((namespace as PartialRepositoryRef).toString()).to.equal("@acct:n:m");
+    expect((namespace as IncompleteRef).toString()).to.equal("@acct:n:m");
     const [slashed] = await Promise.resolve(config.materialize(writtenOnCommandLine("@acct:n/m")));
-    expect((slashed as PartialRepositoryRef).toString()).to.equal("@acct:n/m");
+    expect((slashed as IncompleteRef).toString()).to.equal("@acct:n/m");
   });
 
   it("is refused where no plugin in use defines its type", async () => {

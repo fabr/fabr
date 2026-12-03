@@ -36,7 +36,7 @@ export * from "./core/Staging";
 export * from "./core/PackageFileSet";
 export * from "./core/Reference";
 export * from "./core/NamespaceRef";
-export * from "./core/PartialRepositoryRef";
+export * from "./core/IncompleteRef";
 export * from "./core/TargetRef";
 export {
   contentFailure,
@@ -57,7 +57,10 @@ export * from "./core/SecretFile";
 export * from "./core/SymlinkFile";
 export * from "./core/Errors";
 export * from "./core/Provenance";
-export * from "./core/Repository";
+export * from "./core/Namespace";
+export * from "./core/RepositoryReader";
+export * from "./core/RepositoryWriter";
+export * from "./core/ResolvableRef";
 export * from "./core/BuildAction";
 export * from "./core/Manifest";
 export * from "./core/SourceFileSource";

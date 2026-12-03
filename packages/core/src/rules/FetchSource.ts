@@ -18,9 +18,13 @@
  */
 
 import crypto from "crypto";
-import { Computable, ComputableSource } from "../core/Computable";
+import { Computable } from "../core/Computable";
 import { FabrError, IntegrityError } from "../core/Errors";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
+import { ResolvedNode } from "../core/PackageFileSet";
+import type { Miss, Reference } from "../core/Reference";
+import { Namespace } from "../core/Namespace";
+import { TargetRef, TargetSource } from "../core/TargetRef";
 import { HASH_ALGORITHM } from "../core/FSWrapper";
 import { Name } from "../core/Name";
 import { SecureString } from "../core/SecureString";
@@ -30,10 +34,10 @@ import { ExpectedDigest, isIntegrity, parseIntegrity } from "../support/Integrit
 import { fetchFile } from "../support/FetchDocument";
 import { TargetContext } from "../context/index";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
-import { mapComputable } from "../support/Functional";
+import { compareText, mapComputable } from "../support/Functional";
 
 /**
- * The file source a `fetch` declaration is: a table of downloads, each a name,
+ * The namespace a `fetch` declaration is: a table of downloads, each a name,
  * a URL, and the integrity digest the content must match:
  *
  * ```
@@ -42,17 +46,17 @@ import { mapComputable } from "../support/Functional";
  * }
  * ```
  *
- * Its names are the table's members; it is no repository, and nothing in it
- * is resolved. `@dl:amperize.tgz` is the downloaded file, and
- * `@dl:amperize.tgz:*:**` projects into it as `./amperize.tgz:*:**` would into
- * a local copy: the projection's lookup ({@link FetchSource.get}) lands on the
- * member, which is downloaded, and expands it as any archive is expanded.
+ * Its names are the table's members; nothing in it is resolved to a version.
+ * The table is its one target, and a reference selects from it by name as it
+ * would from a local copy, downloading only the members the name selects or
+ * reaches into, when the target's files are wanted. `@dl:amperize.tgz` is the
+ * downloaded file, and `@dl:amperize.tgz:*:**` projects into it as
+ * `./amperize.tgz:*:**` would, expanding it as any archive is expanded.
  *
- * A member is downloaded only when a reference names it, and is checked
- * against its declared digest each time it is handed back, from the cache or
- * not.
+ * A member is checked against its declared digest each time it is handed
+ * back, from the cache or not.
  */
-class FetchSource implements FileSource {
+class FetchSource implements Namespace, TargetSource {
   constructor(
     /** The declared name of the fetch table (`@dl`) — for messages. */
     private readonly declaredName: string,
@@ -62,13 +66,59 @@ class FetchSource implements FileSource {
   ) {}
 
   /**
-   * Download the members `name` selects, each named by the pattern's
-   * projection (a `-> tmpl` rename applied), and return them as one set. A
-   * pattern that selects no member but reaches into one returns the empty
-   * set, the projection expanding the member itself; one that does neither
-   * rejects, listing the members the table declares.
+   * Vend a reference to the table, selecting from it by `name`. A slash-form
+   * reference (`@dl/sub/b.tgz`, `written` ending in `/`) keeps `written` in
+   * the names it selects. Where `name` is literal, selecting nothing is an
+   * error.
    */
-  public find(name: Name, prefix = ""): ComputableSource<FileSet> {
+  public lookup(name: Name, written: string): TargetRef {
+    const prefix = written.endsWith("/") ? written : "";
+    const miss: Miss | undefined = name.hasGlob()
+      ? undefined
+      : selected => (selected ? undefined : new FabrError(`Unable to resolve '${written}${name.toDisplayString()}'`));
+    return new TargetRef(this, TABLE).find(name, prefix, miss);
+  }
+
+  /** List the table's members by path, in code-unit order, downloading
+   *  nothing. Rejects for any namespace but the whole table. */
+  public children(namespace: string, written: string): Computable<Map<string, Reference>> {
+    if (namespace !== "") {
+      return Computable.reject(new FabrError(`${this.declaredName} has no namespace '${namespace}'`));
+    }
+    return Computable.resolve(
+      new Map(
+        [...this.members.keys()]
+          .sort(compareText)
+          .map((path): [string, Reference] => [path, this.lookup(Name.fromLiteral(path), written)])
+      )
+    );
+  }
+
+  /**
+   * Get the node of the table: plain files, which it builds to as a source
+   * over the table that downloads only the members a name selects or reaches
+   * into ({@link findMembers}, {@link getMember}). Rejects for any other name.
+   */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    if (name !== TABLE) {
+      return Computable.reject(new FabrError(`internal: ${this.declaredName} has no target '${name}'`));
+    }
+    return this.context.resolvedTarget(`${this.declaredName}:${TABLE}`, () => {
+      const members: FileSource = { find: (pattern, prefix) => this.findMembers(pattern, prefix), get: path => this.getMember(path) };
+      /* Named by the members' paths and digests, which is what the files are. */
+      const key = `fetch ${[...this.members].map(([path, member]) => `${path} ${digestText(member.digest)}`).join(" ")}`;
+      return Computable.resolve(new ResolvedNode({ key, plain: true, files: () => Computable.resolve([members]) }, this.declaredName));
+    });
+  }
+
+  /**
+   * Download the members `name` selects, each named by the pattern's
+   * projection under `prefix` (a `-> tmpl` rename applied), and return them as
+   * one set. A pattern that selects no member but reaches into one returns
+   * the empty set, the projection expanding the member itself; one that does
+   * neither rejects, listing the members the table declares.
+   */
+  private findMembers(name: Name, prefix = ""): Computable<FileSet> {
     const projector = name.makeProjector(prefix);
     const prefixes = name.componentPrefixes();
     const matched: Array<{ path: string; as: string; member: FetchMember }> = [];
@@ -90,25 +140,22 @@ class FetchSource implements FileSource {
       return reachable ? Computable.resolve(EMPTY_FILESET) : Computable.reject(this.unknownDownload(name));
     }
     return mapComputable(matched, ({ path, as, member }) =>
-      this.download(path, member).then(file => this.delivered(as, file, path, member))
+      this.download(path, member).then(file => this.memberFiles(as, file, path, member))
     ).then(sets => FileSet.unionAll(...sets));
   }
 
   /**
-   * Look up the member `name` exactly, downloading it as {@link find} does.
-   * @return the member's file, or undefined where `name` is no member (whether
-   * that is an error is the projection's to judge).
+   * Look up the member `path` exactly, downloading it as {@link findMembers}
+   * does. @return the member's file, or undefined where `path` is no member
+   * (whether that is an error is the projection's to judge).
    */
-  public get(name: string): ComputableSource<IFile | undefined> {
-    const member = this.members.get(name);
-    if (!member) {
-      return Computable.resolve(undefined);
-    }
-    return this.download(name, member);
+  private getMember(path: string): Computable<IFile | undefined> {
+    const member = this.members.get(path);
+    return member === undefined ? Computable.resolve(undefined) : this.download(path, member);
   }
 
   /** Make a FileSet of one downloaded member, named `as`, with its `fetch` provenance. */
-  private delivered(as: string, file: IFile, path: string, member: FetchMember): FileSet {
+  private memberFiles(as: string, file: IFile, path: string, member: FetchMember): FileSet {
     const origin: IFetchOrigin = { kind: FETCH_PROVENANCE, source: this.declaredName, member: path, url: shownUrl(member.url) };
     return new FileSet(new Map([[as, file]]), origin);
   }
@@ -173,6 +220,14 @@ interface FetchMember {
   readonly url: SecureString;
   readonly digest: ExpectedDigest;
 }
+
+/** @return `digest` as `<algorithm>-<value>` in its own encoding, each alternate after it, space-separated. */
+function digestText(digest: ExpectedDigest): string {
+  return [digest.value, ...(digest.alternates ?? [])].map(value => `${digest.algorithm}-${value}`).join(" ");
+}
+
+/** The name of a table's one target, the table itself. */
+const TABLE = "";
 
 /** The cache tag of a download: bump it when what is stored under a fetch key changes shape. */
 const FETCH_TAG = "fetch:1";
@@ -277,8 +332,8 @@ function readMember(declaredName: string, memberName: string, value: SecureStrin
   return { url: urls[0], digest };
 }
 
-/** Make the file source of the `fetch` declaration `context` reads. */
-function createFetchSource(context: TargetContext): Computable<FileSource> {
+/** Make the namespace of the `fetch` declaration `context` reads. */
+function createFetchSource(context: TargetContext): Computable<Namespace> {
   return readMembers(context).then(members => new FetchSource(context.name, members, context));
 }
 

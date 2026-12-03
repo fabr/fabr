@@ -27,12 +27,13 @@ import {
   fetchDocument,
   fetchFile,
   FileSet,
+  FileSource,
   HttpStatusError,
   IProvenanceStep,
   ITaskReport,
   mapComputable,
   Name,
-  PartialRepositoryRef,
+  IncompleteRef,
   PublishableFileSet,
   PublishMember,
   PublishStatus,
@@ -40,10 +41,11 @@ import {
   registerProvenanceDescriber,
   registerProvenanceRenderer,
   reportingProgress,
-  Repository,
-  RepositoryLookup,
-  RepositoryRef,
+  Namespace,
   RepositoryWriter,
+  ResolvedNode,
+  TargetRef,
+  TargetSource,
   sendRequest,
   shownUrl,
   toError,
@@ -78,7 +80,7 @@ import {
   storedObjects,
 } from "./S3Publish";
 import { IServiceRequest, requestUrl } from "./Signing";
-import { IAccountSettings } from "./Types";
+import { getContentKey, IAccountSettings } from "./Types";
 
 /** The name of the S3 service under an account: the first part of every name in it. */
 export const S3_SERVICE = "s3";
@@ -116,7 +118,7 @@ type Fetched = { readonly files: FileSet } | { readonly absent: HttpStatusError 
  * kept as HTTP caching says, revalidated on their ETag. A `sync` member
  * publishes to an object or a prefix ({@link S3PublishRef}).
  */
-export class S3Repository implements Repository, RepositoryLookup, RepositoryWriter {
+export class S3Repository implements Namespace, TargetSource, RepositoryWriter {
   /** The region of each bucket, found once per run. */
   private readonly regions = new Map<string, Computable<string>>();
 
@@ -128,7 +130,7 @@ export class S3Repository implements Repository, RepositoryLookup, RepositoryWri
   }
 
   /** Vend the reference for `name` (see the class comment): an object or objects of a bucket, or the namespace of a bucket. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): TargetRef | IncompleteRef {
     if (name.getMarker() !== undefined) {
       throw new FabrError(
         `'${name.toDisplayString()}' is an S3 object, not resolved, so an override marker means nothing on it`
@@ -136,12 +138,9 @@ export class S3Repository implements Repository, RepositoryLookup, RepositoryWri
     }
     const { bucket, separator, at } = this.splitBucket(name);
     if (separator === undefined) {
-      return new PartialRepositoryRef(this, bucket);
+      return new IncompleteRef(this, bucket);
     }
-    return new RepositoryRef(this, { name: bucket, versionConstraint: undefined }).find(
-      name.substring(at),
-      separator === "/" ? `${bucket}/` : ""
-    );
+    return new TargetRef(this, bucket).find(name.substring(at), separator === "/" ? `${bucket}/` : "");
   }
 
   /** Vend the coordinate `name` publishes at: an object's key, or a prefix ending in `/` (see {@link S3PublishRef}). */
@@ -200,13 +199,11 @@ export class S3Repository implements Repository, RepositoryLookup, RepositoryWri
   }
 
   /** List the account's buckets, or what is directly in a bucket or a directory of one: each object by its name there, each bucket and prefix as a namespace. */
-  public children({ name }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(name: string): Computable<Map<string, Reference>> {
     if (name === "") {
       return this.listBuckets().then(
         buckets =>
-          new Map(
-            [...buckets].sort(compareText).map((bucket): [string, Reference] => [bucket, new PartialRepositoryRef(this, bucket)])
-          )
+          new Map([...buckets].sort(compareText).map((bucket): [string, Reference] => [bucket, new IncompleteRef(this, bucket)]))
       );
     }
     const within = name;
@@ -222,11 +219,11 @@ export class S3Repository implements Repository, RepositoryLookup, RepositoryWri
             .filter(key => isFileKey(key) && key.length > prefix.length)
             .map((key): [string, Reference] => [
               key.substring(prefix.length),
-              new RepositoryRef(this, { name: bucket, versionConstraint: undefined }).find(Name.fromLiteral(key)),
+              new TargetRef(this, bucket).find(Name.fromLiteral(key)),
             ]),
           ...prefixes.map((listed): [string, Reference] => {
             const directory = listed.replace(/\/$/, "");
-            return [directory.substring(prefix.length), new PartialRepositoryRef(this, `${bucket}/${directory}`)];
+            return [directory.substring(prefix.length), new IncompleteRef(this, `${bucket}/${directory}`)];
           }),
         ];
         return new Map(children.sort(([a], [b]) => compareText(a, b)));
@@ -234,25 +231,41 @@ export class S3Repository implements Repository, RepositoryLookup, RepositoryWri
   }
 
   /**
-   * Fetch the objects `reference` can select, named by their keys: the object
-   * its first projection names literally, or everything under the literal head
-   * of its pattern (see {@link selectObjects}). Its projections then select from
-   * them, as from any repository's files. Rejects where `reference` names only
-   * a bucket, or where nothing is found and a fetch was refused with a 403.
+   * Get the node of the bucket `bucket`: plain files, which it builds to as a
+   * source over the bucket that fetches only the objects a pattern selects
+   * from it (see {@link fetchObjects}).
    */
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    const bucket = reference.name;
-    const projection = reference.projections[0];
-    if (projection === undefined) {
-      return Computable.reject(
-        new FabrError(`'${this.written}:${bucket}' names a bucket, not objects`).withHelp(
-          `name the objects, as in '${this.written}:${bucket}:<key>'`
+  public resolvedTarget(bucket: string): Computable<ResolvedNode> {
+    return this.account.context.resolvedTarget(`${this.written}:${bucket}`, () => {
+      /* A pattern's own selection fetches every object it could descend into
+       * (see selectObjects), so `find` projects over what it fetched, archives
+       * entered, and no object is found by `get`. */
+      const objects: FileSource = {
+        find: (pattern, prefix) =>
+          this.fetchObjects(bucket, pattern)
+            .then(files => this.account.context.project([files], { pattern, prefix: prefix ?? "" }, undefined))
+            .then(projected => FileSet.unionAll(...(projected as FileSet[]))),
+        get: () => Computable.resolve(undefined),
+      };
+      return Computable.resolve(
+        new ResolvedNode(
+          { key: getContentKey(this.account, S3_SERVICE, bucket), plain: true, files: () => Computable.resolve([objects]) },
+          bucket
         )
       );
-    }
+    });
+  }
+
+  /**
+   * Fetch the objects `pattern` can select in `bucket`, named by their keys:
+   * the object it names literally, or everything under its literal head (see
+   * {@link selectObjects}), which the pattern then selects from. Rejects where
+   * nothing is found and a fetch was refused with a 403.
+   */
+  private fetchObjects(bucket: string, pattern: Name): Computable<FileSet> {
     let selection: ReturnType<typeof selectObjects>;
     try {
-      selection = selectObjects(projection.pattern);
+      selection = selectObjects(pattern);
     } catch (err) {
       return Computable.reject(toError(err));
     }

@@ -21,14 +21,11 @@ import { Computable } from "./core/Computable";
 import { FabrError } from "./core/Errors";
 import { sendRequest, shownUrl, urlJoin, urlRoot } from "./core/Fetch";
 import type { SecureString } from "./core/SecureString";
-import { Dependency, Package } from "./core/PackageFileSet";
-import { ResolvedTarget } from "./context/index";
-import { madeFrom, nameEdges, namedPackages, ResolvedName, walkedEdges, WalkedEdge, walkReadingFiles } from "./Fabr";
+import { Dependency, ownRequirements, Package, ResolvedNode, isBuild } from "./core/PackageFileSet";
+import { chosenVersionOf, getFixes, nameEdges, namedPackages, ResolvedName, walkedEdges, WalkedEdge, walkReadingFiles } from "./Fabr";
 import { declPosn } from "./model/AST";
 import { IModelStep, MODEL_PROVENANCE } from "./model/ModelProvenance";
-import { builtInProject } from "./model/Target";
 import { PackageFormat } from "./resolver/PackageFormat";
-import { formatOf, purlOf } from "./resolver/ResolutionProvenance";
 import { isJsonObject, parseJson } from "./support/Json";
 import { ISourceSpan } from "./support/Log";
 import { compareText } from "./support/Functional";
@@ -81,11 +78,11 @@ function pathName(pkg: Package): string {
 
 /**
  * List the packages among what `names` resolve to that an advisory database
- * can be asked about: each registry package at its exact version, by its purl,
- * once however many names reach it. A package built in the project is walked
- * through for what it requires, and listed as the registry package it is made
- * from ({@link madeFrom}), as an entry apart from that package's own;
- * otherwise it is not listed.
+ * can be asked about: each package a reader chose, at its exact version, by
+ * its purl, once however many names reach it. A package built in the project
+ * is walked through for what it requires, and, where it is built from a
+ * version a reader chose ({@link chosenVersionOf}), listed as that version,
+ * as an entry apart from the version's own; otherwise it is not listed.
  *
  * Throws a FabrError where a name resolves to nothing or to something that is
  * not a package ({@link namedPackages}).
@@ -96,7 +93,7 @@ export function auditedPackages(names: ReadonlyArray<ResolvedName>): Computable<
 
 /** List the {@link auditedPackages} among what `names` resolve to, and the
  * advisories declared fixed by each target among them that is made from no
- * registry package. */
+ * version a reader chose. */
 function walkNames(names: ReadonlyArray<ResolvedName>): Computable<{ packages: AuditedPackage[]; unattached: UnmatchedFix[] }> {
   names.forEach(namedPackages);
   return walkReadingFiles(readFor => walkNamesReading(names, readFor));
@@ -106,7 +103,7 @@ function walkNames(names: ReadonlyArray<ResolvedName>): Computable<{ packages: A
  * targets each target reads for its files. */
 function walkNamesReading(
   names: ReadonlyArray<ResolvedName>,
-  readFor: (target: ResolvedTarget) => ReadonlyArray<Dependency>
+  readFor: (target: ResolvedNode) => ReadonlyArray<Dependency>
 ): { packages: AuditedPackage[]; unattached: UnmatchedFix[] } {
   const unattached: UnmatchedFix[] = [];
   interface Entry {
@@ -137,28 +134,28 @@ function walkNamesReading(
           continue;
         }
         const here = [...path, pathName(pkg)];
-        const patched = builtInProject(pkg.origin) ? madeFrom(pkg) : undefined;
-        if (patched === undefined && pkg instanceof ResolvedTarget) {
-          unattached.push(...pkg.resolved.fixes.map((id): UnmatchedFix => ({ target: pkg.packageName, id })));
+        const chosen = chosenVersionOf(pkg);
+        /* A target in the project; with `chosen`, one built from that version (`patched`). */
+        const built = isBuild(pkg);
+        if (chosen === undefined) {
+          const own = ownRequirements(pkg)?.fixes ?? [];
+          unattached.push(...own.map((id): UnmatchedFix => ({ target: pkg.packageName, id })));
         }
-        const subject = patched?.from ?? (builtInProject(pkg.origin) ? undefined : pkg);
-        const version = subject?.version;
-        const purl = subject === undefined || version === undefined ? undefined : purlOf(subject.origin, subject.packageName, version);
-        const format = subject === undefined || purl === undefined ? undefined : formatOf(subject.origin);
-        if (subject === undefined || version === undefined || purl === undefined || format === undefined) {
+        if (chosen === undefined) {
           reached.set(pkg, undefined);
         } else {
+          const { purl, packageName, version, format } = chosen;
           const found = { path: here, others: 0, ...(written === undefined ? {} : { site: written }) };
           reached.set(pkg, found);
           /* A target made from the package is an entry of its own. */
-          const key = patched === undefined ? purl : `${purl} ${pkg.packageName}`;
+          const key = built ? `${purl} ${pkg.packageName}` : purl;
           const entry = audited.get(key) ?? {
             purl,
-            packageName: subject.packageName,
+            packageName,
             version,
             format,
             paths: [],
-            ...(patched === undefined ? {} : { patchedBy: { target: pkg.packageName, fixes: patched.fixes } }),
+            ...(built ? { patchedBy: { target: pkg.packageName, fixes: getFixes(pkg) } } : {}),
           };
           entry.paths.push(found);
           audited.set(key, entry);
@@ -345,12 +342,12 @@ export interface Finding {
 }
 
 /** An advisory a target declares its build fixes that does not affect the
- * package it is made from, or a target made from no registry package. */
+ * package it is made from, or a target made from no version a reader chose. */
 export interface UnmatchedFix {
   readonly target: string;
   /** The advisory as the target names it. */
   readonly id: string;
-  /** The package the target is made from; none where it is made from no registry package. */
+  /** The package the target is made from; none where it is made from no version a reader chose. */
   readonly pkg?: AuditedPackage;
 }
 
@@ -397,7 +394,7 @@ export function severityRank(advisory: Advisory): number {
  *   has the status `not_affected` or `fixed`; `packages`, otherwise.
  * - `unmatched`: each advisory a target declares its build fixes that does
  *   not affect the package it is made from, and each a target made from no
- *   registry package declares.
+ *   version a reader chose declares.
  *
  * Throws a FabrError where a name resolves to nothing or to something that is
  * not a package ({@link namedPackages}); rejects where `server` fails to
@@ -411,7 +408,7 @@ export function audit(
   return walkNames(names).then(({ packages, unattached }) => auditPackages(packages, unattached, server, statements));
 }
 
-/** Audit `packages` as {@link audit} does, adding `unattached` (the fixes declared by targets made from no registry package) to the unmatched. */
+/** Audit `packages` as {@link audit} does, adding `unattached` (the fixes declared by targets made from no version a reader chose) to the unmatched. */
 function auditPackages(
   packages: AuditedPackage[],
   unattached: UnmatchedFix[],

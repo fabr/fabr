@@ -74,6 +74,22 @@ describe("e2e: js_package metadata", () => {
     expect(JSON.parse(result.stdout).dependencies).to.deep.equal({ foo: "npm:mylib@1.2.3" });
   });
 
+  it("declares a package made from its files at the version its own manifest gives", () => {
+    const project = {
+      ...base,
+      "vendor/package.json": JSON.stringify({ name: "vendored", version: "2.4.1", main: "index.js" }),
+      "vendor/index.js": "exports.v = 1;\n",
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\nnpm_package vendored { srcs = vendor:**; }\n" +
+        "js_package thing { srcs = src:**/*; deps = vendored; }\n",
+    };
+    const result = runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
+    expect(result.status, result.stderr).to.equal(0);
+    expect(JSON.parse(result.stdout).dependencies).to.deep.equal({ vendored: "2.4.1" });
+  });
+
   it("rejects a metadata key fabr computes itself", () => {
     const result = runFabr(projectWith("name = evil;"), ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
     expect(result.status).to.not.equal(0);

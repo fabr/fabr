@@ -23,7 +23,7 @@ import { EMPTY_FILESET, FileSet, FileSource, IFile } from "./FileSet";
 import { FileSetRef } from "./FileSetRef";
 import { IProjection } from "./Reference";
 import { describeProvenance, IProvenanceStep } from "./Provenance";
-import type { Repository } from "./Repository";
+import type { Namespace } from "./Namespace";
 import { HostLink, SymlinkFile } from "./SymlinkFile";
 import { SecureString } from "./SecureString";
 import { FabrError } from "./Errors";
@@ -538,7 +538,7 @@ export class RunnableFileSet extends FileSet {
  * over a runnable that matched nothing. A caller tells the two apart, where it
  * must, by whether any content resolved.
  */
-export function toRunnable(source: FileSource | Repository | FileSetRef): RunnableFileSet | undefined {
+export function toRunnable(source: FileSource | Namespace | FileSetRef): RunnableFileSet | undefined {
   if (source instanceof RunnableFileSet) {
     return source;
   }

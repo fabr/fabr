@@ -23,9 +23,10 @@ import { Computable } from "../core/Computable";
 import { FileSet } from "../core/FileSet";
 import { PackageFileSet } from "../core/PackageFileSet";
 import { RunnableFileSet } from "../core/RunnableFileSet";
-import { isFileSource } from "../core/Repository";
+import { isFileSource } from "../core/Namespace";
 import { defineRule, RuleResult } from "./Types";
 import { FabrError } from "../core/Errors";
+import { materializeTargets } from "../core/TargetRef";
 
 /** The `files` rule, of every type: see {@link deliverFiles}. */
 export default defineRule({
@@ -49,22 +50,26 @@ export default defineRule({
  * Throws where the build yields no file source.
  */
 function deliverFiles(context: TargetContext): Computable<RuleResult> {
-  return context.buildSelfWithOverrides(filesOperation(context)).then(sources => {
-    const files = sources.filter(isFileSource);
-    if (files.length === 0) {
-      throw new FabrError(`internal: building '${context.name}' under files did not yield file content`);
-    }
-    return files.map(source =>
-      source instanceof PackageFileSet || source instanceof RunnableFileSet ? new FileSet(source, source.origin) : source
-    );
-  });
+  return context
+    .getFileSelf(filesOperation(context))
+    .then(sources => materializeTargets(context, sources))
+    .then(sources => {
+      const files = sources.filter(isFileSource);
+      if (files.length === 0) {
+        throw new FabrError(`internal: building '${context.name}' under files did not yield file content`);
+      }
+      return files.map(source =>
+        source instanceof PackageFileSet || source instanceof RunnableFileSet ? new FileSet(source, source.origin) : source
+      );
+    });
 }
 
 /** @return the operation a target's files are read under: `build`, or the one other operation its type has a rule for. */
 function filesOperation(context: TargetContext): Constraints {
-  if (context.hasTargetRule(context.name, "build")) {
+  const operations = context.getTargetOperations(context.name);
+  if (operations.includes("build") || operations.includes("*")) {
     return BUILD_OVERRIDE;
   }
-  const others = context.getTargetOperations(context.name).filter(operation => operation !== FILES_OPERATION);
+  const others = operations.filter(operation => operation !== FILES_OPERATION);
   return others.length === 1 ? Constraints.of({ [BUILD_OPERATION]: others[0] }) : BUILD_OVERRIDE;
 }

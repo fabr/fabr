@@ -26,15 +26,17 @@ import { Computable } from "../core/Computable";
 import { EMPTY_FILESET, FileSet } from "../core/FileSet";
 import { MemoryFile } from "../core/MemoryFS";
 import { Name } from "../core/Name";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
-import { PackageFileSet } from "../core/PackageFileSet";
-import { RunnableFileSet } from "../core/RunnableFileSet";
+import { IncompleteRef } from "../core/IncompleteRef";
+import { PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { PublishableFileSet } from "../core/PublishableFileSet";
-import { PublishMember, PublishStatus, Repository, RepositoryPublishRef, RepositoryReader, RepositoryRef } from "../core/Repository";
+import { PublishMember, PublishStatus, RepositoryPublishRef } from "../core/RepositoryWriter";
+import { Namespace } from "../core/Namespace";
+import { RepositoryReader } from "../core/RepositoryReader";
+import { ResolvableRef } from "../core/ResolvableRef";
 import { VersionNotFoundError } from "../core/Errors";
 import { TargetContext } from "../context/index";
 import { BuildModel } from "../model/BuildModel";
-import { Constraints } from "../model/Constraints";
+import { BUILD_OPERATION, Constraints, FILES_OVERRIDE } from "../model/Constraints";
 import { ExecutionContext } from "../model/ExecutionContext";
 import { parseBuildString, parseName } from "../model/Parser";
 import { INameValue, syntheticValue } from "../model/AST";
@@ -44,7 +46,7 @@ import { LogFormatter, LogLevel } from "../support/Log";
 import { parseVersion, SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { Requirement, Selected } from "../resolver/Types";
 import { IContentPackage, PackageFormat } from "../resolver/PackageFormat";
-import { resolveBarePackage, vendPackageRef } from "../resolver/PackageResolver";
+import { vendPackageRef } from "../resolver/PackageResolver";
 import { bestRoute, parseRouteKey, repositoryGroupRegistration, RouteKey, routeKeyText } from "./RepositoryGroup";
 import { defineRule, PluginContribution, RuleDefinition } from "./Types";
 
@@ -174,7 +176,7 @@ describe("bestRoute", () => {
  * `pkg.json` at the content root
  * (`{"version": "1.5.0", "deps": {"left-pad": "^1.0.0"}}`) — the same
  * contract the npm format implements from a package.json. One shared instance
- * — sharing it is what admits two registries to one group. */
+ * — sharing it is what admits two readers to one group. */
 function makeFormat(tag: string): PackageFormat<SemverVersion, SemverConstraint> {
   const splitIdentity = (lit: string): { identifier: string; version: string } | undefined => {
     const idx = lit.lastIndexOf(":");
@@ -211,7 +213,6 @@ function makeFormat(tag: string): PackageFormat<SemverVersion, SemverConstraint>
           requirements: Object.entries(meta.deps ?? {}).map(([pkg, constraint]) => ({ name: pkg, versionConstraint: constraint })),
         };
       }),
-    makeRunnable: (pkg: PackageFileSet) => Computable.reject<RunnableFileSet>(new Error(`cannot run '${pkg.packageName}'`)),
   };
 }
 const TEST_FORMAT = makeFormat("test:resolve:1");
@@ -219,31 +220,32 @@ const TEST_FORMAT = makeFormat("test:resolve:1");
 const ALIEN_FORMAT = makeFormat("alien:resolve:1");
 
 /** One version's table entry: its declared dependencies. */
-type RegistryTable = Record<string, Record<string, string>>;
+type ReaderTable = Record<string, Record<string, string>>;
 
-/** An in-memory registry recording every per-name call, so a test can prove
- * which registry served which package — standing alone as a repository, its
+/** An in-memory reader recording every per-name call, so a test can prove
+ * which reader served which package — standing alone as a repository, its
  * reader face driven by the package-domain functions exactly as
  * npm_repository's is. */
-class FakeRegistry implements Repository, RepositoryReader<SemverVersion, SemverConstraint> {
+class FakeReader implements Namespace, RepositoryReader<SemverVersion, SemverConstraint> {
   public readonly requested: string[] = [];
   public readonly fetched: string[] = [];
+  public readonly resolved: string[] = [];
 
   constructor(
     public readonly identity: string,
     public readonly format: PackageFormat<SemverVersion, SemverConstraint>,
-    private readonly table: RegistryTable,
+    private readonly table: ReaderTable,
     private readonly context: TargetContext
   ) {}
 
   /** A bare scope names the namespace of it, as npm's naming allows. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): ResolvableRef | IncompleteRef {
     const literal = name.toUnmaskedString();
-    return /^@[^/:]+$/.test(literal) ? new PartialRepositoryRef(this, literal) : vendPackageRef(this, this.format, name);
+    return /^@[^/:]+$/.test(literal) ? new IncompleteRef(this, literal) : vendPackageRef(this, this.format, name);
   }
 
   public getRepositoryPublishRef(name: Name): never {
-    throw new Error(`test_registry is not a publish destination ('${name.toDisplayString()}')`);
+    throw new Error(`test_reader is not a publish destination ('${name.toDisplayString()}')`);
   }
 
   public getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
@@ -260,12 +262,8 @@ class FakeRegistry implements Repository, RepositoryReader<SemverVersion, Semver
     return Computable.resolve("test-env");
   }
 
-  /* These fakes stand in for a registry reached under an ordinary build. */
+  /* These fakes stand in for a reader reached under an ordinary build. */
   public readonly operation = "build";
-
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(undefined).then(() => resolveBarePackage(this, reference));
-  }
 
   public availableVersions(pkg: string): Computable<SemverVersion[] | undefined> {
     const versions = Object.keys(this.table)
@@ -286,8 +284,10 @@ class FakeRegistry implements Repository, RepositoryReader<SemverVersion, Semver
     );
   }
 
-  public makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
-    return Computable.reject(new Error(`cannot run '${pkg.packageName}'`));
+  /** Resolve a selection under build to itself, recording its name. */
+  public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+    this.resolved.push(selection.packageName);
+    return Computable.resolve(selection);
   }
 
   public validateCoordinate(): void {}
@@ -302,17 +302,17 @@ class FakeRegistry implements Repository, RepositoryReader<SemverVersion, Semver
 }
 
 describe("repository_group (through the model)", () => {
-  /* One backing registry per declared `test_registry` target, seeded per test. */
-  const registries = new Map<string, FakeRegistry>();
-  const tables = new Map<string, RegistryTable>();
-  function backingRegistry(context: TargetContext, format: PackageFormat<SemverVersion, SemverConstraint>): FakeRegistry {
+  /* One backing reader per declared `test_reader` target, seeded per test. */
+  const readers = new Map<string, FakeReader>();
+  const tables = new Map<string, ReaderTable>();
+  function backingReader(context: TargetContext, format: PackageFormat<SemverVersion, SemverConstraint>): FakeReader {
     const name = context.name;
-    let registry = registries.get(name);
-    if (!registry) {
-      registry = new FakeRegistry(`test:${name}`, format, tables.get(name) ?? {}, context);
-      registries.set(name, registry);
+    let reader = readers.get(name);
+    if (!reader) {
+      reader = new FakeReader(`test:${name}`, format, tables.get(name) ?? {}, context);
+      readers.set(name, reader);
     }
-    return registry;
+    return reader;
   }
 
   let lastDepSets: FileSet[] = [];
@@ -331,12 +331,12 @@ describe("repository_group (through the model)", () => {
       rules: [depsRule],
       repositories: [
         {
-          type: "test_registry",
-          provider: (context: TargetContext) => Computable.resolve(backingRegistry(context, TEST_FORMAT)),
+          type: "test_reader",
+          provider: (context: TargetContext) => Computable.resolve(backingReader(context, TEST_FORMAT)),
         },
         {
-          type: "alien_registry",
-          provider: (context: TargetContext) => Computable.resolve(backingRegistry(context, ALIEN_FORMAT)),
+          type: "alien_reader",
+          provider: (context: TargetContext) => Computable.resolve(backingReader(context, ALIEN_FORMAT)),
         },
         repositoryGroupRegistration,
       ],
@@ -353,12 +353,12 @@ describe("repository_group (through the model)", () => {
   const preamble =
     "default BUILD_OPERATION = build;\n" +
     "targetdef repository_group { * = FILES; }\n" +
-    "targetdef test_registry { }\n" +
-    "targetdef alien_registry { }\n" +
+    "targetdef test_reader { }\n" +
+    "targetdef alien_reader { }\n" +
     "targetdef test_deps { deps = PACKAGES; }\n";
 
   function build(source: string, expectErrors = false, sourceFs: FileSet = EMPTY_FILESET): { model: BuildModel; errors: string[] } {
-    registries.clear();
+    readers.clear();
     tables.clear();
     lastDepSets = [];
     const errors: string[] = [];
@@ -370,7 +370,7 @@ describe("repository_group (through the model)", () => {
     return { model, errors };
   }
 
-  function seed(name: string, table: RegistryTable): void {
+  function seed(name: string, table: ReaderTable): void {
     tables.set(name, table);
   }
 
@@ -400,9 +400,9 @@ describe("repository_group (through the model)", () => {
   }
 
   const GROUP = "repository_group @deps { @scope/* = @a; * = @b; }\n";
-  const REGISTRIES = "test_registry @a { }\ntest_registry @b { }\n";
+  const REGISTRIES = "test_reader @a { }\ntest_reader @b { }\n";
 
-  it("resolves a cross-registry closure jointly, each name served by its routed registry", async () => {
+  it("resolves a cross-reader closure jointly, each name served by its routed reader", async () => {
     /* The FontAwesome shape: a public package's transitive requirement lands in
      * the private scope — discovered inside @b's metadata, served by @a. */
     const { model } = build(REGISTRIES + GROUP + "test_deps t { deps = @deps:top:1.0.0; }\n");
@@ -413,13 +413,24 @@ describe("repository_group (through the model)", () => {
     const top = lastDepSets[0] as PackageFileSet;
     expect(top.packageName).to.equal("top");
     expect(await top.readFile("from.txt")).to.equal("test:@b");
-    /* The transitive scoped package rode the private registry end to end. */
+    /* The transitive scoped package rode the private reader end to end. */
     const lib = top.packages[0];
     expect(lib.packageName).to.equal("@scope/lib");
     expect(await lib.readFile("from.txt")).to.equal("test:@a");
-    expect(registries.get("@a")!.requested).to.deep.equal(["@scope/lib@1.2.0"]);
-    expect(registries.get("@a")!.fetched).to.deep.equal(["@scope/lib@1.2.0"]);
-    expect(registries.get("@b")!.fetched).to.deep.equal(["top@1.0.0"]);
+    expect(readers.get("@a")!.requested).to.deep.equal(["@scope/lib@1.2.0"]);
+    expect(readers.get("@a")!.fetched).to.deep.equal(["@scope/lib@1.2.0"]);
+    expect(readers.get("@b")!.fetched).to.deep.equal(["top@1.0.0"]);
+  });
+
+  it("asks the member each name routes to what its version read alone is", async () => {
+    const { model } = build(REGISTRIES + GROUP);
+    seed("@b", { "top@1.0.0": {} });
+    seed("@a", { "@scope/lib@1.2.0": {} });
+    const files = model.getConfig(FILES_OVERRIDE, execution);
+    await files.materialize(writtenOnCommandLine("@deps:top:1.0.0"));
+    await files.materialize(writtenOnCommandLine("@deps:@scope/lib:1.2.0"));
+    expect(readers.get("@a")!.resolved).to.deep.equal(["@scope/lib"]);
+    expect(readers.get("@b")!.resolved).to.deep.equal(["top"]);
   });
 
   it("reads an exact bare-name route (no keyRef) as a route like any other", async () => {
@@ -434,13 +445,13 @@ describe("repository_group (through the model)", () => {
     seed("@a", { "lodash@1.0.0": {} });
     seed("@b", { "left-pad@1.0.0": {} });
     await getTarget(model, "t");
-    expect(registries.get("@a")!.fetched).to.deep.equal(["lodash@1.0.0"]);
-    expect(registries.get("@b")!.fetched).to.deep.equal(["left-pad@1.0.0"]);
+    expect(readers.get("@a")!.fetched).to.deep.equal(["lodash@1.0.0"]);
+    expect(readers.get("@b")!.fetched).to.deep.equal(["left-pad@1.0.0"]);
   });
 
   it("a closed domain (no catch-all) does not serve an unrouted name", async () => {
     const { model } = build(
-      "test_registry @a { }\n" + "repository_group @deps { @scope/* = @a; }\n" + "test_deps t { deps = @deps:left-pad:1.0.0; }\n"
+      "test_reader @a { }\n" + "repository_group @deps { @scope/* = @a; }\n" + "test_deps t { deps = @deps:left-pad:1.0.0; }\n"
     );
     const message = await failure(model, "t");
     expect(message).to.contain("has no route serving 'left-pad'");
@@ -458,7 +469,7 @@ describe("repository_group (through the model)", () => {
     );
     seed("@a", { "@scope/lib@1.0.0": {} });
     await getTarget(model, "t");
-    expect(registries.get("@a")!.fetched).to.deep.equal(["@scope/lib@1.0.0"]);
+    expect(readers.get("@a")!.fetched).to.deep.equal(["@scope/lib@1.0.0"]);
   });
 
   it("rejects a non-prefix pattern key at the route", async () => {
@@ -470,11 +481,11 @@ describe("repository_group (through the model)", () => {
     expect(message).to.contain("not a literal name prefix");
   });
 
-  it("rejects a non-registry value under a prefix key — content serves one literal name", async () => {
+  it("rejects a non-reader value under a prefix key — content serves one literal name", async () => {
     /* A value that names no repository is a content route, and a content route
      * serves exactly the one package its key names — a prefix key cannot. */
     const { model } = build(
-      "test_registry @b { }\n" +
+      "test_reader @b { }\n" +
         "test_deps plain { }\n" +
         "repository_group @deps { @scope/* = plain; * = @b; }\n" +
         "test_deps t { deps = @deps:x:1.0.0; }\n"
@@ -516,14 +527,14 @@ describe("repository_group (through the model)", () => {
       REGISTRIES + GROUP + "repository_group @outer { * = @deps; }\n" + "test_deps t { deps = @outer:x:1.0.0; }\n"
     );
     const message = await failure(model, "t");
-    expect(message).to.contain("route '*' in @outer does not name a package registry");
+    expect(message).to.contain("route '*' in @outer does not name a repository that resolves versions");
     expect(message).to.contain("another repository group");
   });
 
   it("rejects members speaking different package languages, positioned at the route", async () => {
     const { model } = build(
-      "test_registry @a { }\n" +
-        "alien_registry @maven { }\n" +
+      "test_reader @a { }\n" +
+        "alien_reader @maven { }\n" +
         "repository_group @deps { @scope/* = @a; * = @maven; }\n" +
         "test_deps t { deps = @deps:x:1.0.0; }\n"
     );
@@ -549,11 +560,11 @@ describe("repository_group (through the model)", () => {
 
   it("serves a content route as a package resolved from its manifest, deps routed through the group", async () => {
     /* The vendored-git-dependency shape: a range requirement on the name
-     * (discovered in another registry's metadata) raises to the declared
+     * (discovered in another reader's metadata) raises to the declared
      * content's version, and the content's own requirements route through the
-     * group like any registry-served package's. */
+     * group like any reader-served package's. */
     const { model } = build(
-      "test_registry @b { }\n" +
+      "test_reader @b { }\n" +
         "repository_group @deps { mylib = ./vendor/mylib:**; * = @b; }\n" +
         "test_deps t { deps = @deps:top:1.0.0; }\n",
       false,
@@ -568,17 +579,17 @@ describe("repository_group (through the model)", () => {
     expect(lib.packageName).to.equal("mylib");
     expect(lib.version).to.equal("1.5.0");
     expect(await lib.readFile("lib/index.js")).to.equal("42");
-    /* The content's requirement was answered by the registry its name routes
+    /* The content's requirement was answered by the reader its name routes
      * to — the composition a standalone content member cannot do. */
     const pad = lib.packages[0];
     expect(pad.packageName).to.equal("left-pad");
     expect(await pad.readFile("from.txt")).to.equal("test:@b");
-    expect(registries.get("@b")!.fetched).to.have.members(["top@1.0.0", "left-pad@1.0.0"]);
+    expect(readers.get("@b")!.fetched).to.have.members(["top@1.0.0", "left-pad@1.0.0"]);
   });
 
   it("a directly referenced content package resolves at its declared version", async () => {
     const { model } = build(
-      "test_registry @b { }\n" +
+      "test_reader @b { }\n" +
         "repository_group @deps { mylib = ./vendor/mylib:**; * = @b; }\n" +
         "test_deps t { deps = @deps:mylib:1.5.0; }\n",
       false,
@@ -590,26 +601,45 @@ describe("repository_group (through the model)", () => {
     expect(lib.version).to.equal("1.5.0");
   });
 
-  it("rejects a group of only content routes — the ecosystem must come from a registry", async () => {
+  it("reads a content route's package under files and refuses it under doc, asking no other member", async () => {
+    const { model } = build(
+      "test_reader @b { }\n" + "repository_group @deps { mylib = ./vendor/mylib:**; * = @b; }\n",
+      false,
+      vendorTree({ version: "1.5.0" })
+    );
+    const files = await model.getConfig(FILES_OVERRIDE, execution).materialize(writtenOnCommandLine("@deps:mylib:1.5.0"));
+    expect(files.some(fileSet => (fileSet as FileSet).getFile("lib/index.js") !== undefined)).to.equal(true);
+    try {
+      await model
+        .getConfig(Constraints.of({ [BUILD_OPERATION]: "doc" }), execution)
+        .materialize(writtenOnCommandLine("@deps:mylib:1.5.0"));
+      expect.fail("expected the content route to publish nothing for doc");
+    } catch (err) {
+      expect(String(err)).to.contain("publishes nothing for 'doc' beside mylib");
+    }
+    expect(readers.get("@b")!.resolved).to.deep.equal([]);
+  });
+
+  it("rejects a group of only content routes — the ecosystem must come from a repository", async () => {
     const { model } = build(
       "repository_group @deps { mylib = ./vendor/mylib:**; }\ntest_deps t { deps = @deps:mylib:1.5.0; }\n",
       false,
       vendorTree({ version: "1.5.0" })
     );
     const message = await failure(model, "t");
-    expect(message).to.contain("@deps has no registry route");
+    expect(message).to.contain("@deps has no repository route");
   });
 
   it("rejects a content route whose value is more than one source", async () => {
     const { model } = build(
-      "test_registry @b { }\n" +
+      "test_reader @b { }\n" +
         "test_deps plain { }\n" +
         "test_deps extra { }\n" +
         "repository_group @deps { mylib = plain extra; * = @b; }\n" +
         "test_deps t { deps = @deps:x:1.0.0; }\n"
     );
     const message = await failure(model, "t");
-    expect(message).to.contain("route 'mylib' in @deps must name a registry or one package's content");
+    expect(message).to.contain("route 'mylib' in @deps must name a repository or one package's content");
     expect(message).to.contain("resolves to 2 sources");
   });
 });

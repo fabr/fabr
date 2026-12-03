@@ -20,12 +20,12 @@
 import {
   Reference,
   ResolvedRequirements,
-  ResolvedTarget,
+  hasOwnRequirements,
+  ownRequirements,
   Package,
   nodeNaming,
   builtInProject,
   Dependency,
-  dependencyName,
   requestedConstraint,
   Conflicts,
   NO_CONFLICTS,
@@ -54,6 +54,7 @@ import {
   vexText,
   walkedEdges,
   WalkedEdge,
+  isBuild,
 } from "@fabr-build/core";
 
 /** What a line of the tree may be marked with, and what each mark means. */
@@ -79,7 +80,7 @@ const LOCAL = "36";
  * (`lib<BUILD_TYPE=release>`), spelled as a conflict note spells one. */
 function nameOf(dep: Dependency): string {
   const pkg = dep.package;
-  if (pkg instanceof ResolvedNode && pkg.content.builds !== undefined && pkg.content.configuration) {
+  if (isBuild(pkg) && pkg.content.configuration) {
     return `${pkg.packageName}<${pkg.content.configuration}>`;
   }
   return pkg?.packageName ?? dep.reference.localName;
@@ -106,7 +107,7 @@ export interface DependencyTree {
   /** The versions that conflict in what the name requires. */
   readonly conflicts?: Conflicts;
   /** The edges to the targets each target in the tree reads for their files ({@link targetsReadWithin}). */
-  readonly readFiles?: ReadonlyMap<ResolvedTarget, ReadonlyArray<Dependency>>;
+  readonly readFiles?: ReadonlyMap<ResolvedNode, ReadonlyArray<Dependency>>;
 }
 
 /**
@@ -120,8 +121,8 @@ export interface DependencyTree {
  * source is shown once.
  */
 function requiredAsWritten(
-  target: ResolvedTarget,
-  readFiles: ReadonlyMap<ResolvedTarget, ReadonlyArray<Dependency>>
+  target: ResolvedNode,
+  readFiles: ReadonlyMap<ResolvedNode, ReadonlyArray<Dependency>>
 ): { parts: Map<string, WalkedEdge[]>; conflicts: Conflicts } {
   const { parts, required } = requiredSources(target);
   const read = readFiles.get(target) ?? [];
@@ -134,10 +135,10 @@ function requiredAsWritten(
     const edges: WalkedEdge[] =
       source instanceof TargetRef
         ? read.filter(edge => edge.reference === source).map(edge => ({ edge, whole: true }))
-        : edgesOf([source], [reference]).map(edge => ({ edge, whole: false }));
+        : edgesOf([{ source, reference }]).map(edge => ({ edge, whole: false }));
     sections.set(section, [...(sections.get(section) ?? []), ...edges]);
   }
-  return { parts: sections, conflicts: Conflicts.union(parts.map(part => part.resolved.conflicts)) };
+  return { parts: sections, conflicts: Conflicts.union(parts.flatMap(part => ownRequirements(part)?.conflicts ?? [])) };
 }
 
 /**
@@ -150,7 +151,7 @@ function declaredAsWritten(resolved: ResolvedRequirements): { parts: Map<string,
   for (const { requirement, source, reference } of declaredSources(resolved)) {
     const property = propertyOf(reference ?? source, step => step.target !== undefined);
     const section = property === undefined ? requirement : declName(property);
-    const edges = edgesOf([source], [reference]).map(edge => ({ edge, whole: false }));
+    const edges = edgesOf([{ source, reference }]).map(edge => ({ edge, whole: false }));
     sections.set(section, [...(sections.get(section) ?? []), ...edges]);
   }
   return { parts: sections, conflicts: resolved.conflicts };
@@ -192,19 +193,19 @@ function propertyOf(source: unknown, writtenIn: (step: IModelStep) => boolean): 
 export function sectionsOf(
   title: string,
   resolved: ResolvedRequirements,
-  readFiles: ReadonlyMap<ResolvedTarget, ReadonlyArray<Dependency>> = new Map()
+  readFiles: ReadonlyMap<ResolvedNode, ReadonlyArray<Dependency>> = new Map()
 ): DependencyTree {
   if (!isDenoted(resolved)) {
     return { title, ...declaredAsWritten(resolved), readFiles };
   }
   const denoted = resolved.denoted;
   const [only] = denoted;
-  if (denoted.length === 1 && only instanceof ResolvedTarget) {
+  if (denoted.length === 1 && hasOwnRequirements(only)) {
     return { title, ...requiredAsWritten(only, readFiles), readFiles };
   }
   return {
     title,
-    parts: new Map([["", edgesOf(denoted, resolved.references.get("") ?? []).map(edge => ({ edge, whole: false }))]]),
+    parts: new Map([["", edgesOf(resolved.entries.get("") ?? []).map(edge => ({ edge, whole: false }))]]),
     conflicts: resolved.conflicts,
     readFiles,
   };
@@ -245,13 +246,13 @@ export function renderDependencyTrees(blocks: ReadonlyArray<DependencyTree>, sty
     const nodeOf = nodeNaming(
       sections.flatMap(([, roots]) => roots.flatMap(({ edge }) => (edge.package === undefined ? [] : [edge.package])))
     );
-    const readFor = (target: ResolvedTarget): ReadonlyArray<Dependency> => readFiles.get(target) ?? [];
+    const readFor = (target: ResolvedNode): ReadonlyArray<Dependency> => readFiles.get(target) ?? [];
     const shown = new Set<string>();
     const walk = (requirer: Package | undefined, deps: ReadonlyArray<WalkedEdge>, indent: string): void => {
       deps.forEach(({ edge: dep, whole }, at) => {
         const last = at === deps.length - 1;
         const pkg = dep.package;
-        const provided = requirer !== undefined && requirer.provided.has(dependencyName(dep));
+        const provided = requirer !== undefined && dep.provided !== undefined;
         const text = `${style(DIM, `${indent}${last ? "└── " : "├── "}`)}${label(dep, style)}`;
         if (pkg === undefined) {
           lines.push(marked(text, provided && "p", "n"));

@@ -18,16 +18,27 @@
  */
 
 import { Computable } from "../core/Computable";
+import { FileSetRef } from "../core/FileSetRef";
 import { EMPTY_FILESET, FileSet, IFile } from "../core/FileSet";
-import { Dependency, isPackage, PackageFileSet, ResolvedNode, packageNodeSignature, reachablePackages } from "../core/PackageFileSet";
-import { TargetRef, Unbuilt } from "../core/TargetRef";
-import { ResolvedTarget } from "../context/ResolvedTarget";
+import {
+  Dependency,
+  isPackage,
+  ownRequirements,
+  PackageFileSet,
+  ResolvedNode,
+  packageNodeSignature,
+  reachablePackages,
+} from "../core/PackageFileSet";
+import { TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
 import { RunnableFileSet } from "../core/RunnableFileSet";
 import { HostLink } from "../core/SymlinkFile";
 import { CatalogRepository, catalogRepositoryRegistration } from "./CatalogRepository";
 import patched from "./BuildPatched";
-import { Repository, RepositoryLookup, RepositoryRef } from "../core/Repository";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
+import { Namespace } from "../core/Namespace";
+import { ResolvableRef } from "../core/ResolvableRef";
+
+import { IncompleteRef } from "../core/IncompleteRef";
+import { NamespaceRef } from "../core/NamespaceRef";
 import { Requirement } from "../resolver/Types";
 import { ConflictError, CycleError, FabrError, RequirementResolutionError } from "../core/Errors";
 import { cycleErrorOf } from "../model/ErrorFormatter";
@@ -36,24 +47,28 @@ import { MemoryFile } from "../core/MemoryFS";
 import { BuildCache } from "../core/BuildCache";
 import { Name } from "../core/Name";
 import { ResolvedRequirements, TargetContext } from "../context/index";
-import { BUILD_OPERATION, Constraints, RUN_OVERRIDE } from "../model/Constraints";
+import type { InternalBuildContext } from "../context/BuildContext";
+import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, RUN_OVERRIDE } from "../model/Constraints";
 import { BuildModel } from "../model/BuildModel";
 import { ExecutionContext } from "../model/ExecutionContext";
 import { parseBuildString, parseName } from "../model/Parser";
-import { INameValue, syntheticValue } from "../model/AST";
+import { declName, INameValue, syntheticValue } from "../model/AST";
 import { StringReader } from "../support/StringReader";
 import { toBuildModel } from "../model/ModelBuilder";
 import { LogFormatter, LogLevel } from "../support/Log";
 import { defineRule, PluginContribution, RuleDefinition } from "./Types";
+import type { SyntheticTarget } from "../context/TargetContext";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { IContentPackage, PackageFormat } from "../resolver/PackageFormat";
-import { requestedConstraint, resolveBarePackage, vendPackageRef } from "../resolver/PackageResolver";
-import { RepositoryReader, Resolved, SourceRef } from "../core/Repository";
+import { requestedConstraint, vendPackageRef, getTargetRef } from "../resolver/PackageResolver";
+import { RepositoryReader } from "../core/RepositoryReader";
+import { Resolved } from "../core/PackageFileSet";
+import { SourceRef } from "../core/Namespace";
 import { expect } from "chai";
-import { madeFrom } from "../Fabr";
+import { getFixes, nameEdges } from "../Fabr";
 
 /** A `test_node` script that prints the names in its working directory, one per line, sorted. */
 const LIST_DIRECTORY = 'process.stdout.write(require("fs").readdirSync(".").sort().map(name => name + "\\n").join(""));\n';
@@ -64,7 +79,12 @@ function requirementsOf(resolved: ResolvedRequirements): Map<string, Resolved[]>
   const sections = new Map<string, Resolved[]>();
   for (const source of resolved.denoted) {
     const entries: Array<[string, ReadonlyArray<Resolved>]> =
-      source instanceof ResolvedTarget ? [...source.resolved.sources] : [["", [source]]];
+      ownRequirements(source) !== undefined
+        ? [...ownRequirements(source)!.entries].map(([name, entries]): [string, Resolved[]] => [
+            name,
+            entries.map(each => each.source),
+          ])
+        : [["", [source]]];
     entries.forEach(([name, sources]) => sections.set(name, [...(sections.get(name) ?? []), ...sources]));
   }
   return sections;
@@ -76,10 +96,9 @@ function writtenOnCommandLine(name: string): INameValue {
   return syntheticValue(parseName(name), source, 0, name.length);
 }
 
-/* getRepositoryRef vending is pure — an empty catalog suffices. */
+/* lookup is pure — an empty catalog suffices. */
 const emptyCatalog = new CatalogRepository(
-  "@cat",
-  "build",
+  { name: "@cat", operation: "build" } as unknown as TargetContext,
   new Map([
     [
       "build",
@@ -91,56 +110,58 @@ const emptyCatalog = new CatalogRepository(
           locals: new Map(),
           members: new Map(),
           instances: new Set(),
-          resolvedMembers: new Map(),
-          resolvedEntries: new Map(),
+          frozen: new Map(),
+          frozenResolutions: new Set(),
         },
       },
     ],
   ])
 );
 
-describe("CatalogRepository.getRepositoryRef", () => {
+describe("CatalogRepository.lookup", () => {
   it("claims a plain alias, no projection", () => {
-    const ref = emptyCatalog.getRepositoryRef(Name.fromLiteral("chai"));
-    expect(ref.name.toString()).to.equal("chai");
+    const ref = emptyCatalog.lookup(Name.fromLiteral("chai"));
+    expect(ref.name).to.equal("chai");
     expect(ref.projections).to.be.empty;
   });
 
   it("keys a scoped package by its full name (the '/' is part of the alias)", () => {
-    const ref = emptyCatalog.getRepositoryRef(Name.fromLiteral("@types/node"));
-    expect(ref.name.toString()).to.equal("@types/node");
+    const ref = emptyCatalog.lookup(Name.fromLiteral("@types/node"));
+    expect(ref.name).to.equal("@types/node");
     expect(ref.projections).to.be.empty;
   });
 
   it("packs a trailing ':tail' into the ref as a projection into the pinned package", () => {
-    const ref = emptyCatalog.getRepositoryRef(Name.fromLiteral("typescript:bin/tsc"));
-    expect(ref.name.toString()).to.equal("typescript");
+    const ref = emptyCatalog.lookup(Name.fromLiteral("typescript:bin/tsc"));
+    expect(ref.name).to.equal("typescript");
     expect(ref.projections).to.have.length(1);
     expect(ref.projections[0].pattern.toUnmaskedString()).to.equal("bin/tsc");
     expect(ref.projections[0].prefix).to.equal("");
   });
 
   it("reads a `?` or `!` ending the alias as a marker, and one ending a projection as the pattern's", () => {
-    expect(emptyCatalog.getRepositoryRef(parseName("chai?")).override).to.equal("alternate");
-    expect(emptyCatalog.getRepositoryRef(parseName("chai!")).name.toString()).to.equal("chai");
-    const globbed = emptyCatalog.getRepositoryRef(parseName("typescript:bin/ts?"));
+    expect(emptyCatalog.lookup(parseName("chai?")).override).to.equal("alternate");
+    expect(emptyCatalog.lookup(parseName("chai!")).name).to.equal("chai");
+    const globbed = emptyCatalog.lookup(parseName("typescript:bin/ts?"));
     expect(globbed.override).to.equal(undefined);
-    expect(globbed.name.toString()).to.equal("typescript");
+    expect(globbed.name).to.equal("typescript");
     expect(globbed.projections.map(p => p.pattern.toUnmaskedString())).to.deep.equal(["bin/ts?"]);
-    expect(
-      emptyCatalog.getRepositoryRef(parseName("typescript:README!")).projections.map(p => p.pattern.toUnmaskedString())
-    ).to.deep.equal(["README!"]);
+    expect(emptyCatalog.lookup(parseName("typescript:README!")).projections.map(p => p.pattern.toUnmaskedString())).to.deep.equal([
+      "README!",
+    ]);
   });
 
   it("refuses to vend a write ref (a catalog is read-only)", () => {
-    expect(() => emptyCatalog.getRepositoryPublishRef(Name.fromLiteral("chai:1.0.0"))).to.throw(/not a publish destination/);
+    expect(() =>
+      new IncompleteRef(emptyCatalog, "", undefined, "@dep").getRepositoryPublishRef(Name.fromLiteral("chai:1.0.0"), ":")
+    ).to.throw("'@dep' is not a publish destination (cannot sync to '@dep:chai:1.0.0')");
   });
 });
 
 /**
  * The catalog through the model — the real path (provider + resolveCollection +
- * the consumer's collection point over the backing registries). A backing
- * registry records requirement reads and fetches separately, so a test can
+ * the consumer's collection point over the backing readers). A backing
+ * reader records requirement reads and fetches separately, so a test can
  * prove versions resolve for the whole catalog up front while package contents
  * are fetched only when a member is actually named.
  */
@@ -180,26 +201,27 @@ describe("CatalogRepository (through the model)", () => {
     readContentPackage: (): Computable<IContentPackage<SemverVersion>> => {
       throw new Error("not used");
     },
-    makeRunnable: (pkg: PackageFileSet) => {
-      ran.push(pkg.packageName);
-      ranOver.push(pkg);
-      return Computable.resolve(
-        RunnableFileSet.forEntry(pkg, `${pkg.packageName}/data.txt`, [], new HostLink("node", process.execPath))
-      );
-    },
+  };
+  /** Make the program `pkg` is in the test ecosystem, recording it as run. */
+  const runnableOf = (pkg: PackageFileSet): Computable<RunnableFileSet> => {
+    ran.push(pkg.packageName);
+    ranOver.push(pkg);
+    return Computable.resolve(
+      RunnableFileSet.forEntry(pkg, `${pkg.packageName}/data.txt`, [], new HostLink("node", process.execPath))
+    );
   };
 
-  /* One backing registry per declared `package_repo` target, resolvable by name
+  /* One backing reader per declared `package_repo` target, resolvable by name
    * so a test can inspect the exact instance the catalog used. */
   const backings = new Map<string, BackingRepo>();
-  /** Whether the backing registries resolve a package apart under each operation, as Maven does. */
+  /** Whether the backing readers resolve a package apart under each operation, as Maven does. */
   let sidedEnvironments = false;
   let instances = 0;
   function backing(name: string): BackingRepo {
     let repo = backings.get(name);
     if (!repo) {
       /* Unique identity per INSTANCE: the resolution layer memoizes by
-       * registry identity through the real cache, and each test seeds a fresh
+       * reader identity through the real cache, and each test seeds a fresh
        * fake table under the same declared name. */
       repo = new BackingRepo(`${name}#${++instances}`);
       backings.set(name, repo);
@@ -207,11 +229,17 @@ describe("CatalogRepository (through the model)", () => {
     return repo;
   }
 
+  /** Make the view of `repo` in the configuration of `context`: the same
+   * reader, resolving versions under that configuration's operation. */
+  function operationView(repo: BackingRepo, context: TargetContext): BackingRepo {
+    return Object.create(repo, { operation: { value: context.operation }, context: { value: context } }) as BackingRepo;
+  }
+
   /** What each `pkg@version` requires, for a test that needs a transitive
    * graph; anything unlisted requires nothing. */
   const requirementTable = new Map<string, Requirement[]>();
 
-  class BackingRepo implements Repository, RepositoryReader<SemverVersion, SemverConstraint> {
+  class BackingRepo implements Namespace, RepositoryReader<SemverVersion, SemverConstraint> {
     public readonly format = CAT_FORMAT;
     /** Every requirement read — how a test proves the WHOLE catalog was
      * version-resolved (pinning reads every member) while only named members
@@ -223,8 +251,21 @@ describe("CatalogRepository (through the model)", () => {
 
     constructor(public readonly identity: string) {}
 
-    public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-      return vendPackageRef(this, CAT_FORMAT, name);
+    /** The context of its declaration where a view of it is in another configuration (see {@link operationView}). */
+    public readonly context?: TargetContext;
+
+    public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
+      const vended = vendPackageRef(this, CAT_FORMAT, name);
+      return this.operation === "run"
+        ? getTargetRef(vended, identity =>
+            this.context!.getTargetRef(`@backing:${identity}`, () => Computable.resolve(this.getTarget(identity)))
+          )
+        : vended;
+    }
+
+    /** Get the target a version is: a `test_formatted` of no properties. */
+    public getTarget(name: string): SyntheticTarget {
+      return { type: "test_formatted", name: `@backing:${name}`, properties: {} };
     }
 
     public getRepositoryPublishRef(name: Name): never {
@@ -235,13 +276,22 @@ describe("CatalogRepository (through the model)", () => {
       return Computable.resolve(sidedEnvironments ? `cattest-env ${operation ?? ""}` : "cattest-env");
     }
 
-    /* Members are pinned and delivered as packages: a catalog resolves
-     * build-shaped whatever it is consumed under. */
-    /* These fakes stand in for a registry reached under an ordinary build. */
-    public readonly operation = "build";
+    /* The operation versions are resolved under: `build`, or another in a
+     * view made by {@link operationView}. */
+    public readonly operation: string = "build";
 
-    public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-      return Computable.resolve(undefined).then(() => resolveBarePackage(this, reference));
+    /** Resolve a version under `doc` to its page; under any other operation, to itself. */
+    public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+      const { operation } = this;
+      const { packageName: pkg, version } = selection;
+      if (operation === "doc") {
+        const page = (): Computable<FileSet> => {
+          this.fetched.push(`${pkg}@${version} doc`);
+          return Computable.resolve(new FileSet(new Map([[`${pkg}/doc.html`, MemoryFile.from(`doc of ${pkg}`)]])));
+        };
+        return Computable.resolve(new ResolvedNode({ key: `doc ${selection.content.key}`, plain: true, files: page }, pkg, version));
+      }
+      return Computable.resolve(selection);
     }
 
     public getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
@@ -254,11 +304,6 @@ describe("CatalogRepository (through the model)", () => {
       this.fetched.push(`${pkg}@${versionToString(version)}`);
       return Computable.resolve(new PackageFileSet(new Map([[`${pkg}/data.txt`, contentOf(pkg)]]), pkg, versionToString(version)));
     }
-
-    public fetchFor(pkg: string, version: SemverVersion, operation: string): Computable<FileSet> {
-      this.fetched.push(`${pkg}@${versionToString(version)} ${operation}`);
-      return Computable.resolve(new FileSet(new Map([[`${pkg}/${operation}.html`, MemoryFile.from(`${operation} of ${pkg}`)]])));
-    }
   }
 
   /** Every package a lookup fetched, and every one it made runnable. */
@@ -269,35 +314,47 @@ describe("CatalogRepository (through the model)", () => {
    * whose files are fetched when wanted, and made runnable by the lookup
    * itself.
    */
-  class LookupRepo implements Repository, RepositoryLookup {
-    public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-      const [pkg, version] = name.toBaseString().split(":");
-      return new RepositoryRef(this, { name: pkg, versionConstraint: version });
+  class LookupRepo implements Namespace, TargetSource {
+    private readonly nodes = new Map<string, Computable<ResolvedNode>>();
+
+    constructor(private readonly context: TargetContext) {}
+
+    public lookup(name: Name): TargetRef | IncompleteRef {
+      return new TargetRef(this, name.toBaseString());
     }
 
     public getRepositoryPublishRef(name: Name): never {
       throw new Error(`lookup_repo is not a publish destination ('${name.toDisplayString()}')`);
     }
 
-    public resolve(reference: RepositoryRef): Computable<ResolvedNode> {
-      const { name, versionConstraint } = reference;
-      const version = versionConstraint === "" ? undefined : versionConstraint;
+    /** Get the node of the target `<name>:<version>`: the package's node, its
+     * files fetched when wanted, or under `run` the program it is. */
+    public resolvedTarget(target: string): Computable<ResolvedNode> {
+      let node = this.nodes.get(target);
+      if (node === undefined) {
+        const [name, written] = target.split(":");
+        const version = written === "" ? undefined : written;
+        const pkg = (): Computable<PackageFileSet> => {
+          lookedUp.push(`fetched ${name}`);
+          return Computable.resolve(new PackageFileSet(new Map([[`${name}/data.txt`, contentOf(name)]]), name, version));
+        };
+        node = this.underOperation(new ResolvedNode({ key: `lookup ${target}`, files: pkg }, name, version));
+        this.nodes.set(target, node);
+      }
+      return node;
+    }
+
+    private underOperation(node: ResolvedNode): Computable<ResolvedNode> {
+      if (this.context.operation !== "run") {
+        return Computable.resolve(node);
+      }
+      const program = (): Computable<RunnableFileSet> => node.content.files().then(held => this.makeRunnable(held as PackageFileSet));
       return Computable.resolve(
-        new ResolvedNode(
-          {
-            key: `lookup ${name}@${version ?? ""}`,
-            files: () => {
-              lookedUp.push(`fetched ${name}`);
-              return Computable.resolve(new PackageFileSet(new Map([[`${name}/data.txt`, contentOf(name)]]), name, version));
-            },
-          },
-          name,
-          version
-        )
+        new ResolvedNode({ key: `${node.content.key} program`, files: program, plain: true }, node.packageName, node.version)
       );
     }
 
-    public makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
+    private makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
       lookedUp.push(`ran ${pkg.packageName}`);
       return Computable.resolve(
         RunnableFileSet.forEntry(pkg, `${pkg.packageName}/data.txt`, [], new HostLink("node", process.execPath))
@@ -382,12 +439,12 @@ describe("CatalogRepository (through the model)", () => {
   const providedNames = (provided: ReadonlyArray<SourceRef>, optional: ReadonlyArray<Written>): Map<string, "expected" | "optional"> =>
     new Map([
       ...provided.flatMap((source): Array<[string, "expected"]> =>
-        source instanceof RepositoryRef ? [[source.localName, "expected"]] : []
+        source instanceof ResolvableRef ? [[source.localName, "expected"]] : []
       ),
       ...optional.flatMap(({ opened }): Array<[string, "optional"]> =>
         isPackage(opened)
           ? [[opened.packageName, "optional"]]
-          : opened instanceof RepositoryRef
+          : opened instanceof ResolvableRef
             ? [[opened.localName, "optional"]]
             : []
       ),
@@ -397,11 +454,11 @@ describe("CatalogRepository (through the model)", () => {
   /** Each written source with what it opens to, and the `provided` sources. */
   interface Written {
     reference: SourceRef;
-    opened: SourceRef | Unbuilt;
+    opened: SourceRef | Unbuilt | FileSetRef;
   }
   const written = (
     context: TargetContext,
-    open: (target: TargetRef) => Computable<ReadonlyArray<SourceRef | Unbuilt>>
+    open: (target: TargetRef) => Computable<ReadonlyArray<SourceRef | Unbuilt | FileSetRef>>
   ): Computable<[Written[], SourceRef[], Written[]]> =>
     Computable.forAll(
       [context.getFileProperty("deps"), context.getFileProperty("provided"), context.getFileProperty("optional")],
@@ -424,8 +481,8 @@ describe("CatalogRepository (through the model)", () => {
   const carriedAmong = (entries: ReadonlyArray<Written>): Dependency[] =>
     entries.flatMap(({ reference, opened }): Dependency[] =>
       isPackage(opened)
-        ? [{ reference: reference as TargetRef | RepositoryRef, package: opened }]
-        : opened instanceof RepositoryRef
+        ? [{ reference: reference as TargetRef | ResolvableRef, package: opened }]
+        : opened instanceof ResolvableRef
           ? [{ reference: opened }]
           : []
     );
@@ -441,15 +498,17 @@ describe("CatalogRepository (through the model)", () => {
         },
       }),
     evaluate: (context: TargetContext) =>
-      written(context, target => target.materialize()).then(
+      written(context, target => target.materialize(context)).then(
         ([sources, provided, optional]) =>
           new PackageFileSet(
             new Map([[`${context.name}/data.txt`, contentOf(context.name)]]),
             context.name,
             undefined,
-            carriedAmong(sources) as Array<Dependency<PackageFileSet>>,
-            undefined,
-            providedNames(provided, optional)
+            ((names): Array<Dependency<PackageFileSet>> =>
+              (carriedAmong(sources) as Array<Dependency<PackageFileSet>>).map(dep => {
+                const marked = names.get(dep.reference.localName);
+                return marked === undefined ? dep : { ...dep, provided: marked };
+              }))(providedNames(provided, optional))
           )
       ),
   };
@@ -584,7 +643,7 @@ describe("CatalogRepository (through the model)", () => {
   /* A `test_stated` whose rule declares the package it builds, in the test format. */
   const formattedRule: RuleDefinition = defineRule({
     type: "test_formatted",
-    properties: {},
+    properties: { BUILD_OPERATION: "build" },
     requirements: context =>
       Computable.resolve({
         build: { dependencies: context.getPackageProperty("deps") },
@@ -598,6 +657,53 @@ describe("CatalogRepository (through the model)", () => {
         );
       }),
   });
+  /* What a `test_formatted` target is under `run`: the program of what it builds under `build`. */
+  const formattedRunRule: RuleDefinition = defineRule({
+    type: "test_formatted",
+    properties: { BUILD_OPERATION: "run" },
+    requirements: context => ({
+      run: { pkg: context.getPackageSelf(BUILD_OVERRIDE) },
+      permissive: true,
+    }),
+    evaluateMaterialized: (_context, { pkg }) =>
+      runnableOf(pkg.find((source): source is PackageFileSet => source instanceof PackageFileSet)!),
+  });
+  /* What a `test_tagged` target's run rule read of its `tag`, by the target's name. */
+  const taggedRuns: string[] = [];
+  /* How each `test_tagged` run is reported, and the target its work is kept and forced as. */
+  const taggedReports: string[] = [];
+  /* A package of one file, `data.txt`, holding its name. */
+  const taggedRule: RuleDefinition = defineRule({
+    type: "test_tagged",
+    properties: { BUILD_OPERATION: "build" },
+    requirements: context => Computable.resolve({ result: { package: context.name, format: CAT_FORMAT } }),
+    evaluateResolved: context =>
+      Computable.resolve(packageCarrying(context.name, new Map([["data.txt", MemoryFile.from(context.name)]]), [])),
+  });
+  /* What a `test_tagged` target is under `run`: the program of what it builds under `build`, its `tag` recorded. */
+  const taggedRunRule: RuleDefinition = defineRule({
+    type: "test_tagged",
+    properties: { BUILD_OPERATION: "run" },
+    requirements: context => ({
+      run: { pkg: context.getPackageSelf(BUILD_OVERRIDE) },
+    }),
+    evaluateMaterialized: (context, { pkg }) =>
+      context.getProperty("tag").then(tag => {
+        taggedRuns.push(`${context.name} ${tag?.toDisplayString() ?? ""}`);
+        const task = context.taskDescription();
+        taggedReports.push(
+          `${[...(task.subtargetNames ?? []), declName(task.target)].join(" for ")} as ${declName(context.getDeclaredContext().target)}`
+        );
+        const built = pkg.find((source): source is PackageFileSet => source instanceof PackageFileSet)!;
+        return RunnableFileSet.forEntry(built, "data.txt", [], new HostLink("node", process.execPath));
+      }),
+  });
+  /* A type with a rule under `build` alone. */
+  const buildOnlyRule: RuleDefinition = {
+    type: "test_buildonly",
+    properties: { BUILD_OPERATION: "build" },
+    evaluate: context => Computable.resolve(new PackageFileSet(new Map(), context.name)),
+  };
   /* The `test_stated` targets whose build fails. */
   const statedFailing = new Set<string>();
   /* A package carrying requirements its rule reads as private `deps` and does
@@ -652,11 +758,23 @@ describe("CatalogRepository (through the model)", () => {
         builtRule,
         statedRule,
         formattedRule,
+        formattedRunRule,
+        buildOnlyRule,
         driftRule,
+        taggedRule,
+        taggedRunRule,
       ],
       repositories: [
-        { type: "package_repo", provider: (context: TargetContext) => Computable.resolve(backing(context.name)) },
-        { type: "lookup_repo", provider: () => Computable.resolve(new LookupRepo()) },
+        {
+          type: "package_repo",
+          provider: (context: TargetContext) =>
+            Computable.resolve(
+              context.operation === "run" || context.operation === "doc"
+                ? operationView(backing(context.name), context)
+                : backing(context.name)
+            ),
+        },
+        { type: "lookup_repo", provider: (context: TargetContext) => Computable.resolve(new LookupRepo(context)) },
         catalogRepositoryRegistration,
       ],
     },
@@ -695,6 +813,8 @@ describe("CatalogRepository (through the model)", () => {
     "targetdef test_built { deps = PACKAGES; version = STRING; }\n" +
     "targetdef test_stated { deps = PACKAGES; }\n" +
     "targetdef test_formatted { deps = PACKAGES; }\n" +
+    "targetdef test_buildonly { }\n" +
+    "targetdef test_tagged { tag = STRING; }\n" +
     "targetdef test_drift { deps = PACKAGES; }\n" +
     "targetdef patched { srcs = REQUIRED PACKAGES; patches = FILES; run = COMMAND; env = MAP; fixes = STRING; }\n";
 
@@ -708,6 +828,8 @@ describe("CatalogRepository (through the model)", () => {
     ranOver.length = 0;
     lookedUp.length = 0;
     statedBuilt.length = 0;
+    taggedRuns.length = 0;
+    taggedReports.length = 0;
     statedFailing.clear();
     lastDeps = undefined;
     lastDepSets = [];
@@ -736,10 +858,10 @@ describe("CatalogRepository (through the model)", () => {
   it("lists its members by address, fetching none", async () => {
     const model = build("package_repo @backing { }\ncatalog @cat { deps = @backing:foo @backing:bar -> baz; }\n");
     const [namespace] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@cat"));
-    expect(namespace).to.be.instanceOf(PartialRepositoryRef);
-    const children = await (namespace as PartialRepositoryRef).children();
+    expect(namespace).to.be.instanceOf(NamespaceRef);
+    const children = await (namespace as NamespaceRef).children();
     expect([...children.keys()]).to.deep.equal(["baz", "foo"]);
-    expect((children.get("baz") as RepositoryRef).toString()).to.equal("baz");
+    expect((children.get("baz") as ResolvableRef).toString()).to.equal("baz");
     expect(backings.get("@backing")!.materialized).to.deep.equal([]);
   });
 
@@ -762,9 +884,9 @@ describe("CatalogRepository (through the model)", () => {
     );
     requirementTable.set("foo@1.0.0", [{ name: "bar", versionConstraint: "1.0.0" }]);
     await model.getConfig(Constraints.of({ BUILD_OPERATION: "files" }), execution).materialize(writtenOnCommandLine("a"));
-    const delivered = lastDepSets[0] as PackageFileSet;
-    expect(delivered.packageName).to.equal("foo");
-    expect(delivered.dependencies).to.deep.equal([]);
+    /* Read for its files: plain files, no package and no closure. */
+    expect(lastDepSets[0]).to.not.be.instanceOf(PackageFileSet);
+    expect([...lastDepSets[0]].map(([name]) => name)).to.deep.equal(["foo/data.txt"]);
     expect(backings.get("@backing")!.fetched).to.deep.equal(["foo@1.0.0"]);
   });
 
@@ -780,23 +902,19 @@ describe("CatalogRepository (through the model)", () => {
   });
 
   describe("a catalog's two collections", () => {
-    /** Get the collection the catalog answers `foo` from for a consumer's `side`. */
-    async function collectionFor(model: BuildModel, side: string): Promise<unknown> {
-      const [ref] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@cat"));
-      const catalog = (ref as PartialRepositoryRef).repository as CatalogRepository;
-      return (await catalog.member(catalog.getRepositoryRef(Name.fromLiteral("foo")), side)).collection;
-    }
+    const source = "package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo; }\n" + "test_deps a { deps = @cat:foo; }\n";
 
-    it("is one collection where its registries resolve the entries alike for both", async () => {
-      const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo; }\n");
-      expect(await collectionFor(model, "build")).to.equal(await collectionFor(model, "run"));
+    it("is one collection where its readers resolve the entries alike for both", async () => {
+      const model = build(source);
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
       expect(backings.get("@backing")!.requested).to.deep.equal(["foo"]);
     });
 
-    it("is two where a registry resolves them apart under each operation", async () => {
-      const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo; }\n");
+    it("is two where a reader resolves them apart under each operation", async () => {
+      const model = build(source);
       sidedEnvironments = true;
-      expect(await collectionFor(model, "build")).to.not.equal(await collectionFor(model, "run"));
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+      expect(backings.get("@backing")!.requested).to.deep.equal(["foo", "foo"]);
     });
   });
 
@@ -878,6 +996,39 @@ describe("CatalogRepository (through the model)", () => {
       graph();
       await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("both"));
       expect([...backings.get("@backing")!.fetched].sort()).to.include.members(["x@1.0.0", "x@2.0.0"]);
+    });
+
+    it("counts the catalog's written versions for each side, where its reader resolves the sides apart", async () => {
+      const model = build(
+        "package_repo @backing { }\n" +
+          "catalog @cat { deps = @backing:a @backing:b @backing:x:2.0.0 @backing:x:1.0.0?; }\n" +
+          "test_deps both { deps = @cat:a @cat:b; }\n"
+      );
+      sidedEnvironments = true;
+      graph();
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("both"));
+      expect([...backings.get("@backing")!.fetched].sort()).to.include.members(["x@1.0.0", "x@2.0.0"]);
+    });
+
+    it("still refuses two versions the catalog does not write, where its reader resolves the sides apart", async () => {
+      const model = build(source);
+      sidedEnvironments = true;
+      graph();
+      const { message } = await failure(model, "both");
+      expect(message).to.contain("x is required as '^1.0.0' and as '^2.0.0', and no one version is both");
+    });
+
+    it("counts the catalog's written versions where a direct reference reaches what a member does", async () => {
+      /* The direct reference to y is pinned at the catalog's selection, so y's
+       * closure is one node however it is reached. */
+      const model = build(
+        "package_repo @backing { }\n" +
+          "catalog @cat { deps = @backing:a @backing:b @backing:x:2.0.0 @backing:x:1.0.0?; }\n" +
+          "test_deps both { deps = @cat:a @cat:b @backing:y:1.0.0; }\n"
+      );
+      graph();
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("both"));
+      expect([...backings.get("@backing")!.fetched].sort()).to.include.members(["x@1.0.0", "x@2.0.0", "y@1.0.0"]);
     });
 
     it("suggests only the versions shipped and not yet written", async () => {
@@ -967,9 +1118,9 @@ describe("CatalogRepository (through the model)", () => {
       expect(found[0].packages.map(pkg => pkg.packageName)).to.not.include("openai");
       /* What would answer it is recorded, as a reference nothing resolves. */
       const peer = found[0].getDependency("openai");
-      expect([found[0].provided.get("openai"), peer?.reference.toString()]).to.deep.equal(["optional", "openai:1.0.0"]);
+      expect([peer?.provided, peer?.reference.toString()]).to.deep.equal(["optional", "openai:1.0.0"]);
       expect(peer?.package).to.equal(undefined);
-      expect(peer?.reference).to.be.instanceOf(RepositoryRef);
+      expect(peer?.reference).to.be.instanceOf(ResolvableRef);
       expect(backings.get("@backing")!.materialized).to.not.include("openai");
     });
   });
@@ -1095,6 +1246,14 @@ describe("CatalogRepository (through the model)", () => {
     expect(repo.materialized).to.deep.equal(["foo"]);
   });
 
+  it("declares a member as the catalog's entry writes it, not as the version it selected", async () => {
+    const model = build(
+      "package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo:^1.0.0; }\n" + "test_deps a { deps = @cat:foo; }\n"
+    );
+    await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+    expect(lastDeclared).to.deep.equal([{ name: "foo", versionConstraint: "^1.0.0" }]);
+  });
+
   it("pins two versions of one package side by side, each addressed by its written alias", async () => {
     /* The address is what must be unique in a catalog, not the package behind
      * it: an entry written with a rename is keyed — and delivered — under that
@@ -1133,7 +1292,7 @@ describe("CatalogRepository (through the model)", () => {
     const [foo, semver] = lastDepSets as PackageFileSet[];
     expect(semver.packageId).to.equal("semver@7.6.0");
     expect(foo.packages.map(dep => dep.packageId)).to.deep.equal(["semver-old@7.5.0"]);
-    /* Its content is the package's it renames, asked of the registry by that name. */
+    /* Its content is the package's it renames, asked of the reader by that name. */
     expect(await foo.packages[0].readFile("semver/data.txt")).to.equal("semver");
     expect([...backings.get("@backing")!.fetched].sort()).to.deep.equal(["foo@1.0.0", "semver@7.5.0", "semver@7.6.0"]);
   });
@@ -1252,6 +1411,18 @@ describe("CatalogRepository (through the model)", () => {
       const [lib, foo] = lastDepSets as PackageFileSet[];
       expect(edges(lib)).to.deep.equal(["bar@1.0.0"]);
       expect(edges(foo)).to.deep.equal(["bar@2.0.0"]);
+    });
+
+    it("takes a member a build's edge is bound to where the consumer resolves builds alone", async () => {
+      const model = build(
+        "package_repo @backing { }\n" +
+          "catalog @cat { deps = @backing:foo:1.0.0; }\n" +
+          "test_pkg lib { deps = @cat:foo; }\n" +
+          "test_deps a { deps = lib; }\n"
+      );
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+      const [lib] = lastDepSets as PackageFileSet[];
+      expect(edges(lib)).to.deep.equal(["foo@1.0.0"]);
     });
 
     it("pins a carried requirement without making it a member", async () => {
@@ -1395,16 +1566,126 @@ describe("CatalogRepository (through the model)", () => {
       expect(statedBuilt).to.deep.equal(["lib"]);
     });
 
-    it("refuses as a runnable a member whose rule declares no format, naming the catalog, before building it", async () => {
-      const model = build("test_stated lib { }\n" + "catalog @cat { deps = lib; }\n" + "test_run a { tool = @cat:lib; }\n");
+    it("runs a patched member, directly and through the catalog, as the type of the version it patches", async () => {
+      const model = build(
+        "package_repo @backing { }\n" +
+          "test_patch fix { }\n" +
+          "patched foo { srcs = @backing:foo:1.0.0; patches = fix; }\n" +
+          "catalog @cat { deps = foo; }\n" +
+          "test_run a { tool = @cat:foo; }\n" +
+          "test_run b { tool = foo; }\n"
+      );
+      patchTexts.set(
+        "fix",
+        [
+          "--- a/foo/data.txt",
+          "+++ b/foo/data.txt",
+          "@@ -1 +1 @@",
+          "-foo",
+          "\\ No newline at end of file",
+          "+foo, patched",
+          "\\ No newline at end of file",
+          "",
+        ].join("\n")
+      );
+      for (const name of ["a", "b"]) {
+        await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine(name));
+        expect(lastTool).to.be.instanceOf(RunnableFileSet);
+        expect(await Promise.resolve(lastTool!.getFile("foo/data.txt")!.readString())).to.equal("foo, patched");
+      }
+    });
+
+    it("runs a patched target with the rules of the target it patches, reading that target's properties", async () => {
+      const model = build(
+        "test_tagged base { tag = original; }\n" +
+          "test_patch fix { }\n" +
+          "patched p { srcs = base; patches = fix; }\n" +
+          "test_run a { tool = p; }\n"
+      );
+      patchTexts.set(
+        "fix",
+        [
+          "--- a/data.txt",
+          "+++ b/data.txt",
+          "@@ -1 +1 @@",
+          "-base",
+          "\\ No newline at end of file",
+          "+base, patched",
+          "\\ No newline at end of file",
+          "",
+        ].join("\n")
+      );
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+      expect(taggedRuns).to.deep.equal(["p original"]);
+      expect(taggedReports).to.deep.equal(["p as p"]);
+      expect(await Promise.resolve(lastTool!.getFile("data.txt")!.readString())).to.equal("base, patched");
+    });
+
+    it("reads the properties of a catalog's member a patched target is made from, through the reference the catalog holds", async () => {
+      const model = build(
+        "test_tagged base { tag = original; }\n" +
+          "catalog @cat { deps = base; }\n" +
+          "test_patch fix { }\n" +
+          "patched p { srcs = @cat:base; patches = fix; }\n" +
+          "test_run a { tool = p; }\n"
+      );
+      patchTexts.set(
+        "fix",
+        [
+          "--- a/data.txt",
+          "+++ b/data.txt",
+          "@@ -1 +1 @@",
+          "-base",
+          "\\ No newline at end of file",
+          "+base, patched",
+          "\\ No newline at end of file",
+          "",
+        ].join("\n")
+      );
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+      expect(taggedRuns).to.deep.equal(["p original"]);
+    });
+
+    it("names a member's program's requirement on itself as the member, for a walk to follow", async () => {
+      const model = build(
+        "package_repo @backing { }\n" +
+          "test_patch fix { }\n" +
+          "patched foo { srcs = @backing:foo:1.0.0; patches = fix; }\n" +
+          "catalog @cat { deps = foo; }\n"
+      );
+      const resolved = await model
+        .getConfig(Constraints.of({}), execution)
+        .resolve(writtenOnCommandLine("@cat:foo<BUILD_OPERATION=run>"));
+      expect(nameEdges(resolved, () => []).map(({ edge }) => [edge.reference.toString(), edge.package?.packageName])).to.deep.equal([
+        ["@cat:foo", "foo"],
+      ]);
+    });
+
+    it("names a member and a version under run as the configuration names them", async () => {
+      const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo; }\n");
+      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "run" }), execution) as InternalBuildContext;
+      const refs = await Computable.forAll(
+        [config.lookupFileValue(parseName("@cat:foo"), undefined), config.lookupFileValue(parseName("@backing:foo:1.0.0"), undefined)],
+        (member, version) => [...member, ...version]
+      );
+      expect(refs.map(ref => ref.toString())).to.deep.equal(["@cat:foo", "@backing:foo:1.0.0"]);
+    });
+
+    it("keeps a rename and a marker written on a version under run", async () => {
+      const model = build("package_repo @backing { }\n");
+      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "run" }), execution) as InternalBuildContext;
+      const [ref] = await config.lookupFileValue(parseName("@backing:foo:1.0.0! -> bar"), undefined);
+      expect(ref).to.be.instanceOf(TargetRef);
+      expect([ref.toString(), (ref as TargetRef).override]).to.deep.equal(["@backing:foo:1.0.0 -> bar", "force"]);
+    });
+
+    it("refuses as a runnable a member whose type has no rule under run", async () => {
+      const model = build("test_buildonly lib { }\n" + "catalog @cat { deps = lib; }\n" + "test_run a { tool = @cat:lib; }\n");
       try {
         await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
         expect.fail("expected the member to be refused as a runnable");
       } catch (err) {
-        expect((rootCauseOf(err) as Error).message).to.equal(
-          "@cat member 'lib' is built by a rule that does not say what format of package it builds, so @cat cannot make it runnable"
-        );
-        expect(statedBuilt).to.deep.equal([]);
+        expect((rootCauseOf(err) as Error).message).to.equal("No rule matches target '@cat:lib' of type 'test_buildonly' under 'run'");
       }
     });
 
@@ -1468,8 +1749,8 @@ describe("CatalogRepository (through the model)", () => {
         name.length
       );
       const [target] = (await model.getConfig(Constraints.of({}), execution).resolve(written)).denoted;
-      const [foo] = (target as ResolvedTarget).resolved.sources.get("dependencies") as PackageFileSet[];
-      const [fooReference] = (target as ResolvedTarget).resolved.references.get("dependencies")!;
+      const [foo] = ownRequirements(target)!.getSources("dependencies") as PackageFileSet[];
+      const [{ reference: fooReference }] = ownRequirements(target)!.entries.get("dependencies")!;
       expect(requestedConstraint(fooReference)).to.equal("1.0.0");
       expect(requestedConstraint(foo.dependencies[0].reference)).to.equal("^1.0.0");
     });
@@ -1584,9 +1865,9 @@ describe("CatalogRepository (through the model)", () => {
       await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
       const lib = lastDepSets[0] as PackageFileSet;
       expect(edges(lib)).to.deep.equal(["host@1.0.0"]);
-      expect([...lib.provided].map(([name, expected]) => [expected, lib.getDependency(name)!.package!.packageId])).to.deep.equal([
-        ["expected", "host@1.0.0"],
-      ]);
+      expect(
+        lib.dependencies.filter(dep => dep.provided !== undefined).map(dep => [dep.provided, dep.package!.packageId])
+      ).to.deep.equal([["expected", "host@1.0.0"]]);
     });
 
     it("binds the consuming target's own package of that name, whatever supplies it", async () => {
@@ -1659,7 +1940,7 @@ describe("CatalogRepository (through the model)", () => {
       const model = build("test_pkg host { }\n" + "test_pkg lib { optional = host; }\n" + "test_deps a { deps = lib host; }\n");
       await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
       const lib = lastDepSets.find(set => set instanceof PackageFileSet && set.packageName === "lib") as PackageFileSet;
-      expect(lib.provided.get("host")).to.equal("optional");
+      expect(lib.getDependency("host")?.provided).to.equal("optional");
       expect(edges(lib)).to.deep.equal(["host@*"]);
     });
 
@@ -1731,10 +2012,10 @@ describe("CatalogRepository (through the model)", () => {
     it("are resolved with their conflicts, and refused where the target is built", async () => {
       const config = build(libs + "test_deps a { deps = old new; }\n").getConfig(Constraints.of({}), execution);
       const [target] = (await config.resolve(writtenOnCommandLine("a"))).denoted;
-      expect(target).to.be.instanceOf(ResolvedTarget);
-      expect(
-        [...(target as ResolvedTarget).resolved.conflicts.versions].map(([pkg, versions]) => [pkg, [...versions].sort()])
-      ).to.deep.equal([["bar", ["1.0.0", "1.2.0"]]]);
+      expect(ownRequirements(target)).to.not.equal(undefined);
+      expect([...ownRequirements(target)!.conflicts.versions].map(([pkg, versions]) => [pkg, [...versions].sort()])).to.deep.equal([
+        ["bar", ["1.0.0", "1.2.0"]],
+      ]);
       expect(await outcome(build(libs + "test_deps a { deps = old new; }\n"))).to.contain("no one version is both");
     });
 
@@ -1820,7 +2101,7 @@ describe("CatalogRepository (through the model)", () => {
         (err: Error) => (rootCauseOf(err) as Error).message
       );
 
-    it("refuses a registry's package bound, by its name, to a target that builds no package", async () => {
+    it("refuses a reader's package bound, by its name, to a target that builds no package", async () => {
       /* foo requires a package called `notes`, and the project has a target
        * of that name, so the requirement is bound to it. What the target
        * builds is known when it is built, and it is no package. */
@@ -1879,7 +2160,7 @@ describe("CatalogRepository (through the model)", () => {
       ["files", "test_patch"],
       ["a package", "test_built"],
     ]) {
-      it(`refuses a registry's package required beside a target of its name that builds ${builds}`, async () => {
+      it(`refuses a reader's package required beside a target of its name that builds ${builds}`, async () => {
         const model = build(`package_repo @backing { }\n${type} notes { }\ntest_deps a { deps = @backing:notes:1.0.0 notes; }\n`);
         expect(await refusal(model)).to.equal(
           "'notes' is required here as two different packages (from '@backing:notes:1.0.0' and 'notes')"
@@ -1894,7 +2175,7 @@ describe("CatalogRepository (through the model)", () => {
       });
     }
 
-    it("refuses a forced target that builds no package where a registry's package was asked for", async () => {
+    it("refuses a forced target that builds no package where a reader's package was asked for", async () => {
       const model = build(
         "package_repo @backing { }\n" + "test_patch notes { }\n" + "test_deps a { deps = @backing:notes:1.0.0; also = notes!; }\n"
       );
@@ -1944,7 +2225,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(await refusal(model)).to.equal("'lib' builds a package and other things beside it");
     });
 
-    it("gives the name to a target that is forced, in place of the registry's package", async () => {
+    it("gives the name to a target that is forced, in place of the reader's package", async () => {
       const model = build(
         "package_repo @backing { }\n" + "test_built notes { }\n" + "test_deps a { deps = @backing:notes:1.0.0; also = notes!; }\n"
       );
@@ -1953,7 +2234,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(backings.get("@backing")!.fetched).to.deep.equal([]);
     });
 
-    it("accepts a target written as an alternate alongside the registry's package, and delivers nothing for it", async () => {
+    it("accepts a target written as an alternate alongside the reader's package, and delivers nothing for it", async () => {
       const model = build(
         "package_repo @backing { }\n" +
           "test_built notes { }\n" +
@@ -1964,7 +2245,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(entries()).to.deep.equal(["lib@*", "notes@1.0.0"]);
     });
 
-    it("uses the registry's package where the target beside it is marked an alternate", async () => {
+    it("uses the reader's package where the target beside it is marked an alternate", async () => {
       const model = build(
         "package_repo @backing { }\n" + "test_built notes { }\n" + "test_deps a { deps = notes? @backing:notes:1.0.0; }\n"
       );
@@ -1972,7 +2253,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(entries()).to.deep.equal(["notes@1.0.0"]);
     });
 
-    it("gives the name to the target where the registry's package is marked an alternate", async () => {
+    it("gives the name to the target where the reader's package is marked an alternate", async () => {
       const model = build(
         "package_repo @backing { }\n" + "test_built notes { }\n" + "test_deps a { deps = @backing:notes:1.0.0? notes; }\n"
       );
@@ -1981,7 +2262,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(backings.get("@backing")!.fetched).to.deep.equal([]);
     });
 
-    it("gives the name to the registry's package where it is forced, which then answers for the target", async () => {
+    it("gives the name to the reader's package where it is forced, which then answers for the target", async () => {
       const model = build(
         "package_repo @backing { }\n" + "test_patch notes { }\n" + "test_deps a { deps = @backing:notes:1.0.0!; also = notes; }\n"
       );
@@ -1990,7 +2271,7 @@ describe("CatalogRepository (through the model)", () => {
     });
 
     for (const type of ["test_deps", "test_sealed"]) {
-      it(`refuses two versions of a registry's package required directly, whether or not judged strictly (${type})`, async () => {
+      it(`refuses two versions of a reader's package required directly, whether or not judged strictly (${type})`, async () => {
         const model = build(`package_repo @backing { }\n${type} a { deps = @backing:x:1.0.0 @backing:x:2.0.0; }\n`);
         expect(await refusal(model)).to.equal(
           "'x' is required here as two different packages (from '@backing:x:1.0.0' and '@backing:x:2.0.0')"
@@ -2073,7 +2354,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(entries()).to.deep.equal(["x@1.0.0"]);
     });
 
-    it("refuses a target and a registry's package both forced under one name", async () => {
+    it("refuses a target and a reader's package both forced under one name", async () => {
       const model = build(
         "package_repo @backing { }\n" + "test_built notes { }\n" + "test_deps a { deps = @backing:notes:1.0.0!; also = notes!; }\n"
       );
@@ -2096,7 +2377,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(lastDepSets.map(set => set instanceof PackageFileSet)).to.deep.equal([true, false]);
     });
 
-    it("accepts a target as an alternate where a registry's packages are resolved too", async () => {
+    it("accepts a target as an alternate where a reader's packages are resolved too", async () => {
       const model = build(
         "package_repo @backing { }\n" +
           "test_built notes { }\n" +
@@ -2134,7 +2415,7 @@ describe("CatalogRepository (through the model)", () => {
       "deps = @backing:host:1.0.0! @backing:plugin; also = host",
       "deps = host @backing:plugin; also = @backing:host:1.0.0!",
     ]) {
-      it(`answers a provided requirement with the forced registry package, whichever list holds it (${lists})`, async () => {
+      it(`answers a provided requirement with the forced reader package, whichever list holds it (${lists})`, async () => {
         const model = build(`package_repo @backing { }\ntest_built host { }\ntest_deps a { ${lists}; }\n`);
         requirementTable.set("plugin@1.0.0", [{ name: "host", versionConstraint: "^1.0.0", provided: "expected" }]);
         expect(await refusal(model)).to.equal(undefined);
@@ -2145,7 +2426,7 @@ describe("CatalogRepository (through the model)", () => {
       });
     }
 
-    it("refuses a target's own requirement on a registry's package bound to a target that builds no package", async () => {
+    it("refuses a target's own requirement on a reader's package bound to a target that builds no package", async () => {
       /* lib asked for the package `notes`; here that name is the target's. */
       const model = build(
         "package_repo @backing { }\n" +
@@ -2167,7 +2448,7 @@ describe("CatalogRepository (through the model)", () => {
         expect(names()).to.deep.equal([["notes-debug.txt"], ["notes-release.txt"]]);
       });
 
-      it("is its files, with no name: a registry's package of that name stands with it", async () => {
+      it("is its files, with no name: a reader's package of that name stands with it", async () => {
         const model = build(
           "package_repo @backing { }\n" + "test_built notes { }\n" + "test_mixed a { srcs = notes; deps = @backing:notes:1.0.0; }\n"
         );
@@ -2177,7 +2458,7 @@ describe("CatalogRepository (through the model)", () => {
         expect(entries()).to.deep.equal(["notes@1.0.0"]);
       });
 
-      it("delivers a registry's package as its own files, with nothing it requires fetched", async () => {
+      it("delivers a reader's package as its own files, with nothing it requires fetched", async () => {
         const model = build("package_repo @backing { }\n" + "test_mixed a { srcs = @backing:foo:1.0.0; }\n");
         requirementTable.set("foo@1.0.0", [{ name: "bar", versionConstraint: "^1.0.0" }]);
         expect(await refusal(model)).to.equal(undefined);
@@ -2196,7 +2477,7 @@ describe("CatalogRepository (through the model)", () => {
         expect(await refusal(model)).to.equal("internal: 'srcs' of test_wrongtype is not declared PACKAGES, and is read as packages");
       });
 
-      it("projects through a global naming a target and a registry's package, delivering both", async () => {
+      it("projects through a global naming a target and a reader's package, delivering both", async () => {
         const model = build(
           "package_repo @backing { }\n" +
             "test_built notes { }\n" +
@@ -2207,7 +2488,7 @@ describe("CatalogRepository (through the model)", () => {
         expect(names().sort()).to.deep.equal([["notes/data.txt"], ["x/data.txt"]]);
       });
 
-      it("attributes a registry reference it cannot deliver to the reference", async () => {
+      it("attributes a reader reference it cannot deliver to the reference", async () => {
         const model = build("package_repo @backing { }\n" + "test_mixed a { srcs = @backing:x:1.0.0 -> z; }\n");
         const failure = await Promise.resolve(
           model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"))
@@ -2392,7 +2673,7 @@ describe("CatalogRepository (through the model)", () => {
 
     it("is bound by the consumer's own pin where the package was built in another configuration", async () => {
       /* lib<MODE=x> carries its reference as @backing under MODE=x: the same
-       * registry, which resolves it with the consumer's pin. */
+       * reader, which resolves it with the consumer's pin. */
       const model = build(
         "default MODE = plain;\n" +
           "package_repo @backing { }\n" +
@@ -2571,6 +2852,21 @@ describe("CatalogRepository (through the model)", () => {
       expect(await outcomeOf(model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a")))).to.equal("");
     });
 
+    it("refuses two catalogs whose selections of one package differ, each reached through a build", async () => {
+      const model = build(
+        "package_repo @backing { }\n" +
+          "catalog @one { deps = @backing:foo:1.0.0 @backing:baz:1.2.0; }\n" +
+          "catalog @two { deps = @backing:bar:1.0.0 @backing:baz:1.3.0; }\n" +
+          "test_pkg libA { deps = @one:foo; }\n" +
+          "test_pkg libB { deps = @two:bar; }\n" +
+          "test_deps a { deps = libA libB; }\n"
+      );
+      requirementTable.set("foo@1.0.0", [{ name: "baz", versionConstraint: "^1.0.0" }]);
+      requirementTable.set("bar@1.0.0", [{ name: "baz", versionConstraint: "^1.0.0" }]);
+      const message = await outcomeOf(model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a")));
+      expect(message).to.contain("baz is required at 1.2.0 and 1.3.0");
+    });
+
     it("refuses two catalogs whose selections of one package differ, each reached through two members", async () => {
       const model = build(
         "package_repo @backing { }\n" +
@@ -2672,7 +2968,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(await text(dependency(foo, "bar")!, "bar/data.txt")).to.equal("bar, patched");
     });
 
-    it("leaves a build's written registry range the consumer's to select", async () => {
+    it("leaves a build's written reader range the consumer's to select", async () => {
       const model = build(
         "package_repo @backing { }\n" +
           "test_stated lib { deps = @backing:foo:^1.0.0; }\n" +
@@ -2740,7 +3036,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(backings.get("@backing")!.fetched).to.deep.equal([]);
     });
 
-    it("declares the advisories its build fixes in the package it is made from, for an audit to read unbuilt", async () => {
+    it("is built from the version it patches, with the advisories its build fixes, for an audit to read unbuilt", async () => {
       const model = build(
         "package_repo @backing { }\n" +
           "test_patch fix { }\n" +
@@ -2750,10 +3046,31 @@ describe("CatalogRepository (through the model)", () => {
       patchTexts.set("fix", rewrite("foo", "foo, patched"));
       const resolved = await model.getConfig(Constraints.of({}), execution).resolve(writtenOnCommandLine("app"));
       const [foo] = requirementsOf(resolved).get("dependencies") as ResolvedNode[];
-      const made = madeFrom(foo);
-      expect(made?.from.packageId).to.equal("foo@1.0.0");
-      expect(made?.fixes).to.deep.equal(["GHSA-aaaa-bbbb-cccc", "CVE-2026-0001"]);
+      const { selection, builds } = foo.content;
+      expect([selection?.name, selection?.versionConstraint, builds]).to.deep.equal(["foo", "1.0.0", "foo"]);
+      expect(getFixes(foo)).to.deep.equal(["GHSA-aaaa-bbbb-cccc", "CVE-2026-0001"]);
       expect(backings.get("@backing")!.fetched).to.deep.equal([]);
+    });
+
+    it("answers every requirement on its name as a catalog's member, as it does named directly", async () => {
+      for (const named of ["foo", "@cat:foo"]) {
+        const model = build(
+          "package_repo @backing { }\n" +
+            "test_patch fix { }\n" +
+            "patched foo { srcs = @backing:foo:1.0.0; patches = fix; }\n" +
+            "catalog @cat { deps = foo; }\n" +
+            `test_deps a { deps = ${named} @backing:bar:1.0.0; }\n`
+        );
+        patchTexts.set("fix", rewrite("foo", "foo, patched"));
+        requirementTable.set("bar@1.0.0", [{ name: "foo", versionConstraint: "^1.1.0" }]);
+        await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+        const foos = reachablePackages(lastDepSets).filter(pkg => pkg.packageName === "foo");
+        expect(
+          foos.map(pkg => pkg.version),
+          named
+        ).to.deep.equal(["1.0.0"]);
+        expect(await foos[0].readFile("foo/data.txt"), named).to.equal("foo, patched");
+      }
     });
 
     it("refuses advisories it fixes where its srcs are not one package", async () => {
@@ -2821,9 +3138,9 @@ describe("CatalogRepository (through the model)", () => {
       requirementTable.set("foo@1.0.0", [{ name: "host", versionConstraint: "^1.0.0", provided: "expected" }]);
       await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
       const foo = lastDepSets[0] as PackageFileSet;
-      expect(
-        [...foo.provided.keys()].map(name => foo.getDependency(name)).map(dep => dep?.package?.packageId ?? "unbound")
-      ).to.deep.equal(["host@1.3.0"]);
+      expect(foo.dependencies.filter(dep => dep.provided !== undefined).map(dep => dep.package?.packageId ?? "unbound")).to.deep.equal(
+        ["host@1.3.0"]
+      );
     });
 
     it("is the package it patches, with its files as a command leaves them", async () => {
@@ -2961,7 +3278,7 @@ describe("CatalogRepository (through the model)", () => {
       }
     });
 
-    it("stands in for the registry's copy wherever another package requires it", async () => {
+    it("stands in for the reader's copy wherever another package requires it", async () => {
       const model = build(
         "package_repo @backing { }\n" +
           "test_patch fix { }\n" +
@@ -2976,7 +3293,7 @@ describe("CatalogRepository (through the model)", () => {
       expect(await text(dependency(app, "foo"), "foo/data.txt")).to.equal("foo, patched");
       /* One package of the name in the installation. */
       expect(reachablePackages([foo, app]).filter(pkg => pkg.packageName === "foo")).to.have.length(1);
-      /* The registry's foo is a node the resolution never selects: it is
+      /* The reader's foo is a node the resolution never selects: it is
        * fetched once, as the material patched, and never as a dependency. */
       expect(backings.get("@backing")!.fetched.filter(fetched => fetched === "foo@1.0.0")).to.have.length(1);
     });
@@ -3152,6 +3469,21 @@ describe("CatalogRepository (through the model)", () => {
     expect(ran).to.deep.equal(["tool"]);
   });
 
+  it("runs a member and answers one under doc beside an entry that has no rule under either", async () => {
+    const model = build(
+      "package_repo @backing { }\n" +
+        "test_buildonly lib { }\n" +
+        "catalog @cat { deps = @backing:tool:1.2.0 lib; }\n" +
+        "test_run a { tool = @cat:tool; }\n"
+    );
+    await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+    expect(ran).to.deep.equal(["tool"]);
+    const [doc] = await model
+      .getConfig(Constraints.of({}), execution)
+      .materialize(writtenOnCommandLine("@cat:tool<BUILD_OPERATION=doc>"));
+    expect([...(doc as FileSet)].map(([name]) => name)).to.deep.equal(["tool/doc.html"]);
+  });
+
   describe("a member from a lookup", () => {
     it("is held where it has a version, and fetched only when a target uses it", async () => {
       const model = build(
@@ -3190,7 +3522,7 @@ describe("CatalogRepository (through the model)", () => {
         await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
         expect.fail("expected the unversioned entry to be refused");
       } catch (err) {
-        expect((rootCauseOf(err) as Error).message).to.equal("Catalog entry 'tool:' is a package with no version");
+        expect((rootCauseOf(err) as Error).message).to.equal("Catalog entry '@look:tool:' is a package with no version");
       }
     });
   });
@@ -3212,7 +3544,7 @@ describe("CatalogRepository (through the model)", () => {
   it("rejects a catalog entry that projects into a package", async () => {
     /* A projected entry would materialize to plain files, not a package —
      * refused in resolveCatalog, before any resolution work. The inner catalog is
-     * the projection producer here: its getRepositoryRef packs ':data.txt'
+     * the projection producer here: its lookup packs ':data.txt'
      * into the ref as a projection (pinned by its own unit test above). */
     const model = build(
       "package_repo @backing { }\n" +

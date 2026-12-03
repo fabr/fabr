@@ -34,9 +34,10 @@ import { Computable } from "../core/Computable";
 import { FabrError, toError } from "../core/Errors";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
 import { Name } from "../core/Name";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
 import { IProvenanceStep, registerProvenanceDescriber, registerProvenanceRenderer } from "../core/Provenance";
-import { Repository, RepositoryLookup, RepositoryPublishRef, RepositoryRef } from "../core/Repository";
+import { Namespace } from "../core/Namespace";
+import { ResolvedNode } from "../core/PackageFileSet";
+import { TargetRef, TargetSource } from "../core/TargetRef";
 import { RunnableFileSet } from "../core/RunnableFileSet";
 import { HostLink } from "../core/SymlinkFile";
 import { findExecutable } from "../support/Execute";
@@ -56,15 +57,18 @@ registerProvenanceRenderer<IHostProgramOrigin>(HOST_PROGRAM_PROVENANCE, step => 
 ]);
 registerProvenanceDescriber<IHostProgramOrigin>(HOST_PROGRAM_PROVENANCE, step => step.location);
 
-/** The repository a `host_searchpath` declaration is. */
-export class HostSearchPathRepository implements Repository, RepositoryLookup {
+/** The repository a `host_searchpath` declaration is. Each program is a
+ * target of it, whose node is the program under `run`, and under any other
+ * operation its one file: the link to it, named as the command. */
+export class HostSearchPathRepository implements Namespace, TargetSource {
   constructor(
+    private readonly context: TargetContext,
     /** The host's files by absolute path (the run's {@link ExecutionContext.hostFileSource}). */
     private readonly files: FileSource
   ) {}
 
   /** Vend the reference to the program `name` names: a command name, or an absolute path. */
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): TargetRef {
     const command = name.toBaseString();
     if (name.getMarker() !== undefined) {
       throw new FabrError(
@@ -80,25 +84,52 @@ export class HostSearchPathRepository implements Repository, RepositoryLookup {
         "name a program as a shell runs it, as in '@host:clang', or by its absolute path"
       );
     }
-    return new RepositoryRef(this, { name: command, versionConstraint: undefined, renameTo: name.getRenameTo()?.toUnmaskedString() });
+    const ref = new TargetRef(this, command);
+    const renameTo = name.getRenameTo()?.toUnmaskedString();
+    return renameTo === undefined ? ref : ref.withRenameTo(renameTo);
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
-    throw new FabrError(`this host's programs are not a publish destination (cannot sync to '${name.toDisplayString()}')`);
-  }
-
-  /** Resolve the program `reference` names to a runnable whose entry is the
-   * link to it, and whose install is empty: a program of the host is run where
-   * it lies. */
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    return this.resolveFiles(reference).then(
-      files => new RunnableFileSet(EMPTY_FILESET, [], undefined, "", files, EMPTY_FILESET, "caller", undefined, files.origin)
+  /** Get the node of the program the target `name` is, found on the host the
+   *  first time it is asked for ({@link underOperation}). Its build rejects
+   *  where the program is not found. */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.context.resolvedTarget(`${this.context.name}:${name}`, () =>
+      this.link(name).then(files => {
+        const key = `host ${commandOf(name)} ${files.getFile(commandOf(name))!.hash}`;
+        const link = new ResolvedNode({ key, plain: true, files: () => Computable.resolve(files) }, name, undefined, [], files.origin);
+        return this.underOperation(link);
+      })
     );
   }
 
-  /** Resolve the program `reference` names to its files: the one link to it, named as the command. */
-  public resolveFiles(reference: RepositoryRef): Computable<FileSet> {
-    const { name } = reference;
+  /** Resolve what the link `node` is under this instance's operation: under
+   *  `run`, the program, a runnable whose entry is the link and whose install
+   *  is empty, as a program of the host is run where it lies; under any other,
+   *  `node` itself. */
+  private underOperation(node: ResolvedNode): Computable<ResolvedNode> {
+    if (this.context.operation !== "run") {
+      return Computable.resolve(node);
+    }
+    const program = (): Computable<RunnableFileSet> =>
+      node.content
+        .files()
+        .then(
+          link =>
+            new RunnableFileSet(EMPTY_FILESET, [], undefined, "", link as FileSet, EMPTY_FILESET, "caller", undefined, node.origin)
+        );
+    return Computable.resolve(
+      new ResolvedNode(
+        { key: `${node.content.key} program`, plain: true, files: program },
+        node.packageName,
+        undefined,
+        [],
+        node.origin
+      )
+    );
+  }
+
+  /** Find the program `name` names: its one file, the link to it, named as the command. */
+  private link(name: string): Computable<FileSet> {
     try {
       /* A name with a `/` is a path, used as it is; any other is searched for on PATH. */
       const found = findExecutable(name);
@@ -124,7 +155,7 @@ function commandOf(name: string): string {
 function hostSearchPathRegistration(): RepositoryRegistration {
   return {
     type: "host_searchpath",
-    provider: (context: TargetContext) => Computable.resolve(new HostSearchPathRepository(context.execution.hostFileSource)),
+    provider: (context: TargetContext) => Computable.resolve(new HostSearchPathRepository(context, context.execution.hostFileSource)),
   };
 }
 

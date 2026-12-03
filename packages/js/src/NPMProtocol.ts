@@ -60,7 +60,6 @@ import {
   SILENT_REPORT,
 } from "@fabr-build/core";
 import { otpChallengeOf, OtpProvider } from "./NPMAuth";
-import { makeNpmRunnable } from "./JSPackage";
 import { declaredDependencies } from "./PackageJson";
 import { installedPackageExtensions } from "./PackageExtensions";
 import * as crypto from "node:crypto";
@@ -789,6 +788,21 @@ function readNpmContentPackage(files: FileSet): Computable<IContentPackage<Semve
   });
 }
 
+/** Check that `version` is a valid npm package version, or throw a FabrError
+ * saying how to write one. An undefined `version` passes. */
+export function assertPackageVersion(version: string | undefined): void {
+  if (version === undefined) {
+    return;
+  }
+  try {
+    parseVersion(version);
+  } catch {
+    throw new FabrError(`'${version}' is not a valid package version`).withHelp(
+      "write it as major.minor.patch (1.0.0), optionally followed by a prerelease (1.0.0-beta.1)"
+    );
+  }
+}
+
 /**
  * Parse the name and exact version a written npm publish coordinate assigns,
  * throwing where it names no version or a version that is not exact.
@@ -827,6 +841,5 @@ export const NPM_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
   validateRequirement: validateNpmRequirement,
   parsePublishCoordinate: parseNpmPublishCoordinate,
   readContentPackage: readNpmContentPackage,
-  makeRunnable: (pkg, context) => makeNpmRunnable(context, pkg),
   purl: (name, version) => `pkg:npm/${name.split("/").map(encodeURIComponent).join("/")}@${encodeURIComponent(version)}`,
 };

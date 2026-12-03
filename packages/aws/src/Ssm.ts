@@ -34,18 +34,18 @@ import {
   parseJson,
   registerProvenanceDescriber,
   registerProvenanceRenderer,
-  Repository,
-  RepositoryLookup,
-  RepositoryPublishRef,
-  RepositoryRef,
+  Namespace,
+  ResolvedNode,
   SecretFile,
+  TargetRef,
+  TargetSource,
   secure,
   SecureString,
   shownUrl,
 } from "@fabr-build/core";
 import { describeServiceError, jsonRequest, postServiceRequest, serviceErrorOf } from "./JsonProtocol";
 import { getServiceUrl, IServiceRequest, requestUrl } from "./Signing";
-import { IAccountSettings } from "./Types";
+import { getContentKey, IAccountSettings } from "./Types";
 
 /** The name of the SSM service under an account. */
 export const SSM_SERVICE = "ssm";
@@ -80,6 +80,9 @@ export interface IParameter {
   readonly arn: string;
 }
 
+/** A parameter as a reference names it: its name, then `:` and a version where it names one. */
+const SELECTOR = /^(.*?)(?::([1-9][0-9]*))?$/;
+
 /**
  * The SSM Parameter Store of an account (`@aws:ssm`). A name in it is a
  * parameter's (`/app/db/password`), which is read as one file named as the
@@ -89,7 +92,7 @@ export interface IParameter {
  * a day old or under `--refresh`; a version (`/app/db/password:3`) is never
  * read again once held.
  */
-export class SsmParameters implements Repository, RepositoryLookup {
+export class SsmParameters implements Namespace, TargetSource {
   /** The name the service is written as (`@aws:ssm`), for messages. */
   private readonly written: string;
 
@@ -98,18 +101,20 @@ export class SsmParameters implements Repository, RepositoryLookup {
   }
 
   /**
-   * Vend the reference for the parameter `name` names, which must be literal:
-   * the parameter (`/app/ssl/ca.key`), or one version of it
-   * (`/app/ssl/ca.key:7`), as the reference's version constraint.
+   * Look up the parameter `name` names, which must be literal: the parameter
+   * (`/app/ssl/ca.key`), or one version of it (`/app/ssl/ca.key:7`). @return
+   * a reference to the target of that name, version included, selecting the
+   * parameter's file. Throws where the name carries a marker or names no
+   * parameter.
    */
-  public getRepositoryRef(name: Name): RepositoryRef {
+  public lookup(name: Name): TargetRef {
     const written = `${this.written}:${name.toDisplayString()}`;
     if (name.getMarker() !== undefined) {
       throw new FabrError(`'${written}' is an SSM parameter, not resolved, so an override marker means nothing on it`).withHelp(
         "write the reference without the marker"
       );
     }
-    const [, parameter, version] = /^(.*?)(?::([1-9][0-9]*))?$/.exec(name.getLiteralPrefix())!;
+    const [, parameter, version] = SELECTOR.exec(name.getLiteralPrefix())!;
     if (
       !/^\/?[A-Za-z0-9_.\-/]+$/.test(parameter) ||
       parameter.endsWith("/") ||
@@ -121,24 +126,28 @@ export class SsmParameters implements Repository, RepositoryLookup {
           `or one version of it, as in '${this.written}:/app/db/password:3'`
       );
     }
-    return new RepositoryRef(this, { name: parameter, versionConstraint: version }).find(
+    return new TargetRef(this, version === undefined ? parameter : `${parameter}:${version}`).find(
       name.substring(parameter.startsWith("/") ? 1 : 0, version === undefined ? undefined : parameter.length)
     );
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
-    throw new FabrError(`${this.written} cannot be published to (cannot sync to '${this.written}:${name.toDisplayString()}')`);
+  /**
+   * Get the node of the parameter the target `name` names, read when its files
+   * are wanted: one file named as the parameter is, without its leading `/`,
+   * the version it names, which is never read again once held, else the
+   * latest.
+   */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.account.context.resolvedTarget(`${this.written}:${name}`, () =>
+      Computable.resolve(
+        new ResolvedNode({ key: getContentKey(this.account, SSM_SERVICE, name), plain: true, files: () => this.read(name) }, name)
+      )
+    );
   }
 
-  /**
-   * Read the parameter `reference` names, as one file named as the parameter
-   * is, without its leading `/`: the version its version constraint names,
-   * which is never read again once held, else the latest.
-   */
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    const parameter = reference.name;
-    const version = reference.versionConstraint;
-    const selector = version === undefined ? parameter : `${parameter}:${version}`;
+  /** Read what `selector` names (see {@link resolvedTarget}). */
+  private read(selector: string): Computable<FileSet> {
+    const [, parameter, version] = SELECTOR.exec(selector)!;
     const { context, credentials, region, endpoint, name } = this.account;
     const request = parameterRequest(selector, region, endpoint);
     const cacheKey = secure`${name} ${credentials} ${region} ${endpoint ?? ""} ${selector}`.toUnmaskedString();

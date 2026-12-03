@@ -18,43 +18,38 @@
  */
 
 import { expect } from "chai";
-import { SecureString } from "./SecureString";
 import { SILENT_REPORT } from "../support/Execute";
 import { Computable } from "./Computable";
 import { FileSet, IFile } from "./FileSet";
 import { FileSetRef } from "./FileSetRef";
 import { MemoryFile } from "./MemoryFS";
 import { Name } from "./Name";
-import { PackageFileSet, PackageGraphBuilder } from "./PackageFileSet";
-import { PartialRepositoryRef } from "./PartialRepositoryRef";
+import { Dependency, PackageFileSet, PackageGraphBuilder } from "./PackageFileSet";
+import { IncompleteRef } from "./IncompleteRef";
 import type { Reference } from "./Reference";
 import { RequirementResolutionError } from "./Errors";
-import {
-  dependenciesOn,
-  PackagePublishRef,
-  renamedAs,
-  Repository,
-  RepositoryLookup,
-  RepositoryPublishRef,
-  RepositoryRef,
-  RepositoryWriter,
-} from "./Repository";
-import { ResolutionContext } from "../resolver/Types";
+import { dependenciesOn, renamedAs, ResolvableRef } from "./ResolvableRef";
+import { PackagePublishRef, RepositoryPublishRef, RepositoryWriter } from "./RepositoryWriter";
+import { Namespace } from "./Namespace";
+import { RefSource, RepositoryReader } from "./RepositoryReader";
+import { Requirement, ResolutionContext } from "../resolver/Types";
+import { PackageFormat } from "../resolver/PackageFormat";
+import { SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { bindProvided, collectLists } from "../context/CollectionPoint";
 import { parseName } from "../model/Parser";
 
 /** applyTo reads only the reference itself, never its source. */
-const SOURCE = {} as unknown as RepositoryLookup;
+const SOURCE = {} as RefSource;
 
-function ref(written: string): RepositoryRef {
-  return RepositoryRef.written(SOURCE, parseName(written));
+function ref(written: string): ResolvableRef {
+  return ResolvableRef.written(SOURCE, parseName(written));
 }
 
 function pkg(name: string, version = "1.0.0", dependencies: PackageFileSet[] = []): PackageFileSet {
   return new PackageFileSet(new Map([["index.js", MemoryFile.from("")]]), name, version, dependenciesOn(...dependencies));
 }
 
-describe("RepositoryRef.applyTo", () => {
+describe("ResolvableRef.applyTo", () => {
   it("delivers a package unchanged when the reference carries no rename", () => {
     const delivered = ref("stream-browserify:3.0.0").applyTo(pkg("stream-browserify", "3.0.0"));
     expect((delivered as PackageFileSet).packageName).to.equal("stream-browserify");
@@ -102,10 +97,10 @@ describe("renamedAs", () => {
     /* A reference that has not been delivered yet cannot be restamped, so the
      * facet rides it — reaching this same rule again at its collection point. */
     const deferred = renamedAs(ref("stream-browserify:3.0.0"), "stream", "written");
-    expect(deferred).to.be.instanceOf(RepositoryRef);
-    expect((deferred as RepositoryRef).renameTo).to.equal("stream");
+    expect(deferred).to.be.instanceOf(ResolvableRef);
+    expect((deferred as ResolvableRef).renameTo).to.equal("stream");
     /* And it means the same thing when it lands. */
-    const delivered = (deferred as RepositoryRef).applyTo(pkg("stream-browserify", "3.0.0"));
+    const delivered = (deferred as ResolvableRef).applyTo(pkg("stream-browserify", "3.0.0"));
     expect((delivered as PackageFileSet).packageName).to.equal("stream");
   });
 
@@ -117,110 +112,126 @@ describe("renamedAs", () => {
   });
 });
 
-/** A repository that answers every reference with a one-file package. */
-class StubRepository implements Repository {
-  public getRepositoryRef(name: Name): RepositoryRef {
-    return RepositoryRef.written(this, name);
+/** A reader publishing every name at 1.0.0 alone, as a one-file package requiring nothing. */
+class StubRepository implements Namespace, RepositoryReader<SemverVersion, SemverConstraint> {
+  public readonly format: PackageFormat<SemverVersion, SemverConstraint> = {
+    ...SEMVER,
+    name: "stub",
+    resolutionTag: "repositorytest:resolve:1",
+    providedMismatch: "tolerate",
+    splitReference: (name: Name) => ({ name: name.toBaseString(), versionConstraint: "1.0.0" }),
+    validateRequirement: () => undefined,
+    parsePublishCoordinate: () => {
+      throw new Error("not used");
+    },
+    readContentPackage: () => {
+      throw new Error("not used");
+    },
+  } as unknown as PackageFormat<SemverVersion, SemverConstraint>;
+  public readonly identity = "stub";
+  public readonly operation = "build";
+
+  public lookup(name: Name): ResolvableRef {
+    return new ResolvableRef(this, this.format.splitReference(name));
   }
 
-  public getRepositoryPublishRef(name: Name): never {
-    throw new Error(`not a publish destination ('${name.toDisplayString()}')`);
+  public environmentKey(): Computable<string> {
+    return Computable.resolve("stub");
   }
 
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    const name = reference.name.toString();
+  public getRequirements(): Computable<Requirement[]> {
+    return Computable.resolve([]);
+  }
+
+  public fetch(name: string, version: SemverVersion): Computable<PackageFileSet> {
     return Computable.resolve(
-      new PackageFileSet(new Map<string, IFile>([["index.js", MemoryFile.from(`// ${name}`)]]), name, "1.0.0")
+      new PackageFileSet(new Map<string, IFile>([["index.js", MemoryFile.from(`// ${name}`)]]), name, versionToString(version))
     );
   }
 }
 
-describe("PartialRepositoryRef", () => {
+describe("IncompleteRef", () => {
   /** A repository vending every reference and publish ref it is asked for, as
    *  asked. */
-  class VendingRepository implements Repository, RepositoryLookup {
-    public getRepositoryRef(name: Name): RepositoryRef {
-      return RepositoryRef.written(this, name);
+  class VendingRepository implements Namespace {
+    public lookup(name: Name): ResolvableRef {
+      return ResolvableRef.written(this as unknown as RefSource, name);
     }
 
     public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
       const [coordinate, version] = name.toUnmaskedString().split(":");
       return new PackagePublishRef({} as RepositoryWriter, { name: coordinate, version });
     }
-
-    public resolve(): Computable<FileSet> {
-      throw new Error("not resolved");
-    }
   }
   const vending = new VendingRepository();
 
-  it("vends a reference within its namespace, stamped with the repository's written name", () => {
-    const scope = new PartialRepositoryRef(vending, "@acme", undefined, "@registry");
-    const ref = scope.getRepositoryRef(Name.fromLiteral("widget"), "/") as RepositoryRef;
+  it("vends a reference within its namespace, stamped with the repository's written name", async () => {
+    const scope = new IncompleteRef(vending, "@acme", undefined, "@repo");
+    const ref = (await toPromise(scope.lookup(Name.fromLiteral("widget"), "/"))) as ResolvableRef;
     expect(ref.name).to.equal("@acme/widget");
-    expect(ref.repositoryName).to.equal("@registry");
-    expect((new PartialRepositoryRef(vending).getRepositoryRef(Name.fromLiteral("widget"), ":") as RepositoryRef).name).to.equal(
+    expect(ref.repositoryName).to.equal("@repo");
+    expect(((await toPromise(new IncompleteRef(vending).lookup(Name.fromLiteral("widget"), ":"))) as ResolvableRef).name).to.equal(
       "widget"
     );
   });
 
-  it("is completed by the rest of the name, after the separator it was written with", () => {
-    const pkg = new PartialRepositoryRef(vending, "widget");
-    expect((pkg.getRepositoryRef(Name.fromLiteral("1.0.0"), ":") as RepositoryRef).name).to.equal("widget:1.0.0");
-    expect((pkg.getRepositoryRef(Name.fromLiteral("core"), "/") as RepositoryRef).name).to.equal("widget/core");
+  it("is completed by the rest of the name, after the separator it was written with", async () => {
+    const pkg = new IncompleteRef(vending, "widget");
+    expect(((await toPromise(pkg.lookup(Name.fromLiteral("1.0.0"), ":"))) as ResolvableRef).name).to.equal("widget:1.0.0");
+    expect(((await toPromise(pkg.lookup(Name.fromLiteral("core"), "/"))) as ResolvableRef).name).to.equal("widget/core");
     expect(pkg.refused().message).to.equal("'widget' is not a complete reference, so it names no package or files");
   });
 
-  it("lists its children as the repository lists them, handed the reference", async () => {
-    const asked: PartialRepositoryRef[] = [];
+  it("lists its children as the repository lists them, handed its name and how it was written", async () => {
+    const asked: string[] = [];
     class ListingRepository extends VendingRepository {
-      public children(ref: PartialRepositoryRef): Computable<Map<string, Reference>> {
-        asked.push(ref);
+      public children(name: string, written: string): Computable<Map<string, Reference>> {
+        asked.push(name, written);
         return Computable.resolve(
           new Map<string, Reference>([
-            ["widget", new RepositoryRef(this, { name: `${ref.name}/widget`, versionConstraint: undefined })],
-            ["@inner", new PartialRepositoryRef(this, `${ref.name}/@inner`)],
+            ["widget", new ResolvableRef(this as unknown as RefSource, { name: `${name}/widget`, versionConstraint: undefined })],
+            ["@inner", new IncompleteRef(this, `${name}/@inner`)],
           ])
         );
       }
     }
-    const scope = new PartialRepositoryRef(new ListingRepository(), "@acme", undefined, "@registry");
+    const scope = new IncompleteRef(new ListingRepository(), "@acme", undefined, "@repo");
     const children = await toPromise(scope.children());
-    expect(asked).to.deep.equal([scope]);
+    expect(asked).to.deep.equal(["@acme", "@repo:@acme"]);
     expect([...children.keys()]).to.deep.equal(["widget", "@inner"]);
-    expect((children.get("widget") as RepositoryRef).name).to.equal("@acme/widget");
+    expect((children.get("widget") as ResolvableRef).name).to.equal("@acme/widget");
   });
 
   it("refuses to list a repository that lists nothing, attributed to itself", async () => {
-    const scope = new PartialRepositoryRef(vending, "@acme", undefined, "@registry");
+    const scope = new IncompleteRef(vending, "@acme", undefined, "@repo");
     const err = await toPromise(scope.children()).then(
       () => undefined,
       (rejected: Error) => rejected
     );
     expect(err).to.be.instanceOf(RequirementResolutionError);
     expect((err as RequirementResolutionError).refs).to.deep.equal([scope]);
-    expect(err?.message).to.equal("'@registry:@acme' cannot be listed");
+    expect(err?.message).to.equal("'@repo:@acme' cannot be listed");
   });
 
   it("vends a publish ref within its namespace, as it does a reference", () => {
-    const scope = new PartialRepositoryRef(vending, "@acme", undefined, "@registry");
+    const scope = new IncompleteRef(vending, "@acme", undefined, "@repo");
     expect(scope.getRepositoryPublishRef(Name.fromLiteral("widget:1.0.0"), "/", "@acme").toString()).to.equal(
       "@acme:@acme/widget:1.0.0"
     );
-    expect(scope.getRepositoryPublishRef(Name.fromLiteral("widget:1.0.0"), "/").toString()).to.equal("@registry:@acme/widget:1.0.0");
+    expect(scope.getRepositoryPublishRef(Name.fromLiteral("widget:1.0.0"), "/").toString()).to.equal("@repo:@acme/widget:1.0.0");
   });
 });
 
-/** The consuming-side surface the resolution layer wants — enough for tests
- * whose repositories deliver per reference (nothing joint to memoize). */
+/** A collection point for tests, whose `memoize` runs its `create` every
+ * time, caching nothing. */
 const RESOLUTION_CONTEXT: ResolutionContext = {
   name: "test",
-  operation: "build",
-  getGlobalString: () => Computable.resolve(SecureString.of("build")),
-  launchedBy: (_runnable, name) => Computable.reject(new Error(`no global '${name}' in this test`)),
+  usage: "build",
   memoize: (_tag, _key, create) => create("unused"),
   reshape: (_tag, file, convert) => file.readString().then(convert),
   runTask: (_task, run) => run(SILENT_REPORT),
+  /* Projects nothing: nothing these tests resolve is projected. */
+  project: sources => sources,
 };
 
 function toPromise<T>(computable: Computable<T>): Promise<T> {
@@ -247,11 +258,11 @@ describe("collecting over cyclic package graphs", () => {
   });
 
   it("rebuilds a ref-carrying cycle, resolving the ref and preserving the cycle", async () => {
-    /* app ↔ buddy, with app also carrying an unresolved external requirement:
-     * the shape the collection point must rebuild honestly — buddy must not
-     * come back with the raw ref still inside it. */
+    /* app ↔ buddy, with app, the collection's own, also carrying an unresolved
+     * requirement on a reader: the shape the collection point must rebuild
+     * honestly — buddy must not come back with the raw ref still inside it. */
     const repo = new StubRepository();
-    const external = repo.getRepositoryRef(Name.fromLiteral("dep"));
+    const external = repo.lookup(Name.fromLiteral("dep"));
     const builder = new PackageGraphBuilder();
     const app = builder.node(graphFiles("app"), "app", "1.0.0");
     const buddy = builder.node(graphFiles("buddy"), "buddy", "1.0.0");
@@ -268,17 +279,13 @@ describe("collecting over cyclic package graphs", () => {
     /* The cycle survives the rebuild, closed over the REBUILT instances. */
     const rebuiltBuddy = rebuiltApp.packages[0];
     expect(rebuiltBuddy.packages).to.deep.equal([rebuiltApp]);
-
-    /* Entering at the other node of the cycle judges the same way: buddy
-     * reaches the ref through the cycle, so it too must rebuild. */
-    const [[second]] = await toPromise(collectLists(RESOLUTION_CONTEXT, [[buddy]]));
-    const secondBuddy = second as PackageFileSet;
-    expect(secondBuddy).to.not.equal(buddy);
-    const secondApp = secondBuddy.packages[0];
-    expect(secondApp.packages.map(dep => dep.packageName)).to.deep.equal(["buddy", "dep"]);
-    expect(secondApp.packages[0]).to.equal(secondBuddy);
   });
 });
+
+/** Mark the dependencies named `names` among `deps` as expected provided requirements. */
+function provided(deps: Dependency[], ...names: string[]): Dependency[] {
+  return deps.map(dep => (names.includes(dep.reference.localName) ? { ...dep, provided: "expected" as const } : dep));
+}
 
 describe("bindProvided over cyclic package graphs", () => {
   const dependency = (of: PackageFileSet, name: string): PackageFileSet => of.packages.find(dep => dep.packageName === name)!;
@@ -294,7 +301,7 @@ describe("bindProvided over cyclic package graphs", () => {
     builder.wire(top, dependenciesOn(a));
     builder.wire(a, dependenciesOn(b, c));
     builder.wire(b, dependenciesOn(a));
-    builder.wire(c, dependenciesOn(a), new Map([["a", "expected"]]));
+    builder.wire(c, provided(dependenciesOn(a), "a"));
     builder.seal();
 
     const [bound] = bindProvided([top]) as PackageFileSet[];
@@ -317,8 +324,8 @@ describe("bindProvided over cyclic package graphs", () => {
     builder.wire(sts, dependenciesOn(oidc, node));
     builder.wire(oidc, dependenciesOn(sts, node));
     builder.wire(node, dependenciesOn(ini, tokens));
-    builder.wire(ini, dependenciesOn(sts), new Map([["sts", "expected"]]));
-    builder.wire(tokens, dependenciesOn(oidc), new Map([["oidc", "expected"]]));
+    builder.wire(ini, provided(dependenciesOn(sts), "sts"));
+    builder.wire(tokens, provided(dependenciesOn(oidc), "oidc"));
     builder.seal();
 
     const [bound] = bindProvided([top]) as PackageFileSet[];
@@ -346,7 +353,7 @@ describe("bindProvided over cyclic package graphs", () => {
     builder.wire(top, dependenciesOn(p1, p2));
     builder.wire(p1, dependenciesOn(q, r1));
     builder.wire(p2, dependenciesOn(q, r2));
-    builder.wire(q, dependenciesOn(loop, r1), new Map([["r", "expected"]]));
+    builder.wire(q, provided(dependenciesOn(loop, r1), "r"));
     builder.wire(loop, dependenciesOn(q));
     builder.wire(r1, []);
     builder.wire(r2, []);

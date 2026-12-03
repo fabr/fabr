@@ -20,16 +20,18 @@
 import { expect } from "chai";
 import {
   BUILD_OVERRIDE,
+  Computable,
   FileSet,
   Flag,
   MemoryFile,
   PackageFileSet,
   packToZip,
   RefSource,
-  RepositoryRef,
+  ResolvableRef,
   SecureString,
   TargetContext,
 } from "@fabr-build/core";
+import BuildMavenPackage from "./rules/BuildMavenPackage";
 import TestJarPackage from "./rules/TestJarPackage";
 import {
   checkMainClass,
@@ -58,16 +60,64 @@ describe("jar_package[test]", () => {
         get:
           (_target, member) =>
           (...args: unknown[]) => {
-            reads.push(
-              member === "resolveSelfWithOverrides" ? [String(member), args[0]] : [`${String(member)} ${String(args[0])}`, args[1]]
-            );
-            return {};
+            reads.push(member === "getPackageSelf" ? [String(member), args[0]] : [`${String(member)} ${String(args[0])}`, args[1]]);
+            /* A stand-in for a read's result: its `then` returns it again, so
+             * a rule may chain on it. */
+            const value: { then: () => unknown } = { then: () => value };
+            return value;
           },
       }
     ) as unknown as TargetContext;
     TestJarPackage.requirements!(context);
     expect(reads.length).to.be.greaterThan(1);
     expect(reads.filter(([, overrides]) => overrides !== BUILD_OVERRIDE).map(([read]) => read)).to.deep.equal([]);
+  });
+});
+
+describe("maven_package[build]", () => {
+  /** Build a maven_package named `name` from `files`, requiring the package `dep` as `deps` and nothing else. */
+  const build = (name: string, files: FileSet, dep?: PackageFileSet): Promise<unknown> => {
+    const requirements = {
+      materialize: () => Computable.resolve([files]),
+      packages: (key: string) =>
+        Computable.resolve(
+          key === "dependencies" && dep !== undefined ? [{ reference: { name: dep.packageName }, package: dep }] : []
+        ),
+    };
+    return new Promise((resolve, reject) =>
+      BuildMavenPackage.evaluate({ name } as unknown as TargetContext, requirements as never).then(resolve, reject)
+    );
+  };
+  const file = (name: string, text: string): [string, MemoryFile] => [name, MemoryFile.from(text)];
+
+  it("makes the package named as the target from its files, at its POM's version, requiring what is written", async () => {
+    const dep = new PackageFileSet([], "org.slf4j/slf4j-api", "1.7.36");
+    const contents = new FileSet(
+      new Map([
+        file("legacy-1.2.jar", "jar"),
+        file("legacy-1.2.pom", "<project><artifactId>legacy</artifactId><version>1.2</version></project>"),
+      ])
+    );
+    const built = (await build("com.example/legacy", contents, dep)) as PackageFileSet;
+    expect(built).to.be.instanceOf(PackageFileSet);
+    expect([built.packageName, built.version]).to.deep.equal(["com.example/legacy", "1.2"]);
+    expect([...built.packages].map(pkg => pkg.packageName)).to.deep.equal(["org.slf4j/slf4j-api"]);
+    expect([...built].map(([name]) => name).sort()).to.deep.equal(["legacy-1.2.jar", "legacy-1.2.pom"]);
+  });
+
+  it("has no version without a POM, and refuses several", async () => {
+    expect(((await build("com.example/legacy", files("legacy.jar"))) as PackageFileSet).version).to.equal(undefined);
+    const twice = new FileSet(
+      new Map([
+        file("a.pom", "<project><artifactId>a</artifactId></project>"),
+        file("b.pom", "<project><artifactId>b</artifactId></project>"),
+      ])
+    );
+    const err = await build("com.example/legacy", twice).then(
+      () => undefined,
+      (error: Error) => error
+    );
+    expect(err?.message).to.equal("'com.example/legacy' has several POMs: 'a.pom', 'b.pom'");
   });
 });
 
@@ -125,7 +175,7 @@ describe("checkMainClass", () => {
 describe("classpathOf", () => {
   it("lays out every jar a package reaches under its package's name, nearest first", () => {
     const leaf = new PackageFileSet(files("leaf-1.0.jar", "leaf-1.0.pom"), "org.example/leaf", "1.0");
-    const reference = new RepositoryRef({} as RefSource, { name: "org.example/leaf", versionConstraint: "1.0" });
+    const reference = new ResolvableRef({} as RefSource, { name: "org.example/leaf", versionConstraint: "1.0" });
     const app = new PackageFileSet(files("app.jar"), "com.example/app", undefined, [{ reference, package: leaf }]);
     expect(classpathOf([app, files("local.jar"), new Flag("java17", [])]).map(([name]) => name)).to.deep.equal([
       "com.example/app/app.jar",
@@ -138,7 +188,7 @@ describe("classpathOf", () => {
 describe("installationOf", () => {
   it("names every jar a package reaches by its file name, with loose files as they are", () => {
     const leaf = new PackageFileSet(files("leaf-1.0.jar", "leaf-1.0.pom"), "org.example/leaf", "1.0");
-    const reference = new RepositoryRef({} as RefSource, { name: "org.example/leaf", versionConstraint: "1.0" });
+    const reference = new ResolvableRef({} as RefSource, { name: "org.example/leaf", versionConstraint: "1.0" });
     const app = new PackageFileSet(files("app.jar"), "com.example/app", undefined, [{ reference, package: leaf }]);
     expect(
       [...installationOf([app, files("com/example/Extra.class"), new Flag("java17", [])])].map(([name]) => name).sort()
@@ -152,11 +202,10 @@ describe("installationOf", () => {
       `org.example/${name}`,
       "1.0",
       [...edges, ...provided].map(pkg => ({
-        reference: new RepositoryRef({} as RefSource, { name: pkg.packageName!, versionConstraint: "1.0" }),
+        reference: new ResolvableRef({} as RefSource, { name: pkg.packageName!, versionConstraint: "1.0" }),
         package: pkg,
-      })),
-      undefined,
-      new Map(provided.map(pkg => [pkg.packageName!, "expected" as const]))
+        ...(provided.includes(pkg) ? { provided: "expected" as const } : {}),
+      }))
     );
   const installed = (deps: FileSet[], provided?: FileSet[]): string[] =>
     [...installationOf(deps, provided)].map(([name]) => name).sort();

@@ -40,16 +40,16 @@ import {
   PackageFileSet,
   PackageGraphBuilder,
   ResolvedNode,
-  Provided,
-  RegistrySelection,
+  UsedFor,
 } from "../core/PackageFileSet";
-import { isRepositoryReader, RefSource, Repository, RepositoryReader, RepositoryRef, SourceRef } from "../core/Repository";
-import { PartialRepositoryRef } from "../core/PartialRepositoryRef";
+import { RefSource, RepositoryReader } from "../core/RepositoryReader";
+import { Namespace, SourceRef } from "../core/Namespace";
+import { ResolvableRef } from "../core/ResolvableRef";
+import { IncompleteRef } from "../core/IncompleteRef";
 import { TargetRef } from "../core/TargetRef";
-import { PackageRequest, ResolutionContext, Resolution, ResolvedRoot, Pin } from "./Types";
+import { PackageRequest, ResolutionContext, Pin } from "./Types";
 import { chainSteps, IProvenanceStep, ISourcePathStep, SOURCE_PATH_PROVENANCE } from "../core/Provenance";
 import type { Reference } from "../core/Reference";
-import { RunnableFileSet } from "../core/RunnableFileSet";
 import { PackageFormat } from "./PackageFormat";
 import { resolveMVS } from "./MVSResolver";
 import { collectSanctions, satisfiedByAnySelection, writtenVersions } from "./Overrides";
@@ -77,11 +77,12 @@ import {
   serializeResolutionDoc,
   toResolutionDoc,
 } from "./ResolutionDoc";
+import { DOC_OPERATION, SOURCES_OPERATION } from "../model/Constraints";
 import { parseJson } from "../support/Json";
 import { compareText } from "../support/Functional";
 import { nodeId, nodeIdOf, MVSResolution } from "./MVSResolution";
 import { IResolutionOrigin, PACKAGE_RESOLUTION_PROVENANCE } from "./ResolutionProvenance";
-import type { CheckedResolution, ResolvedBatch } from "./StrictCollection";
+import type { ResolvedBatch } from "./StrictCollection";
 import { completeRepairSet, RefRenderer, SuggestSources, unrepairableError } from "./ResolutionReport";
 import { IRequirementEdge, PackageIdentity, Requirement, RequirementSource, ROOT_REQUIRER, Selected, VersionDomain } from "./Types";
 
@@ -98,39 +99,68 @@ function fetchedOnce<T>(fetch: () => Computable<T>): () => Computable<T> {
 }
 
 /**
- * Make the reference a registry vends for the written `name`, addressed to
+ * Make the reference a reader vends for the written `name`, addressed to
  * `source`. `format.splitReference` splits the name into the package's
  * identity and, where text is left over, a projection into its content,
  * which the reference carries as a `find`. The result is:
  *
- * - a {@link PartialRepositoryRef}, where the name states only a package
+ * - a {@link IncompleteRef}, where the name states only a package
  *   that `format` refuses without a version (`glob`), with no marker, rename
  *   or glob: a longer name completes it;
- * - otherwise a {@link RepositoryRef}, whose `override` is the name's `?` or
+ * - otherwise a {@link ResolvableRef}, whose `override` is the name's `?` or
  *   `!` marker and whose `renameTo` is its rename.
  *
  * Throws what `format.splitReference` throws for a malformed name.
  */
 export function vendPackageRef<V, C>(
-  source: RefSource & Repository,
+  source: RefSource & Namespace,
   format: PackageFormat<V, C>,
   name: Name
-): RepositoryRef | PartialRepositoryRef {
+): ResolvableRef | IncompleteRef {
   /* A `?` or `!` ending the name is a marker only where the identity runs to
    * its end; after a projection it is the last character of the pattern. A
    * rename written on the identity renames the package; one written after a
    * projection renames the files the projection selects. */
   const { projection, ...written } = format.splitReference(name);
   if (projection !== undefined) {
-    return new RepositoryRef(source, written).find(projection.pattern, projection.prefix);
+    return new ResolvableRef(source, written).find(projection.pattern, projection.prefix);
   }
   const override = name.getMarker();
   if (override === undefined && name.getRenameTo() === undefined && !name.hasGlob() && isIncomplete(format, written)) {
-    return new PartialRepositoryRef(source, written.name);
+    return new IncompleteRef(source, written.name);
   }
   const split = override === undefined ? written : format.splitReference(name.withoutMarker());
   const identity = override === undefined ? split : { ...split, override };
-  return new RepositoryRef(source, { ...identity, renameTo: name.getRenameTo()?.toUnmaskedString() });
+  return new ResolvableRef(source, { ...identity, renameTo: name.getRenameTo()?.toUnmaskedString() });
+}
+
+/**
+ * Make what a reader answers a name with in a configuration that resolves its
+ * versions as targets (see {@link RepositoryReader.getTarget}). Where
+ * `vended`, the reference the name makes, is a {@link ResolvableRef}, that is
+ * the reference `target` makes for the version's text within the repository
+ * (`foo:1.0`, a variant included), carrying what was written on `vended`: its
+ * projections, rename and marker. An {@link IncompleteRef} is returned as it
+ * is.
+ */
+export function getTargetRef(
+  vended: ResolvableRef | IncompleteRef,
+  target: (identity: string) => TargetRef
+): TargetRef | IncompleteRef {
+  if (!(vended instanceof ResolvableRef)) {
+    return vended;
+  }
+  const identity = new ResolvableRef(vended.source, {
+    name: vended.name,
+    versionConstraint: vended.versionConstraint,
+    ...(vended.variant === undefined ? {} : { variant: vended.variant }),
+  }).toString();
+  const projected = vended.projections.reduce(
+    (ref, projection) => ref.find(projection.pattern, projection.prefix, projection.miss),
+    target(identity)
+  );
+  const renamed = vended.renameTo === undefined ? projected : projected.withRenameTo(vended.renameTo);
+  return vended.override === undefined ? renamed : renamed.marked(vended.override);
 }
 
 /** @return true if `written` states only a package name, which `format`
@@ -150,8 +180,8 @@ function isIncomplete<V, C>(format: PackageFormat<V, C>, written: Requirement): 
 
 /**
  * List a package's published `versions` as the children of its namespace (see
- * {@link Repository.children}): newest first, each mapped to the reference
- * pinning it exactly, addressed to `source`. Rejects where the registry has no
+ * {@link Namespace.children}): newest first, each mapped to the reference
+ * pinning it exactly, addressed to `source`. Rejects where the reader has no
  * such package (`versions` undefined).
  */
 export function versionChildren<V, C>(
@@ -169,7 +199,7 @@ export function versionChildren<V, C>(
         .sort((a, b) => format.compare(b, a))
         .map((version): [string, Reference] => {
           const text = format.versionToString(version);
-          return [text, new RepositoryRef(source, { name: pkg, versionConstraint: text })];
+          return [text, new ResolvableRef(source, { name: pkg, versionConstraint: text })];
         })
     );
   });
@@ -184,22 +214,40 @@ export function markerOnProjection(name: Name): Error {
 }
 
 /**
+ * Get the requirement a reference to a target declares where the target is a
+ * version a resolution chose for a root reference: what that reference
+ * declares, renamed to the target's name, or to the rename written on `ref`
+ * where it writes one. Resolves to undefined otherwise.
+ */
+function rootRequirement(ref: TargetRef): Computable<Requirement | undefined> {
+  return ref.source.resolvedTarget(ref.name).then(node => {
+    const root = node.content.resolution?.getRootReference(node);
+    return root === undefined
+      ? undefined
+      : declaredRequirement(root).then(requirement =>
+          requirement === undefined ? undefined : knownAs(knownAs(requirement, ref.name), ref.renameTo)
+        );
+  });
+}
+
+/**
  * Get the requirement a generated manifest records for a dependency on
  * `source`: what was written, never the version a resolution selected.
  *
- * - A {@link Dependency} declares what its reference states. Where that
- *   states no version (a catalog member built in the project), it takes the
- *   version of the package it is bound to. Where the reference declares
- *   nothing (a target's), it declares the bound package at its version, named
- *   as the target is and renamed to the alias the reference writes; unbound,
- *   it declares nothing.
+ * - A {@link Dependency} declares what its reference states: for a target
+ *   that is a version a resolution chose (a catalog's member), what the root
+ *   reference it was chosen for states ({@link rootRequirement}). Where that
+ *   states no version, it takes the version of the package it is bound to.
+ *   Where the reference declares nothing (any other target's), it declares
+ *   the bound package at its version, named as the target is and renamed to
+ *   the alias the reference writes; unbound, it declares nothing.
  * - A package declares its own name and version (none for a build not yet
  *   published).
- * - A reference into a registry declares what it states, once the registry's
+ * - A reference into a reader declares what it states, once the reader's
  *   format accepts it: rejects, with the error resolution gives, where the
  *   format refuses it (versionless or malformed).
- * - A reference into another repository declares what that repository's
- *   `declaredRequirement` answers (a catalog's member), or nothing.
+ * - A reference to a target declares as a dependency on it bound to the
+ *   target's node does.
  * - Anything else (plain content) declares nothing.
  *
  * A rename written on a reference is the declared requirement's `renameTo`
@@ -208,7 +256,14 @@ export function markerOnProjection(name: Name): Error {
 export function declaredRequirement(source: SourceRef | ResolvedNode | Dependency): Computable<Requirement | undefined> {
   if (isDependency(source)) {
     const { reference, package: bound } = source;
-    const stated = reference instanceof RepositoryRef ? declaredRequirement(reference) : Computable.resolve(undefined);
+    /* A target that is a version a resolution chose is declared as its root
+     * reference writes it. */
+    const stated =
+      reference instanceof ResolvableRef
+        ? declaredRequirement(reference)
+        : reference instanceof TargetRef
+          ? rootRequirement(reference)
+          : Computable.resolve(undefined);
     return stated.then(declared =>
       declared === undefined
         ? bound === undefined
@@ -227,25 +282,23 @@ export function declaredRequirement(source: SourceRef | ResolvedNode | Dependenc
   if (isPackage(source)) {
     return Computable.resolve({ name: source.packageName, versionConstraint: source.version });
   }
-  if (!(source instanceof RepositoryRef)) {
+  if (source instanceof TargetRef) {
+    return source.source.resolvedTarget(source.name).then(node => declaredRequirement({ reference: source, package: node }));
+  }
+  if (!(source instanceof ResolvableRef)) {
     return Computable.resolve(undefined);
   }
-  const repository = source.source;
-  let declared: Computable<Requirement | undefined>;
   try {
-    declared = isRepositoryReader(repository)
-      ? Computable.resolve(requirementOf(repository.format, source))
-      : (repository.declaredRequirement?.(source) ?? Computable.resolve(undefined));
+    return Computable.resolve(knownAs(requirementOf(source.source.format, source), source.renameTo));
   } catch (err) {
     return Computable.reject(toError(err));
   }
-  return declared.then(requirement => (requirement === undefined ? undefined : knownAs(requirement, source.renameTo)));
 }
 
 /** @return true if `source` is a {@link Dependency}, as distinct from a
  * package or a reference, otherwise false. */
 function isDependency(source: SourceRef | ResolvedNode | Dependency): source is Dependency {
-  return !isPackage(source) && !(source instanceof RepositoryRef) && "reference" in source && !("find" in source);
+  return !isPackage(source) && !(source instanceof ResolvableRef) && "reference" in source && !("find" in source);
 }
 
 /**
@@ -255,7 +308,7 @@ function isDependency(source: SourceRef | ResolvedNode | Dependency): source is 
  * dependency's own name then shows).
  */
 export function requestedConstraint(reference: Reference | undefined): string | undefined {
-  const constraint = reference instanceof RepositoryRef ? reference.versionConstraint : undefined;
+  const constraint = reference instanceof ResolvableRef ? reference.versionConstraint : undefined;
   return constraint === undefined || isBuildVersion(constraint) ? undefined : constraint;
 }
 
@@ -265,45 +318,31 @@ export function requestedConstraint(reference: Reference | undefined): string | 
  * manifest can state it (npm: `"typescript-6": "npm:typescript@6.0.0-beta"`).
  * A name matching the package's own renames nothing, and neither does none.
  */
-export function knownAs(requirement: Requirement, name: string | undefined): Requirement {
+function knownAs(requirement: Requirement, name: string | undefined): Requirement {
   return name === undefined || name === requirement.name ? requirement : { ...requirement, renameTo: name };
 }
 
 /**
- * Make the resolved `pkg` runnable for `context`, as `source`, the repository
- * it came from (for a catalog's member, the member's own source), makes its
- * packages runnable: by a registry's format, or a lookup's own
- * `makeRunnable`. The closure `pkg` carries is kept as it is. Rejects where
- * `source` makes none runnable.
+ * The resolution of one reader's batch, or of builds alone
+ * ({@link resolvePackages}): versions and dependencies selected, nothing
+ * fetched. It is the loaded {@link MVSResolution}, with what the batch's
+ * requests add to it (how its roots index the resolution, the versions they
+ * sanction, the builds among its candidates, and its pins) and what every
+ * collection point it answers shares: its {@link ResolutionGraph} of nodes
+ * and the selection each build is, each made when first read.
  */
-export function runnableFrom(context: ResolutionContext, source: RefSource, pkg: PackageFileSet): Computable<RunnableFileSet> {
-  if (isRepositoryReader(source)) {
-    return source.format.makeRunnable(pkg, context);
-  }
-  if ("makeRunnable" in source && source.makeRunnable !== undefined) {
-    return source.makeRunnable(pkg);
-  }
-  return Computable.reject(new FabrError(`'${pkg.packageName}' was delivered by a repository that cannot make it runnable`));
-}
-
-/**
- * The {@link Resolution} of one registry's batch, or of builds alone: the
- * loaded {@link MVSResolution}, with what the batch's requests add to it (how
- * its roots index the resolution, the versions they sanction, the builds
- * among its candidates, and its pins) and what every collection point it
- * answers shares: its {@link ResolutionGraph} of nodes and the selection each
- * build is, each made when first read.
- */
-class DomainResolution<V, C> implements Resolution {
+export class Resolution<V = unknown, C = unknown> {
   private madeNodes: ResolutionGraph<V, C> | undefined;
   private madeBuildSelections: ReadonlyMap<string, Selected<V | string>> | undefined;
   /** Each answer {@link packageClosure} has given, by the requests it answered. */
   public readonly closures = new Map<string, Computable<(Package | undefined)[]>>();
 
   constructor(
-    /** The registry resolved against; none for builds resolved alone. */
-    public readonly registry: RepositoryReader<V, C> | undefined,
-    public readonly roots: ResolvedRoot[],
+    /** The reader resolved against; none for builds resolved alone. */
+    public readonly reader: RepositoryReader<V, C> | undefined,
+    /** The collection's own references, a `?` left out, each named as its
+     * package is handed back ({@link Reference.localName}). */
+    public readonly roots: ReadonlyArray<ResolvableRef>,
     /** Each root's index among the resolution's roots, by its requirementKey. */
     public readonly rootIndex: ReadonlyMap<string, number>,
     /** The loaded resolution, with builds among its candidates. */
@@ -322,22 +361,33 @@ class DomainResolution<V, C> implements Resolution {
     public readonly builds: Builds,
     /** The collection's reference whose root binding each selection is, by
      * node id: the first, where several are bound to one. */
-    public readonly rootReferences: ReadonlyMap<string, RepositoryRef>,
+    public readonly rootReferences: ReadonlyMap<string, ResolvableRef>,
     /** The requirement each request was read as, by its reference; one not
      * read yet is read on demand. A reference is requested one way. */
-    private readonly requested: Map<RepositoryRef, Requirement>,
+    private readonly requested: Map<ResolvableRef, Requirement>,
     /** The selections the collection took as they stand, each an exact root
      * of the resolution; see {@link resolvePackages}. */
     public readonly pins: ReadonlyArray<Pin>
   ) {}
 
+  /** The versions' domain, builds among them. */
+  public get domain(): VersionDomain<V | string, C | string> {
+    return (this.reader === undefined ? BUILDS_ALONE : allowingBuilds(this.reader.format)) as VersionDomain<V | string, C | string>;
+  }
+
+  /** The format the resolution is of ({@link BUILDS_ALONE} for builds alone).
+   * Resolutions are checked together only within one format. */
+  public get format(): object {
+    return this.reader === undefined ? BUILDS_ALONE : this.reader.format;
+  }
+
   /** The resolution's graph of nodes, made when first read. Throws for builds
    * resolved alone. */
   public get nodes(): ResolutionGraph<V, C> {
-    if (this.registry === undefined) {
+    if (this.reader === undefined) {
       throw new FabrError("internal: builds resolved alone have no nodes to deliver");
     }
-    return (this.madeNodes ??= new ResolutionGraph(this.registry, this));
+    return (this.madeNodes ??= new ResolutionGraph(this.reader, this));
   }
 
   /** The selection each build of the resolution is, by its content key. */
@@ -353,23 +403,98 @@ class DomainResolution<V, C> implements Resolution {
   /**
    * Read each of `requests` as the requirement it is: the collection's own as
    * written, a build's carried reference as that build requires it. Throws a
-   * {@link RequirementResolutionError} for a reference the registry's format
+   * {@link RequirementResolutionError} for a reference the reader's format
    * refuses.
    */
   public requirementsOf(requests: ReadonlyArray<PackageRequest>): Requirement[] {
     return requests.map(request => {
       let held = this.requested.get(request.reference);
       if (held === undefined) {
-        if (this.registry === undefined) {
+        if (this.reader === undefined) {
           throw new FabrError(`internal: '${request.reference.toString()}' was asked of builds resolved alone`);
         }
-        held = requestedRequirement(this.registry.format, request, this.builds);
+        held = requestedRequirement(this.reader.format, request, this.builds);
         this.requested.set(request.reference, held);
       }
       return held;
     });
   }
+
+  /**
+   * Get what the collection that asked `batch` of this resolution required
+   * of it: its requests, its pins, and its builds' roots where `batch.builds`.
+   */
+  public requestedBy(batch: ResolvedBatch): Requirement[] {
+    let asked: Requirement[] = [];
+    if (this.reader !== undefined) {
+      try {
+        asked = this.requirementsOf(batch.requests);
+      } catch {
+        /* A request its format refuses failed its resolution: nothing ships for it. */
+      }
+    }
+    return [...asked, ...(this.reader === undefined ? [] : this.pins.map(pinRequirement)), ...(batch.builds ? this.builds.roots : [])];
+  }
+
+  /**
+   * Find the selection of this resolution that `pkg` is: for a build that is
+   * a candidate, its selection, by its content key; for a reader's node (one
+   * carrying a selection) or a package in hand, the selection of its name and
+   * version. Undefined for anything else, including a node no reader chose (a
+   * repository's own target) and a build that keeps a reader's version (a
+   * patched package).
+   */
+  public selectionOf(pkg: Package): Selected<V | string> | undefined {
+    return (
+      this.buildSelections.get(contentOf(pkg).key) ??
+      (pkg instanceof ResolvedNode && (pkg.content.builds !== undefined || pkg.content.selection === undefined)
+        ? undefined
+        : pkg.version === undefined
+          ? undefined
+          : this.graph.node(`${pkg.packageName}@${pkg.version}`))
+    );
+  }
+
+  /** Get the root reference `pkg` was resolved for, or undefined where `pkg`
+   * is no selection of the resolution that a root reference binds. */
+  public getRootReference(pkg: Package): ResolvableRef | undefined {
+    const selection = this.selectionOf(pkg);
+    return selection === undefined ? undefined : this.rootReferences.get(this.graph.id(selection));
+  }
+
+  /** Get where the build `selection` was required, or undefined where it is no build. */
+  public buildOrigin(selection: Selected<V | string>): IProvenanceStep | undefined {
+    return this.builds.built.get(this.graph.id(selection))?.pkg.origin;
+  }
+
+  /** Make the renderer of a requirement of this resolution, as `requests` wrote it. */
+  public refText(requests: ReadonlyArray<PackageRequest>): RefRenderer {
+    return this.reader === undefined
+      ? builtRefText
+      : refTextFor(
+          requests.map(request => request.reference),
+          this.reader
+        );
+  }
+
+  /** Get the {@link SuggestSources} a remedy for a conflict among `requests` is
+   * computed and verified with; for builds alone, one with no versions to list
+   * and no resolving again. */
+  public suggestSources(context: ResolutionContext, requests: ReadonlyArray<PackageRequest>): SuggestSources<unknown, unknown> {
+    const references = requests.map(request => request.reference);
+    return this.reader === undefined
+      ? {
+          domain: this.domain,
+          refText: builtRefText,
+          availableVersions: () => Computable.resolve(undefined),
+          resolve: () => Computable.reject(new FabrError("internal: builds alone are not resolved again")),
+        }
+      : (suggestSourcesFor(context, this.reader, repositoryNameOf(references), this.builds) as SuggestSources<unknown, unknown>);
+  }
 }
+
+/** The renderer naming a build as a reference to it names it. */
+const builtRefText: RefRenderer = (pkg, versionText, marker) => buildReference(pkg.name, versionText, marker);
 
 /** A package built in the project, as a candidate of a resolution, with
  * the requirements read off the package itself ({@link buildsOf}). */
@@ -397,14 +522,14 @@ class Builds {
    * first, where two of `roots` name one. */
   public readonly rootsByBuild: ReadonlyMap<string, Requirement>;
   /** The reference each build carries under each name: node id → name → reference. */
-  public readonly carriedFrom: ReadonlyMap<string, ReadonlyMap<string, RepositoryRef>>;
+  public readonly carriedFrom: ReadonlyMap<string, ReadonlyMap<string, ResolvableRef>>;
 
   constructor(
     /** Each, by node id. */
     public readonly built: ReadonlyMap<string, BuiltNode>,
     /** The requirement each reference a build carries makes, from the
      * build's node. Such a reference is no root. */
-    public readonly carried: ReadonlyMap<RepositoryRef, CarriedEdge>,
+    public readonly carried: ReadonlyMap<ResolvableRef, CarriedEdge>,
     /** The roots the collection's own builds make, each naming its build, with
      * the marker its reference was written with. */
     public readonly roots: ReadonlyArray<Requirement>
@@ -417,9 +542,9 @@ class Builds {
       }
     }
     this.rootsByBuild = rootsByBuild;
-    const carriedFrom = new Map<string, Map<string, RepositoryRef>>();
+    const carriedFrom = new Map<string, Map<string, ResolvableRef>>();
     for (const [reference, edge] of carried) {
-      const from = carriedFrom.get(edge.from) ?? new Map<string, RepositoryRef>();
+      const from = carriedFrom.get(edge.from) ?? new Map<string, ResolvableRef>();
       if (!from.has(edge.name)) {
         from.set(edge.name, reference);
       }
@@ -455,21 +580,22 @@ function memoNames(builds: Builds): Map<string, string> {
 /** @return true if `pkg` may be a candidate of a resolution in `format`, otherwise false: a package built in the project declared in another format may not. */
 function inFormat(pkg: Package, format: object): boolean {
   const declared = pkg instanceof ResolvedNode ? pkg.content.declared : undefined;
-  return declared === undefined || declared === "files" || declared.format === undefined || declared.format === format;
+  return declared?.format === undefined || declared.format === format;
 }
 
 /**
  * Read the packages built in the project (`locals`) as candidates of a
- * resolution of `registry`'s references, or of builds alone where `registry`
+ * resolution of `reader`'s references, or of builds alone where `reader`
  * is undefined. Each build requires, for each of its dependencies:
  *
- * - one bound to a selection of `registry`: exactly that selection, unless
- *   it is a provided requirement, which requires nothing here;
+ * - one bound to a selection of `reader`: exactly that selection, unless
+ *   it is a provided requirement, which requires nothing here; one bound to
+ *   another reader's selection requires nothing here;
  * - one whose reference is no repository's (a target's): the build it is
  *   bound to, named by its key (nothing for a target that builds no
  *   package);
  * - one whose reference is addressed to one of `sources` (by default
- *   `registry` alone): what the reference states, without its marker, which
+ *   `reader` alone): what the reference states, without its marker, which
  *   was the build's own collection point's. These make the result's
  *   `carried`.
  *
@@ -480,14 +606,14 @@ function inFormat(pkg: Package, format: object): boolean {
  * reference the format refuses.
  */
 function buildsOf<V, C>(
-  registry: RepositoryReader<V, C> | undefined,
+  reader: RepositoryReader<V, C> | undefined,
   locals: ReadonlyArray<Package>,
   own: ReadonlyMap<Package, Requirement["override"]>,
-  sources: ReadonlySet<RefSource> = new Set(registry === undefined ? [] : [registry])
+  sources: ReadonlySet<RefSource> = new Set(reader === undefined ? [] : [reader])
 ): Builds {
-  const domain = registry === undefined ? BUILDS_ALONE : allowingBuilds(registry.format);
+  const domain = reader === undefined ? BUILDS_ALONE : allowingBuilds(reader.format);
   const built = new Map<string, BuiltNode>();
-  const carried = new Map<RepositoryRef, CarriedEdge>();
+  const carried = new Map<ResolvableRef, CarriedEdge>();
   for (const pkg of locals) {
     const build = buildOf(pkg);
     const id = nodeId(domain, pkg.packageName, build);
@@ -496,32 +622,32 @@ function buildsOf<V, C>(
     }
     const requirements: Requirement[] = [];
     for (const dep of pkg.dependencies) {
-      const provided = pkg.provided.get(dependencyName(dep));
+      const { provided } = dep;
       const role = provided === undefined ? {} : { provided };
       const required = dep.package;
-      const reference = dep.reference instanceof RepositoryRef ? dep.reference : undefined;
-      const bound = required instanceof ResolvedNode ? required.content.selection : undefined;
-      if (bound !== undefined && registry !== undefined && bound.registry === registry.identity) {
-        /* Bound to a selection of this registry by whatever resolved the
-         * package: require exactly that selection. A bound provided
-         * requirement is only an offer its consumer may replace, so it
-         * requires nothing. */
-        if (provided === undefined) {
-          requirements.push(pinRequirement({ selection: bound, via: pkg }, registry.format));
+      const reference = dep.reference instanceof ResolvableRef ? dep.reference : undefined;
+      const bound = required instanceof ResolvedNode && required.content.builds === undefined ? required.content.selection : undefined;
+      if (bound !== undefined) {
+        /* Bound to a selection by whatever resolved the package: where it is
+         * this reader's, require exactly that selection; another's requires
+         * nothing here. A bound provided requirement is only an offer its
+         * consumer may replace, so it requires nothing. */
+        if (reader !== undefined && bound.source.identity === reader.identity && provided === undefined) {
+          requirements.push(pinRequirement({ selection: bound, via: pkg }));
         }
       } else if (reference === undefined) {
         if (required !== undefined && !isPlainNode(required)) {
           requirements.push({ name: dependencyName(dep), versionConstraint: buildOf(required), ...role });
         }
       } else if (
-        registry !== undefined &&
+        reader !== undefined &&
         sources.has(reference.source) &&
         reference.projections.length === 0 &&
         reference.override !== "alternate"
       ) {
         let stated: Requirement;
         try {
-          stated = requirementOf(registry.format, reference);
+          stated = requirementOf(reader.format, reference);
         } catch (err) {
           throw new RequirementResolutionError([reference], toError(err));
         }
@@ -546,15 +672,11 @@ export function isPlainNode(pkg: Package): boolean {
   return pkg instanceof ResolvedNode && pkg.content.plain === true;
 }
 
-/** Make a requirement source over `registry` in which each build answers
+/** Make a requirement source over `reader` in which each build answers
  * with its own requirements, and every other package with what it requires
- * for `operation`. */
-function withBuilds<V, C>(
-  registry: RepositoryReader<V, C> | undefined,
-  builds: Builds,
-  operation?: string
-): RequirementSource<V | string> {
-  const lowestAvailable = registry?.lowestAvailable?.bind(registry);
+ * for `usage`. */
+function withBuilds<V, C>(reader: RepositoryReader<V, C> | undefined, builds: Builds, usage?: UsedFor): RequirementSource<V | string> {
+  const lowestAvailable = reader?.lowestAvailable?.bind(reader);
   return {
     getRequirements: (name, version) => {
       if (isBuildVersion(version)) {
@@ -563,7 +685,7 @@ function withBuilds<V, C>(
           ? Computable.reject(new FabrError(`internal: ${name} ${version} is no build of this collection`))
           : Computable.resolve(node.requirements);
       }
-      return registry!.getRequirements(name, version, operation);
+      return reader!.getRequirements(name, version, usage);
     },
     ...(lowestAvailable === undefined ? {} : { lowestAvailable }),
   };
@@ -571,13 +693,13 @@ function withBuilds<V, C>(
 
 /*
  * ---------------------------------------------------------------------------
- * Resolving one registry's batch.
+ * Resolving one reader's batch.
  *
  * A collection point groups its references by repository and hands each
- * registry's (each {@link RepositoryReader}'s) batch to the functions below,
+ * reader's (each {@link RepositoryReader}'s) batch to the functions below,
  * which resolve it by one minimal version selection over every root and
  * answer with the resolved nodes. They ask every question, for transitive
- * requirements too, of the one registry they were given, so a reference's
+ * requirements too, of the one reader they were given, so a reference's
  * whole closure comes from the repository it was written against; a
  * `repository_group` routes behind its own `RepositoryReader` face.
  * ---------------------------------------------------------------------------
@@ -599,9 +721,9 @@ function requirementOf<V, C>(format: PackageFormat<V, C>, reference: Requirement
   };
 }
 
-/** Make the reference to `registry` that states `requirement`. */
-function requirementReference<V, C>(registry: RepositoryReader<V, C>, requirement: Requirement): RepositoryRef {
-  return new RepositoryRef(registry, {
+/** Make the reference to `reader` that states `requirement`. */
+function requirementReference<V, C>(reader: RepositoryReader<V, C>, requirement: Requirement): ResolvableRef {
+  return new ResolvableRef(reader, {
     name: requirement.name,
     versionConstraint: requirement.versionConstraint,
     override: requirement.override,
@@ -610,46 +732,35 @@ function requirementReference<V, C>(registry: RepositoryReader<V, C>, requiremen
   });
 }
 
-/** Make the {@link RegistrySelection} a node of `registry` is, for `selection`. */
-function selectionOf<V, C>(registry: RepositoryReader<V, C>, selection: Selected<V | string>): RegistrySelection {
-  const name = selection.publishedName ?? selection.name;
-  return {
-    registry: registry.identity,
-    format: registry.format,
-    name,
-    ...(name === selection.name ? {} : { renameTo: selection.name }),
-    version: registry.format.versionToString(selection.version as V),
-  };
-}
-
 /**
- * Make the requirement a pin adds to its batch: the pinned package at exactly
- * its version, renamed as it is required.
+ * Make the requirement a pin adds to its batch: its selection's name, exact
+ * version constraint and rename; a selection of a variant pins its package.
  */
-export function pinRequirement<V, C>(pin: Pin, format: PackageFormat<V, C>): Requirement {
-  const { selection } = pin;
+function pinRequirement({ selection }: Pin): Requirement {
   return {
     name: selection.name,
-    versionConstraint: exactConstraintOf(format, format.parseVersion(selection.version)),
+    versionConstraint: selection.versionConstraint,
     ...(selection.renameTo === undefined ? {} : { renameTo: selection.renameTo }),
   };
 }
 
-/** Make the reference to `registry` that pins `selection` exactly (a build
+/** Make the reference to `reader` that pins `selection` exactly (a build
  * by its key): of the name it is published under, renamed to the one it is
- * required as. */
+ * required as, naming `variant` of it where given. */
 function pinnedReference<V, C>(
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   versionToString: (version: V | string) => string,
-  selection: Selected<V | string>
-): RepositoryRef {
+  selection: Selected<V | string>,
+  variant?: string
+): ResolvableRef {
   const name = selection.publishedName ?? selection.name;
-  return new RepositoryRef(registry, {
+  return new ResolvableRef(reader as RepositoryReader<unknown, unknown>, {
     name,
     versionConstraint: isBuildVersion(selection.version)
       ? versionToString(selection.version)
-      : exactConstraintOf(registry.format, selection.version as V),
+      : exactConstraintOf(reader.format, selection.version as V),
     renameTo: name === selection.name ? undefined : selection.name,
+    ...(variant === undefined ? {} : { variant }),
   });
 }
 
@@ -671,10 +782,10 @@ function requestedRequirement<V, C>(format: PackageFormat<V, C>, request: Packag
 }
 
 /**
- * Resolve `requests` to `registry` jointly, by one minimal version selection
+ * Resolve `requests` to `reader` jointly, by one minimal version selection
  * over all of them, fetching no package. The packages built in the project
- * (`locals`) in `registry`'s format are candidates beside the versions the
- * registry publishes. {@link packageClosure} answers any subset of the
+ * (`locals`) in `reader`'s format are candidates beside the versions the
+ * reader publishes. {@link packageClosure} answers any subset of the
  * requests with their nodes from the result.
  *
  * The selection's roots are:
@@ -694,40 +805,40 @@ function requestedRequirement<V, C>(format: PackageFormat<V, C>, request: Packag
  * cache ({@link getJointResolution}).
  *
  * Rejects where a reference is one the format refuses, markers contradict (a
- * package both forced and `?`, or forced at two versions), the registry fails
- * to answer, the walk reports errors, or the registry's `validateSelections`
+ * package both forced and `?`, or forced at two versions), the reader fails
+ * to answer, the walk reports errors, or the reader's `validateSelections`
  * refuses a selection. A failure is a {@link RequirementResolutionError}
  * naming the written references that brought it in, where they can be found.
  */
 export function resolvePackages<V, C>(
   context: ResolutionContext,
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   requests: ReadonlyArray<PackageRequest>,
   locals: ReadonlyArray<Package> = [],
   /** Those of `locals` the collection requires itself, each with the marker
    * written on it. */
   own: ReadonlyMap<Package, Requirement["override"]> = new Map(),
-  /** The instances of `registry` the requests are addressed to: one
-   * registry, under configurations that resolve it alike. */
-  sources: ReadonlySet<RefSource> = new Set([registry]),
-  /** The selections of `registry` the collection takes as they stand (a
+  /** The instances of `reader` the requests are addressed to: one
+   * reader, under configurations that resolve it alike. */
+  sources: ReadonlySet<RefSource> = new Set([reader]),
+  /** The selections of `reader` the collection takes as they stand (a
    * catalog's, reached through a bound dependency), each an exact root of the
    * resolution that no request wrote. */
   pins: ReadonlyArray<Pin> = []
 ): Computable<Resolution> {
-  const { format } = registry;
+  const { format } = reader;
   const domain = allowingBuilds(format);
   const references = requests.map(request => request.reference);
-  const pinned = pins.map(pin => pinRequirement(pin, format));
+  const pinned = pins.map(pinRequirement);
   return Computable.resolve(undefined).then(() => {
     /* A package built in the project in another format is no candidate here. */
     const listed = buildsOf(
-      registry,
+      reader,
       locals.filter(pkg => inFormat(pkg, format)),
       own,
       sources
     );
-    const requested = new Map<RepositoryRef, Requirement>();
+    const requested = new Map<ResolvableRef, Requirement>();
     for (const request of requests) {
       if (!requested.has(request.reference)) {
         requested.set(request.reference, requestedRequirement(format, request, listed));
@@ -744,14 +855,9 @@ export function resolvePackages<V, C>(
       const culpable = references.filter((_, index) => requiredAs(requirements[index]) === pkg);
       throw culpable.length > 0 ? new RequirementResolutionError(culpable, new FabrError(message)) : new FabrError(message);
     });
-    /* A root is named as it is installed: by the rename its reference writes,
-     * else by its package's name. Keep this in step with
-     * RepositoryRef.applyTo: a catalog keys its members by these names. What
-     * is resolved and fetched is the package the requirement names. A `?` is
-     * no root. */
-    const roots: ResolvedRoot[] = references.flatMap((reference, index) =>
-      requirements[index].override === "alternate" ? [] : [{ reference, name: reference.localName }]
-    );
+    /* The collection's own references, a `?` left out: the references a
+     * selection's provenance leads back to. */
+    const roots = references.filter((_, index) => requirements[index].override !== "alternate");
     /* The selection's roots: the collection's own requirements, its own
      * builds and the pins, canonically ordered so that the resolution, its
      * memo key and the `reachableFrom` indices do not depend on request
@@ -775,9 +881,9 @@ export function resolvePackages<V, C>(
     /* A pin the collection also wrote is its requirement, named as such. */
     const writtenKeys = new Set(requirements.filter((_, index) => requests[index].as === "package").map(requirementKey));
     const pinnedKeys = new Set(pinned.map(requirementKey).filter(key => !writtenKeys.has(key)));
-    return getJointResolution(context, registry, repositoryNameOf(references), rootReqs, rootKeys, builds, pinnedKeys)
+    return getJointResolution(context, reader, repositoryNameOf(references), rootReqs, rootKeys, builds, pinnedKeys)
       .then(graph => {
-        const rootReferences = new Map<string, RepositoryRef>();
+        const rootReferences = new Map<string, ResolvableRef>();
         requirements.forEach((req, index) => {
           const at = requests[index].as === "package" && req.override !== "alternate" ? rootIndex.get(requirementKey(req)) : undefined;
           const bound = at === undefined ? undefined : graph.rootBinding(at);
@@ -785,8 +891,8 @@ export function resolvePackages<V, C>(
             rootReferences.set(graph.id(bound), references[index]);
           }
         });
-        return new DomainResolution(
-          registry,
+        return new Resolution(
+          reader,
           roots,
           rootIndex,
           graph,
@@ -796,7 +902,8 @@ export function resolvePackages<V, C>(
           rootReferences,
           requested,
           pins
-        );
+          /* Returned with its version types erased; a caller given the reader casts them back (packageClosure). */
+        ) as unknown as Resolution;
       })
       .catch(err => attributeResolutionFailure(err, references, requirements));
   });
@@ -804,7 +911,7 @@ export function resolvePackages<V, C>(
 
 /**
  * Resolve the packages built in the project that a collection with no
- * reference to a registry holds or reaches (`locals`, of which `own` are the
+ * reference to a reader holds or reaches (`locals`, of which `own` are the
  * collection's own, with their markers), with no published version among
  * the candidates. Rejects with a ResolutionWalkError where the walk reports
  * errors, or with the error for contradictory markers.
@@ -826,7 +933,7 @@ export function resolveBuilds(
       if (result.errors.length > 0) {
         throw new ResolutionWalkError(result.errors);
       }
-      return new DomainResolution<never, never>(
+      return new Resolution<never, never>(
         undefined,
         [],
         new Map(keys.map((key, index) => [key, index])),
@@ -837,7 +944,7 @@ export function resolveBuilds(
         new Map(),
         new Map(),
         []
-      );
+      ) as unknown as Resolution;
     });
   });
 }
@@ -865,26 +972,26 @@ function directBuilds(builds: Builds, direct: ReadonlyArray<Requirement>): Build
  * stands where a build was required. */
 export interface Bound {
   readonly package: Package;
-  readonly reference?: RepositoryRef;
+  readonly reference?: ResolvableRef;
 }
 
 /**
  * Get what the build `dep` is bound to in `resolution`, as one of the
  * collection's own (`requirer` undefined) or as a dependency of the build
  * `requirer`. That is `dep` itself, unless a `!` gave its name to another
- * candidate: another build, as it stands, or a version `registry` publishes,
+ * candidate: another build, as it stands, or a version `reader` publishes,
  * as its node with the reference pinning it exactly. Where the resolution
  * binds nothing for it, it is `dep`.
  */
 export function bindBuild<V, C>(
-  registry: RepositoryReader<V, C> | undefined,
+  reader: RepositoryReader<V, C> | undefined,
   resolution: Resolution,
   requirer: Package | undefined,
   dep: Package
 ): Bound {
-  const resolved = resolution as DomainResolution<V, C>;
+  const resolved = resolution as Resolution<V, C>;
   const { rootIndex, graph, builds } = resolved;
-  const domain = (registry === undefined ? BUILDS_ALONE : allowingBuilds(registry.format)) as VersionDomain<V | string, C | string>;
+  const domain = (reader === undefined ? BUILDS_ALONE : allowingBuilds(reader.format)) as VersionDomain<V | string, C | string>;
   const build = buildOf(dep);
   let bound: Selected<V | string> | undefined;
   let req: Requirement | undefined;
@@ -904,71 +1011,12 @@ export function bindBuild<V, C>(
   if (isBuildVersion(version)) {
     return { package: builds.byBuild.get(version)?.pkg ?? dep };
   }
-  if (registry === undefined || req === undefined) {
+  if (reader === undefined || req === undefined) {
     return { package: dep };
   }
   /* A published package stands where a build was required: the dependency
    * on it carries an exact pin of the selection. */
-  return { package: resolved.nodes.node(bound), reference: pinnedReference(registry, graph.versionToString, bound) };
-}
-
-/**
- * Make the {@link CheckedResolution} the strict check of the collection that
- * asked for `batch` reads: what the collection required of it (its requests,
- * its pins, and its builds' roots where `batch.builds`), the versions it
- * wrote, and which of the resolution's selections a package is.
- */
-export function checkedResolution(context: ResolutionContext, batch: ResolvedBatch): CheckedResolution {
-  const { registry, requests, catalog } = batch;
-  const resolved = batch.resolution as DomainResolution<unknown, unknown>;
-  const { graph, written, everyVersion, builds, pins } = resolved;
-  const domain = (registry === undefined ? BUILDS_ALONE : allowingBuilds(registry.format)) as VersionDomain<unknown, unknown>;
-  const references = requests.map(request => request.reference);
-  let asked: Requirement[] = [];
-  if (registry !== undefined) {
-    try {
-      asked = resolved.requirementsOf(requests);
-    } catch {
-      /* A request its format refuses failed its resolution: nothing ships for it. */
-    }
-  }
-  const built = resolved.buildSelections;
-  const buildText: RefRenderer = (pkg, versionText, marker) => buildReference(pkg.name, versionText, marker);
-  return {
-    domain,
-    format: registry === undefined ? BUILDS_ALONE : registry.format,
-    graph,
-    requested: [
-      ...asked,
-      ...(registry === undefined ? [] : pins.map(pin => pinRequirement(pin, registry.format))),
-      ...(batch.builds ? builds.roots : []),
-    ],
-    pins,
-    catalog: catalog === true,
-    written,
-    everyVersion,
-    refText: registry === undefined ? buildText : refTextFor(references, registry),
-    /* A build is a selection only where it is a candidate; a registry's
-     * node is one by its id. A build that keeps a registry's version (a
-     * patched package) is no selection of that registry. */
-    selectionOf: pkg =>
-      built.get(contentOf(pkg).key) ??
-      (pkg instanceof ResolvedNode && pkg.content.builds !== undefined
-        ? undefined
-        : pkg.version === undefined
-          ? undefined
-          : graph.node(`${pkg.packageName}@${pkg.version}`)),
-    buildOrigin: selection => builds.built.get(graph.id(selection))?.pkg.origin,
-    sources: () =>
-      registry === undefined
-        ? {
-            domain,
-            refText: buildText,
-            availableVersions: () => Computable.resolve(undefined),
-            resolve: () => Computable.reject(new FabrError("internal: builds alone are not resolved again")),
-          }
-        : (suggestSourcesFor(context, registry, repositoryNameOf(references), builds) as SuggestSources<unknown, unknown>),
-  };
+  return { package: resolved.nodes.node(bound), reference: pinnedReference(reader, graph.versionToString, bound) };
 }
 
 /**
@@ -998,14 +1046,14 @@ export function checkedResolution(context: ResolutionContext, batch: ResolvedBat
  */
 export function packageClosure<V, C>(
   context: ResolutionContext,
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   requests: ReadonlyArray<PackageRequest>,
   resolution: Resolution
 ): Computable<(Package | undefined)[]> {
-  const { format } = registry;
+  const { format } = reader;
   const domain = allowingBuilds(format);
   const references = requests.map(request => request.reference);
-  const resolved = resolution as DomainResolution<V, C>;
+  const resolved = resolution as Resolution<V, C>;
   const { rootIndex, graph, builds } = resolved;
   const { built, carried } = builds;
   /* A reference a build carries was resolved as that build's requirement;
@@ -1067,7 +1115,7 @@ export function packageClosure<V, C>(
       ...[...reachableIds].flatMap(id => graph.violationsOf(id)),
     ];
     const root = [...new Set(requested.map(requirementKey))].sort().join(", ");
-    const refText = refTextFor(references, registry);
+    const refText = refTextFor(references, reader);
     /* Judged from the resolution alone, before anything is fetched. Return a
      * rejection, never throw: this may run synchronously, outside any chain
      * that would capture a throw. */
@@ -1097,7 +1145,7 @@ export function packageClosure<V, C>(
         }
         /* The one node the selection is, whichever request reached it: a
          * build as it stands (the collection point merges it into its own
-         * graph), or the registry's node. */
+         * graph), or the reader's node. */
         return (
           built.get(graph.id(bound))?.pkg ??
           (req.variant === undefined ? resolved.nodes.node(bound) : resolved.nodes.variantNode(bound, req.variant))
@@ -1107,11 +1155,11 @@ export function packageClosure<V, C>(
   }
 }
 
-/** Make the renderer of a reference into `registry` as the user would write
+/** Make the renderer of a reference into `reader` as the user would write
  * it, for suggestions: under the repository name `references` were written
- * against, else the registry's identity (its url). */
-function refTextFor(references: RepositoryRef[], registry: { identity: string }): RefRenderer {
-  const name = repositoryNameOf(references) ?? registry.identity;
+ * against, else the reader's identity (its url). */
+function refTextFor(references: ResolvableRef[], reader: { identity: string }): RefRenderer {
+  const name = repositoryNameOf(references) ?? reader.identity;
   return (pkg, versionText, marker) => writtenReference(name, pkg, versionText, marker);
 }
 
@@ -1127,7 +1175,7 @@ function writtenReference(repository: string, pkg: PackageIdentity, versionText:
 
 /** Find the repository name the batch's references were written against:
  * the first one that carries one (they share a source). */
-function repositoryNameOf(references: RepositoryRef[]): string | undefined {
+function repositoryNameOf(references: ResolvableRef[]): string | undefined {
   return references.find(reference => reference.repositoryName !== undefined)?.repositoryName;
 }
 
@@ -1139,8 +1187,8 @@ function repositoryNameOf(references: RepositoryRef[]): string | undefined {
  * the one). A failure no written reference matches, and any other error, is
  * rethrown as it is.
  */
-function attributeResolutionFailure(err: unknown, references: RepositoryRef[], requirements: Requirement[]): never {
-  const culpableFor = (rootPkg: string): RepositoryRef[] =>
+function attributeResolutionFailure(err: unknown, references: ResolvableRef[], requirements: Requirement[]): never {
+  const culpableFor = (rootPkg: string): ResolvableRef[] =>
     references.filter((_, index) => requiredAs(requirements[index]) === rootPkg);
   if (err instanceof MetadataFetchError) {
     const culpable = culpableFor(err.rootName);
@@ -1185,8 +1233,8 @@ class ResolutionGraph<V, C> {
   private readonly origins = new Map<string, IProvenanceStep | undefined>();
 
   constructor(
-    private readonly registry: RepositoryReader<V, C>,
-    private readonly resolution: DomainResolution<V, C>
+    private readonly reader: RepositoryReader<V, C>,
+    private readonly resolution: Resolution<V, C>
   ) {}
 
   /** Get the node of `selection`, made with everything it reaches the first
@@ -1214,7 +1262,7 @@ class ResolutionGraph<V, C> {
   private instance(id: string, builder: PackageGraphBuilder, pending: Array<[string, ResolvedNode]>): ResolvedNode {
     let node = this.nodes.get(id);
     if (node === undefined) {
-      const { registry } = this;
+      const { reader } = this;
       const selected = this.resolution.graph.node(id)!;
       const version = selected.version as V;
       /* Named as it is installed, which for a renamed package is not the name
@@ -1223,19 +1271,19 @@ class ResolutionGraph<V, C> {
       const published = selected.publishedName ?? selected.name;
       node = builder.resolved(
         {
-          key: `${registry.identity} ${id}`,
-          selection: selectionOf(registry, selected),
+          key: `${reader.identity} ${id}`,
+          selection: pinnedReference(reader, this.resolution.graph.versionToString, selected),
+          resolution: this.resolution as unknown as Resolution,
           files: fetchedOnce(() =>
-            registry
+            reader
               .fetch(published, version)
               .then(pkg => (pkg.packageName === selected.name ? pkg : pkg.withPackageName(selected.name)))
           ),
-          ...(registry.getVersionMetadata === undefined ? {} : { metadata: () => registry.getVersionMetadata!(published, version) }),
         },
         selected.name,
-        registry.format.versionToString(version),
+        reader.format.versionToString(version),
         namedFrom(
-          registry,
+          reader,
           selected.publishedName ?? selected.name,
           version,
           reference === undefined ? this.originOf(selected) : this.rootOrigin(reference)
@@ -1270,19 +1318,19 @@ class ResolutionGraph<V, C> {
     const key = variantName(id, variant);
     let node = this.nodes.get(key);
     if (node === undefined) {
-      const { registry } = this;
+      const { reader } = this;
       const { graph } = this.resolution;
       const selected = graph.node(id)!;
       const version = selected.version as V;
       const name = variantName(selected.name, variant);
-      const versionText = registry.format.versionToString(version);
+      const versionText = reader.format.versionToString(version);
       node = builder.resolved(
         {
-          key: `${registry.identity} ${key}`,
-          /* A variant is of its package's one selection. */
-          selection: selectionOf(registry, selected),
+          key: `${reader.identity} ${key}`,
+          selection: pinnedReference(reader, graph.versionToString, selected, variant),
+          resolution: this.resolution as unknown as Resolution,
           files: fetchedOnce(() =>
-            fetchVariantOf(registry, selected.publishedName ?? selected.name, version, variant).then(
+            fetchVariantOf(reader, selected.publishedName ?? selected.name, version, variant).then(
               files => new PackageFileSet(files, name, versionText)
             )
           ),
@@ -1291,7 +1339,7 @@ class ResolutionGraph<V, C> {
         versionText,
         base.origin
       );
-      builder.wire(node, [{ reference: pinnedReference(registry, graph.versionToString, selected), package: base }], new Map());
+      builder.wire(node, [{ reference: pinnedReference(reader, graph.versionToString, selected), package: base }]);
       this.nodes.set(key, node);
     }
     return node;
@@ -1305,14 +1353,14 @@ class ResolutionGraph<V, C> {
    * selected for it, else what the package declared. An optional provided
    * requirement is never wired to a published selection. */
   private wire(id: string, node: ResolvedNode, builder: PackageGraphBuilder, pending: Array<[string, ResolvedNode]>): void {
-    const { registry } = this;
+    const { reader } = this;
     const { graph, builds } = this.resolution;
     const published = (toId: string): boolean => graph.node(toId) !== undefined && !builds.built.has(toId);
     const edges = graph.edgesOf(id);
     const providedNames = graph.providedNames(id);
     const optional = graph.optionalProvidedNames(id);
     /* The node's requirement under each name, and that requirement as a
-     * reference to this registry. */
+     * reference to this reader. */
     const declared = new Map<string, Requirement>();
     for (const req of graph.requirements.get(id) ?? []) {
       const name = dependencyNameOf(req);
@@ -1321,49 +1369,52 @@ class ResolutionGraph<V, C> {
       }
     }
     const declaredAs = (name: string): Requirement | undefined => declared.get(name);
-    const asked = (name: string): RepositoryRef =>
-      requirementReference(registry, declaredAs(name) ?? { name, versionConstraint: undefined });
+    const asked = (name: string): ResolvableRef =>
+      requirementReference(reader, declaredAs(name) ?? { name, versionConstraint: undefined });
     /* The reference a provided requirement is offered: an exact pin of the
      * selection this resolution bound it to, else what the node declared. */
-    const offered = (name: string, toId: string | undefined): RepositoryRef => {
+    const offered = (name: string, toId: string | undefined): ResolvableRef => {
       const selected = toId === undefined ? undefined : graph.node(toId);
       if (selected !== undefined) {
-        return pinnedReference(registry, graph.versionToString, selected);
+        return pinnedReference(reader, graph.versionToString, selected);
       }
       const declared = graph.requirements.get(id)?.find(req => req.provided !== undefined && requiredAs(req) === name);
-      return requirementReference(registry, declared ?? { name, versionConstraint: undefined });
+      return requirementReference(reader, declared ?? { name, versionConstraint: undefined });
     };
+    const role = (name: string): Pick<Dependency, "provided"> =>
+      providedNames.has(name) ? { provided: optional?.has(name) === true ? "optional" : "expected" } : {};
     const dependencies = [...new Set([...edges.keys(), ...[...providedNames].sort()])].flatMap((name): Dependency[] => {
       const toId = edges.get(name);
       if (optional?.has(name) !== true && toId !== undefined && published(toId)) {
         const variant = declaredAs(name)?.variant;
         const target = this.instance(toId, builder, pending);
         return [
-          { reference: asked(name), package: variant === undefined ? target : this.variantInstance(toId, variant, target, builder) },
+          {
+            reference: asked(name),
+            package: variant === undefined ? target : this.variantInstance(toId, variant, target, builder),
+            ...role(name),
+          },
         ];
       }
       /* A dependency bound to a build holds the build as it stands. */
       const local = toId === undefined ? undefined : builds.built.get(toId);
       if (local !== undefined) {
-        return [{ reference: asked(name), package: local.pkg }];
+        return [{ reference: asked(name), package: local.pkg, ...role(name) }];
       }
-      return providedNames.has(name) ? [{ reference: offered(name, toId) }] : [];
+      return providedNames.has(name) ? [{ reference: offered(name, toId), ...role(name) }] : [];
     });
-    const provided = new Map(
-      [...providedNames].map((name): [string, Provided] => [name, optional?.has(name) === true ? "optional" : "expected"])
-    );
-    builder.wire(node, dependencies, provided);
+    builder.wire(node, dependencies);
   }
 
   /** Get the provenance of what `reference` resolved to: the reference, with
    * its steps. */
-  private rootOrigin(reference: RepositoryRef): IProvenanceStep | undefined {
-    const format = allowingBuilds(this.registry.format);
+  private rootOrigin(reference: ResolvableRef): IProvenanceStep | undefined {
+    const format = allowingBuilds(this.reader.format);
     return chainSteps(
       reference.steps,
       resolutionOrigin(
         format,
-        this.registry.format,
+        this.reader.format,
         { name: reference.name, versionConstraint: reference.versionConstraint },
         this.resolution.graph.selections
       )
@@ -1374,7 +1425,7 @@ class ResolutionGraph<V, C> {
    * leads back to, with that reference's steps. */
   private originOf(selection: Selected<V | string>): IProvenanceStep | undefined {
     const { graph, builds, roots } = this.resolution;
-    const format = allowingBuilds(this.registry.format);
+    const format = allowingBuilds(this.reader.format);
     /* Every selection on a chain walked to its end shares that end's answer,
      * filed for each; a walk ending at a cycle or at a requirer the graph does
      * not hold files nothing. */
@@ -1394,18 +1445,16 @@ class ResolutionGraph<V, C> {
       const requirement: Requirement = { name: at.name, versionConstraint: edge.versionConstraint };
       if (edge.requiredBy === ROOT_REQUIRER) {
         const root =
-          roots.find(each => each.name === at.name && each.reference.versionConstraint === edge!.versionConstraint) ??
-          roots.find(each => each.name === at.name);
+          roots.find(each => each.localName === at.name && each.versionConstraint === edge!.versionConstraint) ??
+          roots.find(each => each.localName === at.name);
         return ended(
-          root === undefined
-            ? resolutionOrigin(format, this.registry.format, requirement, graph.selections)
-            : this.rootOrigin(root.reference)
+          root === undefined ? resolutionOrigin(format, this.reader.format, requirement, graph.selections) : this.rootOrigin(root)
         );
       }
       const from = edge.requiredBy;
       if (builds.built.has(from)) {
         const carried = builds.carriedFrom.get(from)?.get(at.name);
-        return ended(chainSteps(carried?.steps ?? [], resolutionOrigin(format, this.registry.format, requirement, graph.selections)));
+        return ended(chainSteps(carried?.steps ?? [], resolutionOrigin(format, this.reader.format, requirement, graph.selections)));
       }
       seen.add(from);
       const up = graph.node(from);
@@ -1416,7 +1465,7 @@ class ResolutionGraph<V, C> {
     }
     const origin = resolutionOrigin(
       format,
-      this.registry.format,
+      this.reader.format,
       { name: at.name, versionConstraint: at.selectedBy?.versionConstraint },
       graph.selections
     );
@@ -1427,7 +1476,7 @@ class ResolutionGraph<V, C> {
 
 /** Make the provenance step of a resolved package: the root requirement, the
  * selections that explain why the package and its version are there, and the
- * registry's `format`. It names no registry: the steps before it lead to the
+ * reader's `format`. It names no reader: the steps before it lead to the
  * written reference. */
 function resolutionOrigin<V, C>(
   domain: VersionDomain<V, C>,
@@ -1445,163 +1494,171 @@ function resolutionOrigin<V, C>(
 }
 
 /**
- * Fetch the files of the package `reference` names, at the lower bound of its
- * constraint, with no dependencies and no joint resolution: what a file
- * request asks for (the `files` operation, or a projection's files), and what
- * a registry's `fetchFiles` calls. That lower bound is the version a
+ * Make the node of the package `reference` names, read alone: at the lower
+ * bound of its constraint, with no dependencies and joining no resolution.
+ * Its content is the package's own files (the variant's, where the reference
+ * names one), fetched when first demanded; {@link resolveSelection} gives
+ * what it is under the reader's operation. That lower bound is the version a
  * resolution selects for the reference where nothing else requires its
- * package. A projection on the reference is not
- * applied here (RepositoryRef.applyTo applies it). The files carry the
- * provenance of that selection.
+ * package. A projection on the reference is not applied here
+ * (ResolvableRef.applyTo applies it).
  *
- * Throws where the reference states no lower bound. Rejects where that
- * version was never published, with help naming the lowest published
- * version that satisfies the constraint, where the registry can say.
+ * Throws where the reference states no lower bound, or is one the format
+ * refuses. Its files reject where
+ * that version was never published, with help naming the lowest published
+ * version that satisfies the constraint, where the reader can say.
  */
-export function resolveBarePackage<V, C>(registry: RepositoryReader<V, C>, reference: RepositoryRef): Computable<FileSet> {
-  return barePackage(registry, reference, () => Computable.resolve({ dependencies: [], provided: new Map() }));
+export function resolveAlone<V, C>(reader: RepositoryReader<V, C>, reference: ResolvableRef): ResolvedNode {
+  const { req, version, origin, unpublished } = lowerBound(reader, reference);
+  /* Named as the package's node in a resolution is (a variant as its package). */
+  return aloneNode(reader, req.name, req.name, req.variant, version, namedFrom(reader, req.name, version, origin), unpublished);
 }
 
 /**
- * Fetch what the package `reference` names publishes for `operation` (see
- * {@link RepositoryReader.fetchFor}), at the reference's lower bound, with no
- * dependencies and no joint resolution: the files a file request under that
- * operation asks for. Rejects where the reference names a variant, or the
- * registry publishes nothing beside its packages; otherwise fails as
- * {@link resolveBarePackage} does.
+ * Make the node of the version `resolution` bound the root `reference` to,
+ * read alone, as {@link resolveAlone} does at the lower bound: for a holder
+ * of a resolution (a catalog). Throws where `reference` is no root of the
+ * resolution or is bound to a build.
  */
-export function resolvePublishedFor<V, C>(
-  registry: RepositoryReader<V, C>,
-  reference: RepositoryRef,
-  operation: string
-): Computable<FileSet> {
-  const { req, version, origin, unpublished } = lowerBound(registry, reference);
-  if (req.variant !== undefined) {
-    return Computable.reject(variantPublishesNothingFor(registry, req.name, req.variant, operation));
+export function resolvePinnedAlone<V, C>(
+  reader: RepositoryReader<V, C>,
+  reference: ResolvableRef,
+  resolution: Resolution
+): ResolvedNode {
+  const { format } = reader;
+  const { rootIndex, graph } = resolution as Resolution<V, C>;
+  const req = requirementOf(format, reference);
+  const index = rootIndex.get(requirementKey(req));
+  const bound = index === undefined ? undefined : graph.rootBinding(index);
+  if (!bound) {
+    throw new FabrError(`Resolution does not contain ${requirementKey(req)}`);
   }
-  return publishedFor(registry, req.name, version, operation, origin).catch(unpublished);
+  const version = bound.version;
+  if (isBuildVersion(version)) {
+    throw new FabrError(`${requirementKey(req)} is a package built in this project, which its repository does not hold`);
+  }
+  const origin = resolutionOrigin(allowingBuilds(format), format, req, graph.selections);
+  return aloneNode(reader, bound.publishedName ?? bound.name, bound.name, req.variant, version as V, origin);
 }
 
-/** Make the error refusing `operation` on the variant `variant` of `name`, which is published as a variant of its own where it is published at all. */
-function variantPublishesNothingFor<V, C>(
-  registry: RepositoryReader<V, C>,
+/**
+ * Make the plain node of `published` at `version`, required as `name`, read
+ * alone: its selection the exact reference to that version, its content the
+ * package's own files (of `variant` of it, where given), fetched once when
+ * first demanded, a failure handled by `unpublished`.
+ */
+function aloneNode<V, C>(
+  reader: RepositoryReader<V, C>,
+  published: string,
   name: string,
-  variant: string,
-  operation: string
-): FabrError {
-  return new FabrError(
-    `${registry.name ?? "its repository"} publishes nothing for '${operation}' beside the variant ${variantName(name, variant)}`
-  ).withHelp(
-    `name the variant of ${name} that holds what you want instead: a variant's '${operation}' is published, where it is, as a variant of its own`
+  variant: string | undefined,
+  version: V,
+  origin: IProvenanceStep | undefined,
+  unpublished: (err: Error) => never | Computable<never> = err => {
+    throw err;
+  }
+): ResolvedNode {
+  const { format } = reader;
+  const shown = format.versionToString(version);
+  const files = (): Computable<FileSet> =>
+    variant === undefined ? reader.fetch(published, version) : fetchVariantOf(reader, published, version, variant);
+  const shownName = variant === undefined ? name : variantName(name, variant);
+  return new ResolvedNode(
+    {
+      key: `${reader.identity} ${shownName}@${shown} files`,
+      selection: new ResolvableRef(reader as RepositoryReader<unknown, unknown>, {
+        name: published,
+        versionConstraint: exactConstraintOf(format, version),
+        renameTo: published === name ? undefined : name,
+        ...(variant === undefined ? {} : { variant }),
+      }),
+      plain: true,
+      /* The files have no origin of their own: the node's stands for them. */
+      files: fetchedOnce(() =>
+        files()
+          .then(fetched => new FileSet(fetched))
+          .catch(unpublished)
+      ),
+    },
+    shownName,
+    shown,
+    [],
+    origin
   );
 }
 
-/** Fetch the content of the variant `variant` of `name` at `version`, refusing where its registry publishes no variants. */
-export function fetchVariantOf<V, C>(
-  registry: RepositoryReader<V, C>,
-  name: string,
-  version: V,
-  variant: string
-): Computable<FileSet> {
-  if (registry.fetchVariant === undefined) {
+/** Fetch the content of the variant `variant` of `name` at `version`, refusing where its reader publishes no variants. */
+export function fetchVariantOf<V, C>(reader: RepositoryReader<V, C>, name: string, version: V, variant: string): Computable<FileSet> {
+  if (reader.fetchVariant === undefined) {
     return Computable.reject(
       new FabrError(
-        `'${variantName(name, variant)}' names a variant of ${name}, and ${registry.name ?? "its repository"} publishes none`
+        `'${variantName(name, variant)}' names a variant of ${name}, and ${reader.name ?? "its repository"} publishes none`
       )
     );
   }
-  return registry.fetchVariant(name, version, variant);
+  return reader.fetchVariant(name, version, variant);
 }
 
 /**
- * Fetch what `name` at `version` publishes for `operation`, refusing where its
- * registry publishes nothing beside its packages.
+ * Resolve `selection`, a version `reader` chose, read alone under the
+ * reader's operation: as its `resolve` answers; with none, the selection
+ * itself, but a refusal under `doc` or `sources`, which ask for what the
+ * version publishes beside its files.
  */
-function publishedFor<V, C>(
-  registry: RepositoryReader<V, C>,
-  name: string,
-  version: V,
-  operation: string,
-  origin: IProvenanceStep | undefined
-): Computable<FileSet> {
-  if (registry.fetchFor === undefined) {
-    return Computable.reject(publishesNothingFor(registry, name, operation));
+export function resolveSelection<V, C>(reader: RepositoryReader<V, C>, selection: ResolvedNode): Computable<ResolvedNode> {
+  if (reader.resolve !== undefined) {
+    return reader.resolve(selection);
   }
-  return registry.fetchFor(name, version, operation).then(files => new FileSet(files, origin));
+  return reader.operation === DOC_OPERATION || reader.operation === SOURCES_OPERATION
+    ? Computable.reject(publishesNothingFor(reader, selection.packageName, reader.operation))
+    : Computable.resolve(selection);
 }
 
-/** Make the error refusing `name` under `operation`, for a registry that publishes nothing beside its packages. */
-export function publishesNothingFor<V, C>(registry: RepositoryReader<V, C>, name: string, operation: string): FabrError {
-  return new FabrError(`${registry.name ?? "its repository"} publishes nothing for '${operation}' beside ${name}`);
+/** Make the error refusing `name` under `operation`, for a reader that publishes nothing beside its packages. */
+export function publishesNothingFor<V, C>(reader: RepositoryReader<V, C>, name: string, operation: string): FabrError {
+  return new FabrError(`${reader.name ?? "its repository"} publishes nothing for '${operation}' beside ${name}`);
 }
 
 /**
  * Resolve the package `reference` names as an instance: the package at the
  * reference's lower bound, carrying each requirement that version declares
- * as an unbound reference to `registry`, its provided requirements named in
- * `provided`. Nothing it requires is resolved: the collection point that
+ * as an unbound reference to `reader`, each edge marked as provided, and as
+ * for one usage only (`usage`), where the version declares it so. Nothing it requires is resolved: the collection point that
  * takes the instance resolves what it carries, as it does for a build. Its
  * files are fetched once, when first demanded.
  *
  * Throws where the reference states no lower bound. Rejects where the
- * registry fails to answer, or the version was never published (with help
- * as {@link resolveBarePackage} gives).
+ * reader fails to answer, or the version was never published (with help
+ * as {@link resolveAlone} gives).
  */
-export function instantiatePackage<V, C>(registry: RepositoryReader<V, C>, reference: RepositoryRef): Computable<ResolvedNode> {
-  const { format } = registry;
-  const { req, version, origin, unpublished } = lowerBound(registry, reference);
-  return registry
+export function instantiatePackage<V, C>(reader: RepositoryReader<V, C>, reference: ResolvableRef): Computable<ResolvedNode> {
+  const { format } = reader;
+  const { req, version, origin, unpublished } = lowerBound(reader, reference);
+  return reader
     .getRequirements(req.name, version)
     .then(requirements => {
-      const dependencies = requirements.map((each): Dependency => ({ reference: requirementReference(registry, each) }));
-      const provided = new Map(
-        requirements.flatMap((each): Array<[string, Provided]> =>
-          each.provided === undefined ? [] : [[requiredAs(each), each.provided]]
-        )
-      );
+      const dependencies = requirements.map((each): Dependency => ({
+        reference: requirementReference(reader, each),
+        ...(each.provided === undefined ? {} : { provided: each.provided }),
+        ...(each.usage === undefined ? {} : { usage: each.usage }),
+      }));
       const shown = format.versionToString(version);
       return new ResolvedNode(
         {
-          key: `${registry.identity} ${req.name}@${shown}`,
-          selection: { registry: registry.identity, format: registry.format, name: req.name, version: shown },
-          files: fetchedOnce(() => registry.fetch(req.name, version).catch(unpublished)),
+          key: `${reader.identity} ${req.name}@${shown}`,
+          selection: new ResolvableRef(reader as RepositoryReader<unknown, unknown>, {
+            name: req.name,
+            versionConstraint: exactConstraintOf(format, version),
+          }),
+          files: fetchedOnce(() => reader.fetch(req.name, version).catch(unpublished)),
         },
         req.name,
         shown,
         dependencies,
-        namedFrom(registry, req.name, version, origin),
-        provided
+        namedFrom(reader, req.name, version, origin)
       );
     })
     .catch(unpublished);
-}
-
-/** The dependencies and provided requirements a fetched package carries. */
-interface DeclaredRequirements {
-  readonly dependencies: ReadonlyArray<Dependency<PackageFileSet>>;
-  readonly provided: ReadonlyMap<string, Provided>;
-}
-
-/** Fetch the package `reference` names at its lower bound, carrying what
- * `declared` gives for that published name and version. */
-function barePackage<V, C>(
-  registry: RepositoryReader<V, C>,
-  reference: RepositoryRef,
-  declared: (name: string, version: V) => Computable<DeclaredRequirements>
-): Computable<PackageFileSet> {
-  const { req, version, origin, unpublished } = lowerBound(registry, reference);
-  const content: Computable<PackageFileSet> =
-    req.variant === undefined
-      ? registry.fetch(req.name, version)
-      : fetchVariantOf(registry, req.name, version, req.variant).then(
-          files => new PackageFileSet(files, variantName(req.name, req.variant!), registry.format.versionToString(version))
-        );
-  /* Named as the package's node in a resolution is (a variant as its package). */
-  const named = namedFrom(registry, req.name, version, origin);
-  return Computable.forAll(
-    [content, declared(req.name, version)],
-    (pkg, { dependencies, provided }) => new PackageFileSet(pkg, pkg.packageName, pkg.version, dependencies, named, provided)
-  ).catch(unpublished);
 }
 
 /**
@@ -1609,15 +1666,15 @@ function barePackage<V, C>(
  * bound of its constraint. Also gives the requirement it states, the
  * provenance of that selection, and `unpublished`, a handler that rethrows a
  * failure; a VersionNotFoundError gains help naming the lowest published
- * version that satisfies the constraint, where the registry offers
+ * version that satisfies the constraint, where the reader offers
  * `lowestAvailable`. Throws where the reference states no lower bound, or is
  * one the format refuses.
  */
 function lowerBound<V, C>(
-  registry: RepositoryReader<V, C>,
-  reference: RepositoryRef
+  reader: RepositoryReader<V, C>,
+  reference: ResolvableRef
 ): { req: Requirement; version: V; origin: IResolutionOrigin<V>; unpublished: (err: Error) => never | Computable<never> } {
-  const { format } = registry;
+  const { format } = reader;
   const req = requirementOf(format, reference);
   const stated = req.versionConstraint;
   const constraint = constraintOf(format, stated);
@@ -1645,7 +1702,7 @@ function lowerBound<V, C>(
     if (!(err instanceof VersionNotFoundError)) {
       throw err;
     }
-    const raise = registry.lowestAvailable ? registry.lowestAvailable(req.name, stated) : Computable.resolve<V | undefined>(undefined);
+    const raise = reader.lowestAvailable ? reader.lowestAvailable(req.name, stated) : Computable.resolve<V | undefined>(undefined);
     return raise.then(raised => {
       throw raised
         ? err.withHelp(
@@ -1659,67 +1716,25 @@ function lowerBound<V, C>(
 }
 
 /**
- * Fetch the files of the version `resolution` bound the root `reference` to,
- * with no dependencies, or, given `operation`, what that version publishes
- * for it: {@link resolveBarePackage} and {@link resolvePublishedFor} for a
- * holder of a resolution (a catalog). Throws where `reference` is no root of
- * the resolution or is bound to a build.
- */
-export function fetchPinnedPackage<V, C>(
-  registry: RepositoryReader<V, C>,
-  reference: RepositoryRef,
-  resolution: Resolution,
-  operation?: string
-): Computable<FileSet> {
-  const { format } = registry;
-  const { rootIndex, graph } = resolution as DomainResolution<V, C>;
-  const req = requirementOf(format, reference);
-  const index = rootIndex.get(requirementKey(req));
-  const bound = index === undefined ? undefined : graph.rootBinding(index);
-  if (!bound) {
-    throw new FabrError(`Resolution does not contain ${requirementKey(req)}`);
-  }
-  const version = bound.version;
-  if (isBuildVersion(version)) {
-    throw new FabrError(`${requirementKey(req)} is a package built in this project, which its repository does not hold`);
-  }
-  const origin = resolutionOrigin(allowingBuilds(format), format, req, graph.selections);
-  if (operation !== undefined) {
-    return req.variant === undefined
-      ? publishedFor(registry, bound.publishedName ?? bound.name, version, operation, origin)
-      : Computable.reject(variantPublishesNothingFor(registry, bound.name, req.variant, operation));
-  }
-  if (req.variant !== undefined) {
-    const name = variantName(bound.name, req.variant);
-    return fetchVariantOf(registry, bound.publishedName ?? bound.name, version, req.variant).then(
-      files => new PackageFileSet(files, name, format.versionToString(version), [], origin)
-    );
-  }
-  return registry
-    .fetch(bound.publishedName ?? bound.name, version)
-    .then(pkg => new PackageFileSet(pkg, bound.name, pkg.version, [], origin));
-}
-
-/**
  * Make the {@link SuggestSources} the repair suggester (ResolutionReport)
- * reads for `registry`: the written form of a reference, the registry's
+ * reads for `reader`: the written form of a reference, the reader's
  * version list, and a memoized re-resolve whose errors carry no suggested
  * remedies.
  */
 function suggestSourcesFor<V, C>(
   context: ResolutionContext,
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   repositoryName: string | undefined,
   builds: Builds
 ): SuggestSources<V | string, C | string> {
   return {
-    domain: allowingBuilds(registry.format),
-    refText: (pkg, versionText, marker) => writtenReference(repositoryName ?? registry.identity, pkg, versionText, marker),
-    availableVersions: pkg => registry.availableVersions?.(pkg.publishedName ?? pkg.name) ?? Computable.resolve(undefined),
+    domain: allowingBuilds(reader.format),
+    refText: (pkg, versionText, marker) => writtenReference(repositoryName ?? reader.identity, pkg, versionText, marker),
+    availableVersions: pkg => reader.availableVersions?.(pkg.publishedName ?? pkg.name) ?? Computable.resolve(undefined),
     resolve: roots =>
       getJointResolution(
         context,
-        registry,
+        reader,
         repositoryName,
         roots,
         roots.map(req => requirementKey(req)),
@@ -1732,12 +1747,12 @@ function suggestSourcesFor<V, C>(
 
 /**
  * Resolve `roots` (canonically ordered, keyed by `rootKeys`) jointly against
- * `registry`, with `builds` among the candidates, memoized in the build
+ * `reader`, with `builds` among the candidates, memoized in the build
  * cache.
  *
- * The memo key is the registry's identity (a registry's url, a
+ * The memo key is the reader's identity (a URL, a
  * `repository_group`'s whole route table), its environment key for the
- * collection's operation (npm: the target platform), the roots, and what each
+ * collection's usage (npm: the target platform), the roots, and what each
  * build requires, every build named by its place among the builds
  * ({@link memoNames}) rather than by its key, so one entry serves every
  * configuration whose builds require the same. The stored resolution names
@@ -1749,12 +1764,12 @@ function suggestSourcesFor<V, C>(
  *
  * Rejects, caching nothing, where the walk reports errors (a
  * ResolutionWalkError, each failure given a suggested remedy unless `enrich`
- * is false), the registry fails to answer, or the registry's
+ * is false), the reader fails to answer, or the reader's
  * `validateSelections` refuses a selection.
  */
 function getJointResolution<V, C>(
   context: ResolutionContext,
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   repositoryName: string | undefined,
   roots: Requirement[],
   rootKeys: string[],
@@ -1764,8 +1779,8 @@ function getJointResolution<V, C>(
   pinnedKeys: ReadonlySet<string> = new Set(),
   enrich = true
 ): Computable<MVSResolution<V | string>> {
-  const { format } = registry;
-  /* The registry's versions and the builds, as candidates. */
+  const { format } = reader;
+  /* The reader's versions and the builds, as candidates. */
   const domain = allowingBuilds(format);
   /* The memo names each build by its place among the builds (memoNames),
    * not by its key, which carries its configuration. Its roots
@@ -1801,7 +1816,7 @@ function getJointResolution<V, C>(
     order.forEach((index, at) => (rootBindings[index] = doc.rootBindings[at] ?? null));
     return { ...renameBuildVersions(doc, named => fromMemo.get(named) ?? named), roots, rootBindings };
   };
-  return registry.environmentKey(context.operation).then(environment => {
+  return reader.environmentKey(context.usage).then(environment => {
     return (
       context
         /* Join the roots with newlines: a version constraint may contain
@@ -1809,19 +1824,19 @@ function getJointResolution<V, C>(
          * constraint contains a newline. */
         .memoize(
           format.resolutionTag,
-          `${registry.identity} ${environment}\n${[...order.map(index => memoRootKeys[index]), ...builtKeys].join("\n")}`,
+          `${reader.identity} ${environment}\n${[...order.map(index => memoRootKeys[index]), ...builtKeys].join("\n")}`,
           () =>
             /* A miss is resolution work for the consumer: run as a task, so the
              * metadata reads it makes are shown under it. */
             context.runTask(
               {
                 kind: "repository-resolve",
-                repository: repositoryName ?? registry.identity,
+                repository: repositoryName ?? reader.identity,
                 consumer: context.name,
                 requirements: rootKeys.filter(key => !pinnedKeys.has(key)),
               },
               () =>
-                resolveMVS(roots, domain, withBuilds(registry, builds, context.operation)).then(result => {
+                resolveMVS(roots, domain, withBuilds(reader, builds, context.usage)).then(result => {
                   /* Errors of the walk (an unparseable constraint, a package
                    * required only without a lower bound) are refused in every
                    * mode. Each failure keeps its root package, by which
@@ -1832,13 +1847,13 @@ function getJointResolution<V, C>(
                     if (!enrich) {
                       throw new ResolutionWalkError(result.errors);
                     }
-                    return completeRepairSet(result.errors, roots, suggestSourcesFor(context, registry, repositoryName, builds)).then(
+                    return completeRepairSet(result.errors, roots, suggestSourcesFor(context, reader, repositoryName, builds)).then(
                       failures => {
                         throw new ResolutionWalkError(failures);
                       }
                     );
                   }
-                  return validatedResolutionDoc(registry, roots, result, stored);
+                  return validatedResolutionDoc(reader, roots, result, stored);
                 })
             )
         )
@@ -1855,47 +1870,47 @@ function getJointResolution<V, C>(
 }
 
 /**
- * Run the registry's check of the final selections (`validateSelections`:
+ * Run the reader's check of the final selections (`validateSelections`:
  * npm's platform check; a group's per route) over every published selection,
  * forks included, then serialize the resolution as its memo's files,
  * written by `stored`. A refusal rejects, in every mode.
  */
 function validatedResolutionDoc<V, C>(
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   roots: Requirement[],
   result: MVSResolution<V | string>,
   stored: (doc: IResolutionDoc) => IResolutionDoc
 ): Computable<FileSet> {
-  /* The registry's policy is over what it publishes. */
-  const domain = allowingBuilds(registry.format);
+  /* The reader's policy is over what it publishes. */
+  const domain = allowingBuilds(reader.format);
   const published = result.selections.filter((sel): sel is Selected<V> => !isBuildVersion(sel.version));
-  return (registry.validateSelections?.(published) ?? Computable.resolve(undefined)).then(() => {
+  return (reader.validateSelections?.(published) ?? Computable.resolve(undefined)).then(() => {
     const doc = stored(serializeResolutionDoc(roots, result, domain.versionToString));
     return new FileSet(new Map([[RESOLUTION_FILE, MemoryFile.from(JSON.stringify(doc, undefined, 2))]]));
   });
 }
 
 /** Make a request for the package `reference` names. */
-export function packageRequest(reference: RepositoryRef): PackageRequest {
+export function packageRequest(reference: ResolvableRef): PackageRequest {
   return { reference, as: "package" };
 }
 
-/** Make the origin of the package `name` that `registry` publishes at
+/** Make the origin of the package `name` that `reader` publishes at
  *  `version`, made with `origin`: under a step naming it by the reference that
- *  resolves to it (`@npm:react:18.2.0`), where the registry has a name. */
+ *  resolves to it (`@npm:react:18.2.0`), where the reader has a name. */
 function namedFrom<V, C>(
-  registry: RepositoryReader<V, C>,
+  reader: RepositoryReader<V, C>,
   name: string,
   version: V,
   origin: IProvenanceStep | undefined
 ): IProvenanceStep | undefined {
-  const declared = registry.name;
+  const declared = reader.name;
   if (declared === undefined) {
     return origin;
   }
   const step: ISourcePathStep = {
     kind: SOURCE_PATH_PROVENANCE,
-    sourcePath: `${declared}:${name}:${registry.format.versionToString(version)}`,
+    sourcePath: `${declared}:${name}:${reader.format.versionToString(version)}`,
     parent: origin,
   };
   return step;

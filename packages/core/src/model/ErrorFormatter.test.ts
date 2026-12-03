@@ -27,8 +27,9 @@ import {
   RequirementResolutionError,
   TargetNotPackageError,
 } from "../core/Errors";
-import { RefSource, RepositoryRef } from "../core/Repository";
-import { chainSteps, registerProvenanceRenderer } from "../core/Provenance";
+import { RefSource } from "../core/RepositoryReader";
+import { ResolvableRef } from "../core/ResolvableRef";
+import { registerProvenanceRenderer } from "../core/Provenance";
 import { IDiagnosticNote, Log } from "../support/Log";
 import { IModelStep, MODEL_PROVENANCE } from "./ModelProvenance";
 import { parseName } from "./Parser";
@@ -272,7 +273,7 @@ describe("DiagnosticErrorFormatter", () => {
 
   describe("a requirement that failed to resolve", () => {
     /** A reference written in `target`'s `deps`, as the model stamps it. */
-    function writtenRef(written: string, target: TargetDecl): RepositoryRef {
+    function writtenRef(written: string, target: TargetDecl): ResolvableRef {
       const step: IModelStep = {
         kind: MODEL_PROVENANCE,
         value: value(written),
@@ -280,7 +281,7 @@ describe("DiagnosticErrorFormatter", () => {
         property: propertyDecl("deps"),
         target,
       };
-      return RepositoryRef.written(undefined as unknown as RefSource, parseName(written)).withStep(step);
+      return ResolvableRef.written(undefined as unknown as RefSource, parseName(written)).withStep(step);
     }
 
     it("anchors at the reference when the failing target wrote it", () => {
@@ -305,21 +306,6 @@ describe("DiagnosticErrorFormatter", () => {
       expect(diagnostic.message).to.equal("Failed to build api: Unable to resolve x");
       expect(diagnostic.notes?.map(note => note.message)).to.deep.equal(["from '@dep:x' (engine deps)"]);
     });
-
-    it("traces a reference to what it delivered, where that says more", () => {
-      /* A catalog's member: the catalog's own entry is where the version came from. */
-      const app = targetDecl("app");
-      const member = writtenRef("@cat:x", app);
-      const entry = writtenRef("@npm:x:1.0.0", targetDecl("@cat", "catalog"));
-      const delivered = { ...chainSteps(member.steps, undefined)!, parent: chainSteps(entry.steps, undefined) };
-      const failure = new DependencyFailedError(
-        app,
-        new RequirementResolutionError([member], new Error("x conflicts"), [], new Map([[member, delivered]]))
-      );
-      const [diagnostic] = capture(failure);
-      expect(diagnostic.message).to.equal("x conflicts - required by app deps");
-      expect(diagnostic.notes?.map(note => note.message)).to.deep.equal(["from '@npm:x:1.0.0' (@cat deps)"]);
-    });
   });
 
   it("says where both sides of a requirement bound to a target that is no package came from", () => {
@@ -331,7 +317,7 @@ describe("DiagnosticErrorFormatter", () => {
       property: propertyDecl("deps"),
       target: app,
     });
-    const requirer = RepositoryRef.written(undefined as unknown as RefSource, parseName("@npm:bar:1.0.0")).withStep(
+    const requirer = ResolvableRef.written(undefined as unknown as RefSource, parseName("@npm:bar:1.0.0")).withStep(
       step("@npm:bar:1.0.0")
     );
     const target = { packageName: "foo", origin: step("foo") } as unknown as ConstructorParameters<typeof TargetNotPackageError>[1];

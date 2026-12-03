@@ -31,8 +31,9 @@ import {
   Computable,
   Credential,
   DOC_OPERATION,
+  EXPAND_TAG,
+  expandOnce,
   FabrError,
-  fetchArchive,
   fetchDocument,
   fetchFile,
   FileSet,
@@ -47,31 +48,35 @@ import {
   onlyTo,
   packageCoordinateOf,
   PackageFileSet,
-  PartialRepositoryRef,
+  IncompleteRef,
   Property,
   PublishableFileSet,
   PublishAttachment,
   PublishMember,
   PublishStatus,
   Reference,
-  Repository,
+  Namespace,
   RepositoryImplementation,
   RepositoryPublishRef,
   RepositoryReader,
-  RepositoryRef,
+  ResolvableRef,
   RepositoryWriter,
   Requirement,
-  resolveBarePackage,
   SecureString,
   sendRequest,
   shownUrl,
   SOURCES_OPERATION,
   TargetContext,
   urlJoin,
+  UsedFor,
   urlRoot,
   vendPackageRef,
   versionChildren,
   VersionNotFoundError,
+  ResolvedNode,
+  getTargetRef,
+  SyntheticTarget,
+  TargetRef,
 } from "@fabr-build/core";
 import { MAVEN_FORMAT, mavenName, mavenVariantOf, parseMavenPublishCoordinate, splitMavenName } from "./MavenProtocol";
 import { javaPluginContext, MavenAuth } from "./MavenAuth";
@@ -237,7 +242,7 @@ function lowestSatisfying(versions: readonly MavenVersion[], constraint: MavenCo
 }
 
 /** A `maven_repository`: reads packages from, and publishes them to, the Maven repository at `url`. */
-export class MavenRepository implements Repository, RepositoryReader<MavenVersion, MavenConstraint>, RepositoryWriter {
+export class MavenRepository implements Namespace, RepositoryReader<MavenVersion, MavenConstraint>, RepositoryWriter {
   public readonly format = MAVEN_FORMAT;
   private readonly versions = new MemoryCache<string, MavenVersion[] | undefined>();
   private readonly revalidatedVersions = new MemoryCache<string, MavenVersion[] | undefined>();
@@ -302,12 +307,25 @@ export class MavenRepository implements Repository, RepositoryReader<MavenVersio
     return this.context.operation;
   }
 
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
-    return vendPackageRef(this, this.format, name);
+  /** Vend the reference `name` names; under `run`, a reference to the
+   * target of the version it names ({@link getTarget}). */
+  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
+    const vended = vendPackageRef(this, this.format, name);
+    return this.operation === "run"
+      ? getTargetRef(vended, identity =>
+          this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)))
+        )
+      : vended;
+  }
+
+  /** Get the target the version `name` is: a `maven_package` with no
+   * properties of its own, whose `run` rule makes a program of the version. */
+  public getTarget(name: string): SyntheticTarget {
+    return { type: "maven_package", name: `${this.context.name}:${name}`, properties: {} };
   }
 
   /** List a package's published versions. A group, or the whole repository, cannot be listed. */
-  public children({ name }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(name: string): Computable<Map<string, Reference>> {
     if (!name.includes("/")) {
       return Computable.reject(
         new FabrError(
@@ -521,11 +539,10 @@ export class MavenRepository implements Repository, RepositoryReader<MavenVersio
     );
   }
 
-  /** Get the environment a resolution for `operation` depends on: the Java
+  /** Get the environment a resolution for `usage` depends on: the Java
    * release and the usage, by which a package's requirements are selected. */
-  public environmentKey(operation?: string): Computable<string> {
-    const usage = usageFor(operation);
-    return this.release().then(release => (usage === undefined ? `java${release}` : `java${release} ${usage}`));
+  public environmentKey(usage: UsedFor): Computable<string> {
+    return this.release().then(release => `java${release} ${javaUsage(usage)}`);
   }
 
   /** Get the Java release programs run on, which `JVM_TARGET` names. */
@@ -562,25 +579,27 @@ export class MavenRepository implements Repository, RepositoryReader<MavenVersio
   }
 
   /**
-   * Get the requirements of a package for `operation`: what the variant of its
+   * Get the requirements of a package for `usage`: what the variant of its
    * `.module` of that usage states, or what its effective POM passes on for
    * it; and, for a BOM (a `pom`-packaged package), the jars its
-   * `dependencyManagement` manages, as its BOM dependencies. With no
-   * operation, what it requires for either usage.
+   * `dependencyManagement` manages, as its BOM dependencies. With no usage,
+   * what it requires for either, each marked with the usage it is for.
    */
-  public getRequirements(name: string, version: MavenVersion, operation?: string): Computable<Requirement[]> {
-    const usage = usageFor(operation);
-    return this.variantOf(name, version.text, usage ?? "java-runtime").then(runtime => {
-      if (runtime === undefined) {
-        return this.pomRequirements(name, version, usage ?? "java-runtime");
-      }
-      if (usage !== undefined) {
-        return variantRequirements(runtime);
-      }
-      return this.variantOf(name, version.text, "java-api").then(api =>
-        unitedRequirements(variantRequirements(runtime), api === undefined ? [] : variantRequirements(api))
-      );
-    });
+  public getRequirements(name: string, version: MavenVersion, usage?: UsedFor): Computable<Requirement[]> {
+    if (usage !== undefined) {
+      return this.requirementsFor(name, version, javaUsage(usage));
+    }
+    return Computable.forAll(
+      [this.requirementsFor(name, version, "java-api"), this.requirementsFor(name, version, "java-runtime")],
+      markedRequirements
+    );
+  }
+
+  /** Get what a package requires for the Java usage `usage` (see {@link getRequirements}). */
+  private requirementsFor(name: string, version: MavenVersion, usage: JavaUsage): Computable<Requirement[]> {
+    return this.variantOf(name, version.text, usage).then(variant =>
+      variant === undefined ? this.pomRequirements(name, version, usage) : variantRequirements(variant)
+    );
   }
 
   /** Get the requirements a package's effective POM states for `usage` (see {@link getRequirements}). */
@@ -622,8 +641,46 @@ export class MavenRepository implements Repository, RepositoryReader<MavenVersio
     return this.publishedVersions(name, false);
   }
 
-  public fetchFiles(reference: RepositoryRef): Computable<FileSet> {
-    return Computable.resolve(undefined).then(() => resolveBarePackage(this, reference));
+  /**
+   * Resolve what `selection` is under this instance's operation: under `doc`
+   * or `sources`, the contents of the version's `-javadoc` or `-sources` jar,
+   * less the jar's own manifest, fetched when its files are first asked for
+   * (rejecting where the version publishes no such jar); under any other,
+   * itself. Rejects under `doc` or `sources` for a variant, which publishes no
+   * such jar of its own.
+   */
+  public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+    const { operation } = this;
+    const classifier = CLASSIFIERS.get(operation);
+    if (classifier === undefined) {
+      return Computable.resolve(selection);
+    }
+    const exact = selection.content.selection;
+    const name = exact?.name ?? selection.packageName;
+    const version = selection.version!;
+    if (exact?.variant !== undefined) {
+      return Computable.reject(
+        new FabrError(
+          `${this.context.name} publishes nothing for '${operation}' beside the variant ${selection.packageName}`
+        ).withHelp(
+          `name the variant of ${name} that holds what you want instead: a variant's '${operation}' is published, where it is, as a variant of its own`
+        )
+      );
+    }
+    let fetched: Computable<FileSet> | undefined;
+    return Computable.resolve(
+      new ResolvedNode(
+        {
+          key: `${this.identity} ${name}@${version} ${classifier}`,
+          plain: true,
+          files: () => (fetched ??= this.classified(name, version, classifier)),
+        },
+        selection.packageName,
+        version,
+        [],
+        selection.origin
+      )
+    );
   }
 
   /**
@@ -722,37 +779,17 @@ export class MavenRepository implements Repository, RepositoryReader<MavenVersio
   }
 
   /**
-   * Fetch what a version publishes for `doc` or `sources` (RepositoryReader
-   * implementation): the contents of its `-javadoc` or `-sources` jar, checked
-   * against its `.sha1`, less the jar's own manifest.
+   * Fetch the contents of the `classifier` jar (`javadoc`, `sources`) of
+   * `name` at `version`: the jar its variant of that classifier is
+   * ({@link fetchVariant}), expanded once through the build cache, less its
+   * own manifest.
    */
-  public fetchFor(name: string, version: MavenVersion, operation: string): Computable<FileSet> {
-    const classifier = CLASSIFIERS.get(operation);
-    const coordinate = this.coordinateOf(name, version.text);
-    if (classifier === undefined) {
-      return Computable.reject(
-        new FabrError(`${shownUrl(this.url)} publishes nothing for '${operation}' beside ${coordinateText(coordinate)}`)
-      );
-    }
-    const url = urlJoin(this.versionUrl(coordinate), `${coordinate.artifactId}-${coordinate.version}-${classifier}.jar`);
-    return this.sha1Of(url).then(sha1 => {
-      if (sha1 === undefined) {
-        throw new FabrError(`${coordinateText(coordinate)} publishes no ${classifier} jar`).withHelp(
-          `${shownUrl(this.url)} has no ${coordinate.artifactId}-${coordinate.version}-${classifier}.jar beside it`
-        );
-      }
-      return fetchArchive(this.context, {
-        key: `${this.identity} ${coordinateText(coordinate)} ${classifier}`,
-        tag: "maven:classified:1",
-        report: { resource: `${classifier} jar`, role: "content" },
-        source: () =>
-          Computable.resolve({
-            url,
-            expected: { algorithm: "sha1", encoding: "hex" as const, value: sha1 },
-            credential: this.credential,
-          }),
-        keep: files => files.remap(entry => (entry === CLASSIFIED_MANIFEST ? undefined : entry)),
-      });
+  private classified(name: string, version: string, classifier: string): Computable<FileSet> {
+    return this.fetchVariant(name, parseMavenVersion(version), classifier).then(variant => {
+      const [[, jar]] = [...variant];
+      return this.context
+        .memoize(EXPAND_TAG, jar.hash, () => expandOnce(jar))
+        .then(files => files.remap(entry => (entry === CLASSIFIED_MANIFEST ? undefined : entry)));
     });
   }
 
@@ -898,7 +935,7 @@ export class MavenRepository implements Repository, RepositoryReader<MavenVersio
 }
 
 /** Make the repository a `maven_repository` declaration declares, or a namespace makes with `url` and `credential`: its own `url` first, and a `credential` in place of `settings.xml`'s. */
-function createRepository(context: TargetContext, url?: SecureString, credential?: Credential): Computable<Repository> {
+function createRepository(context: TargetContext, url?: SecureString, credential?: Credential): Computable<Namespace> {
   return Computable.forAll(
     [
       context.getProperty("url"),
@@ -985,18 +1022,24 @@ export function publishingOf(
 /** The implementation JAVA.fabr's `repository` declaration names. */
 export default { provider: createRepository } satisfies RepositoryImplementation;
 
-/** @return the usage a resolution for `operation` asks of a package: its
- * API to compile against under `build`, its runtime otherwise, and either
- * where no operation is given. */
-function usageFor(operation: string | undefined): JavaUsage | undefined {
-  return operation === undefined ? undefined : operation === "build" ? "java-api" : "java-runtime";
+/** @return the Java usage a collection of `usage` asks of a package: its API
+ * to compile against for `build`, its runtime for `run`. */
+function javaUsage(usage: UsedFor): JavaUsage {
+  return usage === "build" ? "java-api" : "java-runtime";
 }
 
-/** @return `runtime`'s requirements, and each of `api`'s that names a package
- * (and variant) none of `runtime`'s does. */
-function unitedRequirements(runtime: Requirement[], api: Requirement[]): Requirement[] {
+/** @return the requirements of `api` and `runtime` together, one for each
+ * package (and variant): one that only one of the two names is marked with its
+ * usage, `build` for the API's and `run` for the runtime's. */
+export function markedRequirements(api: Requirement[], runtime: Requirement[]): Requirement[] {
   const key = (requirement: Requirement): string =>
     `${requirement.name}/${requirement.variant ?? ""}/${requirement.bom === true ? "bom" : ""}`;
-  const held = new Set(runtime.map(key));
-  return [...runtime, ...api.filter(requirement => !held.has(key(requirement)))];
+  const inApi = new Set(api.map(key));
+  const inRuntime = new Set(runtime.map(key));
+  return [
+    ...runtime.map((requirement): Requirement => (inApi.has(key(requirement)) ? requirement : { ...requirement, usage: "run" })),
+    ...api
+      .filter(requirement => !inRuntime.has(key(requirement)))
+      .map((requirement): Requirement => ({ ...requirement, usage: "build" })),
+  ];
 }

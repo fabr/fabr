@@ -37,7 +37,7 @@ export function markerOf(override: Requirement["override"]): "" | "?" | "!" {
 /**
  * Get the name a requirement's package is **required as**: its rename where it
  * has one, else the package's own. A renamed package is selected, installed
- * and known by that name; only the registry is asked for it under the name it
+ * and known by that name; only the reader is asked for it under the name it
  * is published under (`Selected.publishedName`).
  */
 export function requiredAs(req: Requirement): string {

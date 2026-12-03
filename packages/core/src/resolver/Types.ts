@@ -17,12 +17,16 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import type { SecureString } from "../core/SecureString";
-import type { RunnableArgument, RunnableFileSet } from "../core/RunnableFileSet";
 import { Computable } from "../core/Computable";
 import type { FileSet, IFile } from "../core/FileSet";
-import type { Package, PackageFileSet, RegistrySelection } from "../core/PackageFileSet";
-import type { RefSource, RepositoryReader, RepositoryRef, Resolved } from "../core/Repository";
+import type { Package, UsedFor } from "../core/PackageFileSet";
+import type { RefSource, RepositoryReader } from "../core/RepositoryReader";
+import type { ResolvableRef } from "../core/ResolvableRef";
+import type { SourceRef } from "../core/Namespace";
+import type { Resolution } from "./PackageResolver";
+import type { Unbuilt } from "../core/TargetRef";
+import type { IProjection, Miss, Reference } from "../core/Reference";
+import type { FileSetRef } from "../core/FileSetRef";
 import type { IRepositoryResolveTask } from "../support/Tasks";
 import type { ITaskReport } from "../support/Execute";
 
@@ -44,7 +48,7 @@ export type DependencyName = string;
 
 /**
  * A requirement on a package within one repository, whose format reads
- * `versionConstraint`. A reference ({@link RepositoryRef}) is a requirement
+ * `versionConstraint`. A reference ({@link ResolvableRef}) is a requirement
  * addressed to a named repository.
  */
 export interface Requirement {
@@ -75,7 +79,7 @@ export interface Requirement {
    * package's own (`@npm:typescript:6.0.3 -> typescript-6`; npm's
    * `"wrap-ansi-cjs": "npm:wrap-ansi@^7.0.0"`). The package is selected and
    * installed under this name (`requiredAs`), apart from the package of its
-   * own name; the registry is asked for it by `name`.
+   * own name; the reader is asked for it by `name`.
    */
   readonly renameTo?: DependencyName;
   /**
@@ -105,6 +109,13 @@ export interface Requirement {
    *   for it; it binds only where the package is otherwise selected.
    */
   readonly provided?: "expected" | "optional";
+  /**
+   * The one usage the requirement is for, where the version requires it for
+   * only one: `build` where consumers compile against it alone, `run` where
+   * they run with it alone. Set only on what
+   * {@link RequirementSource.getRequirements} returns when asked with no usage.
+   */
+  readonly usage?: UsedFor;
   /**
    * Set on a BOM's dependency (Maven's `dependencyManagement`, Gradle's
    * `platform`): its lower bound is demanded only where another requirement
@@ -141,7 +152,7 @@ export interface Selected<V> {
    * a rename's name where the requirement renames it. A violation's and a
    * raise's `name` is this. */
   name: PackageName;
-  /** The name the registry publishes the package under, where it is not
+  /** The name the reader publishes the package under, where it is not
    * `name`: what its requirements and content are fetched by. */
   publishedName?: PackageName;
   version: V;
@@ -209,7 +220,7 @@ export interface IResolutionError {
   /** For a package required only without a lower bound: that package. A
    * consumer groups such errors by it into one. */
   name?: string;
-  /** With `name`: the name the registry publishes that package under, where
+  /** With `name`: the name the reader publishes that package under, where
    * it is required under another (see {@link Selected.publishedName}). */
   publishedName?: string;
   /** With `name`: the node that declared the requirement. */
@@ -294,19 +305,20 @@ export interface VersionDomain<V, C> {
 }
 
 /**
- * The registry as `resolveMVS` reads it; `RepositoryReader` extends it. The
+ * The reader as `resolveMVS` reads it; `RepositoryReader` extends it. The
  * requirements of a version must never change, since resolutions are cached.
  */
 export interface RequirementSource<V> {
   /**
    * Get the requirements `name` at `version` declares. Rejects with a
    * VersionNotFoundError where that version was never published, and with
-   * another error where the registry fails. `operation` is the
-   * `BUILD_OPERATION` they are resolved for, where the format tells them apart
-   * (Maven: a compile under `build`, a program or test under `run` and
-   * `test`); undefined asks for every requirement.
+   * another error where the reader fails. `usage` is the collection's
+   * usage they are resolved for, where the format tells usages apart (Maven:
+   * a package's API for `build`, its runtime for `run`). With no usage, every
+   * requirement the version declares, each one required for a single usage
+   * marked with it ({@link Requirement.usage}).
    */
-  getRequirements(name: string, version: V, operation?: string): Computable<Requirement[]>;
+  getRequirements(name: string, version: V, usage?: UsedFor): Computable<Requirement[]>;
 
   /**
    * Get the lowest published version of `name` satisfying
@@ -319,33 +331,14 @@ export interface RequirementSource<V> {
 }
 
 /**
- * A root of a {@link Resolution}: a reference, and the name its package is
- * handed back under: the package's name, or the rename the reference writes
- * (`renamedAs`). A catalog keys its members by `name` without fetching them.
- */
-export interface ResolvedRoot {
-  readonly reference: RepositoryRef;
-  readonly name: string;
-}
-
-/**
- * A registry's batch resolved (`resolvePackages`): versions and dependencies
- * selected, nothing fetched. Only `roots` is public; `packageClosure` reads
- * the rest.
- */
-export interface Resolution {
-  readonly roots: ReadonlyArray<ResolvedRoot>;
-}
-
-/**
- * A registry's selection that a collection reaches already bound (a
- * catalog's), and so requires at exactly that version in its own batch for
- * that registry. `via` is what the collection reached it through: a catalog
+ * A reader's selection, named by its exact reference, that a collection
+ * reaches already bound (a catalog's), and so requires at exactly that version
+ * in its own batch for that reader. `via` is what the collection reached it through: a catalog
  * member's reference, or a build whose bound requirements lead to it.
  */
 export interface Pin {
-  readonly selection: RegistrySelection;
-  readonly via: RepositoryRef | Package;
+  readonly selection: ResolvableRef;
+  readonly via: Reference | Package;
 }
 
 /**
@@ -365,7 +358,7 @@ export interface Pin {
  *   (`instanceRequests`).
  */
 export interface PackageRequest {
-  readonly reference: RepositoryRef;
+  readonly reference: ResolvableRef;
   readonly as: "package" | "carried" | "files" | "instance";
 }
 
@@ -380,19 +373,10 @@ export interface ResolutionContext {
    * by its creator. A collection here takes one of them as it stands, like
    * an instance: its requirements stay bound as its creator bound them.
    */
-  readonly given?: ReadonlySet<PackageFileSet>;
-  /** The `BUILD_OPERATION` this collection's requirements are resolved for:
-   *  the operation of the consumer's configuration. */
-  readonly operation: string;
-  /** Get the global `name`'s value as text. */
-  getGlobalString(name: string): Computable<SecureString>;
-  /** Get `runnable` launched through the runnable the global `interpreter`
-   *  names, given `interpreterArgs` before the entry (see {@link RunnableFileSet.launchedBy}). */
-  launchedBy(
-    runnable: RunnableFileSet,
-    interpreter: string,
-    interpreterArgs?: readonly RunnableArgument[]
-  ): Computable<RunnableFileSet>;
+  readonly given?: ReadonlySet<Package>;
+  /** The usage this collection resolves for: which of a rule's two
+   * collections it is (see {@link UsedFor}). */
+  readonly usage: UsedFor;
   /** Get the result of `create` from the build cache under `memo:<tag>
    *  <key>`, running it in a work directory only where it is not there. */
   memoize(tag: string, key: string, create: (targetDir: string) => Computable<FileSet>): Computable<FileSet>;
@@ -402,28 +386,40 @@ export interface ResolutionContext {
   reshape<T>(tag: string, file: IFile, convert: (text: string) => T): Computable<T>;
   /** Run `run` as one task reported to the build's progress. */
   runTask<T>(task: IRepositoryResolveTask, run: (report: ITaskReport) => Computable<T>): Computable<T>;
+  /**
+   * Apply `projection` to `sources`, the sources a written name reached or
+   * what a target built, as a reference selecting their files does; `miss`
+   * makes the error where a literal name selects nothing. The result reads
+   * nothing of a configuration (only the run's archive cache), so it is the
+   * same whichever context gives it.
+   */
+  project(
+    sources: Array<SourceRef | Unbuilt | FileSetRef>,
+    projection: IProjection,
+    miss: Miss | undefined
+  ): Array<SourceRef | Unbuilt | FileSetRef> | Computable<Array<SourceRef | Unbuilt | FileSetRef>>;
 }
 
 /**
  * A collection point's sources resolved: what is asked of each reference they
- * hold or carry, and each registry's resolution of its batch, made once when
+ * hold or carry, and each reader's resolution of its batch, made once when
  * first wanted, fetching nothing. `resolveSources` resolves any subset of the
  * sources from it, under the same selections.
  */
 export interface ResolvedCollection {
   /** The request for each reference, by reference. */
-  readonly requests: ReadonlyMap<RepositoryRef, PackageRequest>;
-  /** Each registry's resolution of its batch; the instances of one registry
+  readonly requests: ReadonlyMap<ResolvableRef, PackageRequest>;
+  /** Each reader's resolution of its batch; the instances of one reader
    * in one environment share one. */
   readonly resolutions: ReadonlyMap<RefSource, () => Computable<Resolution>>;
   /**
    * The resolution the packages built in the project are bound from, and its
-   * registry: that of the registry a forced (`!`) reference to a build's
-   * name is addressed to, else the first registry's (each holds every build),
+   * reader: that of the reader a forced (`!`) reference to a build's
+   * name is addressed to, else the first reader's (each holds every build),
    * else one of the builds alone. Undefined where the sources hold or reach
    * no build.
    */
-  readonly builds?: { readonly registry?: RepositoryReader<unknown, unknown>; readonly resolution: () => Computable<Resolution> };
+  readonly builds?: { readonly reader?: RepositoryReader<unknown, unknown>; readonly resolution: () => Computable<Resolution> };
   /** The packages built in the project that the sources hold or reach, by
    * content key: the candidates the resolutions hold beside published ones. */
   readonly locals: ReadonlyMap<string, Package>;
@@ -437,24 +433,10 @@ export interface ResolvedCollection {
   /** The packages among the sources taken as they stand
    * (`instanceRequests`), which no resolution selects. */
   readonly instances: ReadonlySet<Package>;
-  /** Each catalog member among the requests, by reference, resolved as its
-   * catalog resolved it, made when first asked for. Undefined where the
-   * member is answered by its files alone. */
-  readonly resolvedMembers: Map<RepositoryRef, Computable<Package | undefined>>;
-  /** Each of this collection's own sources that a catalog answers with as a
-   * member, resolved alone, by source: made when a collection first asks for
-   * it, and shared by every collection that asks. */
-  readonly resolvedEntries: Map<RepositoryRef | Package, Computable<Resolved>>;
-}
-
-/** A member of a collection a repository resolved, as
- * `RepositoryCollection.member` answers it, which the collection point that
- * asked takes into its own resolution (`resolveMember`). */
-export interface ResolvedMember {
-  readonly collection: ResolvedCollection;
-  /** The member, as a source of that collection. */
-  readonly entry: RepositoryRef | Package;
-  /** The operation of the configuration the repository was made in: what the
-   * member is answered with, as for {@link RepositoryReader.operation}. */
-  readonly operation: string;
+  /** The frozen packages among the sources: versions another collection
+   * chose, each with the reference that names it (`@dep:foo`). */
+  readonly frozen: ReadonlyMap<Package, Reference>;
+  /** The resolutions another collection made that chose the selections the
+   * sources reach through bound requirements. */
+  readonly frozenResolutions: ReadonlySet<Resolution>;
 }

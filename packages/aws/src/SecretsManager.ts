@@ -32,18 +32,18 @@ import {
   parseJson,
   registerProvenanceDescriber,
   registerProvenanceRenderer,
-  Repository,
-  RepositoryLookup,
-  RepositoryPublishRef,
-  RepositoryRef,
+  Namespace,
+  ResolvedNode,
   SecretFile,
+  TargetRef,
+  TargetSource,
   secure,
   SecureString,
   shownUrl,
 } from "@fabr-build/core";
 import { describeServiceError, jsonRequest, postServiceRequest, serviceErrorOf } from "./JsonProtocol";
 import { getServiceUrl, IServiceRequest, requestUrl } from "./Signing";
-import { IAccountSettings } from "./Types";
+import { getContentKey, IAccountSettings } from "./Types";
 
 /** The name of the Secrets Manager service under an account. */
 export const SECRETS_MANAGER_SERVICE = "secretsmanager";
@@ -74,6 +74,9 @@ export interface ISecretValue {
   readonly value: Buffer;
 }
 
+/** A secret as a reference names it: its name, then `:` and a version where it names one. */
+const SELECTOR = /^(.*?)(?::([A-Za-z0-9-]{32,64}))?$/;
+
 /**
  * The Secrets Manager secrets of an account (`@aws:secretsmanager`). A name in
  * it is a secret's (`prod/db/password`), whose current value is read as one
@@ -83,7 +86,7 @@ export interface ISecretValue {
  * secrets store, and read again once it is a day old or under `--refresh`; a
  * version is never read again once held.
  */
-export class SecretsManagerSecrets implements Repository, RepositoryLookup {
+export class SecretsManagerSecrets implements Namespace, TargetSource {
   /** The name the service is written as (`@aws:secretsmanager`), for messages. */
   private readonly written: string;
 
@@ -92,43 +95,50 @@ export class SecretsManagerSecrets implements Repository, RepositoryLookup {
   }
 
   /**
-   * Vend the reference for the secret `name` names, which must be literal: the
-   * secret, or one version of it by its version ID, as the reference's version
-   * constraint.
+   * Vend the reference to the secret `name` names, which must be literal: a
+   * target named as the secret, or for one version of it, as the secret, `:`
+   * and the version ID. Throws where `name` carries a marker or names no
+   * secret.
    */
-  public getRepositoryRef(name: Name): RepositoryRef {
+  public lookup(name: Name): TargetRef {
     const written = `${this.written}:${name.toDisplayString()}`;
     if (name.getMarker() !== undefined) {
       throw new FabrError(`'${written}' is a secret, not resolved, so an override marker means nothing on it`).withHelp(
         "write the reference without the marker"
       );
     }
-    const [, secret, version] = /^(.*?)(?::([A-Za-z0-9-]{32,64}))?$/.exec(name.getLiteralPrefix())!;
+    const [, secret, version] = SELECTOR.exec(name.getLiteralPrefix())!;
     if (!name.isSimpleName() || !/^[A-Za-z0-9/_+=.@-]+$/.test(secret) || secret.endsWith("/") || secret.includes("//")) {
       throw new FabrError(`'${written}' does not name a Secrets Manager secret`).withHelp(
         `name the secret as it is, without a pattern, as in '${this.written}:prod/db/password', ` +
           `or one version of it by its version ID, as in '${this.written}:prod/db/password:a1b2c3d4-5678-90ab-cdef-EXAMPLE11111'`
       );
     }
-    return new RepositoryRef(this, { name: secret, versionConstraint: version }).find(
+    return new TargetRef(this, version === undefined ? secret : `${secret}:${version}`).find(
       name.substring(secret.startsWith("/") ? 1 : 0, version === undefined ? undefined : secret.length)
     );
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
-    throw new FabrError(`${this.written} cannot be published to (cannot sync to '${this.written}:${name.toDisplayString()}')`);
+  /**
+   * Get the node of the secret the target `name` names, its value read when
+   * its files are wanted: one secret file named as the secret is, without a
+   * leading `/`, at the version it names, which is never read again once
+   * held, else the current value.
+   */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.account.context.resolvedTarget(`${this.written}:${name}`, () =>
+      Computable.resolve(
+        new ResolvedNode(
+          { key: getContentKey(this.account, SECRETS_MANAGER_SERVICE, name), plain: true, files: () => this.read(name) },
+          name
+        )
+      )
+    );
   }
 
-  /**
-   * Read the value of the secret `reference` names, as one secret file named
-   * as the secret is, without a leading `/`: at the version its version
-   * constraint names, which is never read again once held, else the current
-   * value.
-   */
-  public resolve(reference: RepositoryRef): Computable<FileSet> {
-    const secret = reference.name;
-    const version = reference.versionConstraint;
-    const selector = version === undefined ? secret : `${secret}:${version}`;
+  /** Read what `selector` names (see {@link resolvedTarget}). */
+  private read(selector: string): Computable<FileSet> {
+    const [, secret, version] = SELECTOR.exec(selector)!;
     const { context, credentials, region, endpoint, name } = this.account;
     const request = secretValueRequest(secret, region, endpoint, version);
     const cacheKey = secure`${name} ${credentials} ${region} ${endpoint ?? ""} ${selector}`.toUnmaskedString();

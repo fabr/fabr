@@ -30,12 +30,11 @@ import {
   PackageFormat,
   PackageGraphBuilder,
   RefSource,
-  RepositoryRef,
+  ResolvableRef,
   NO_CONFLICTS,
   ResolvedCollection,
   ResolvedNode,
   ResolvedRequirements,
-  ResolvedTarget,
   TargetRef,
   TargetSource,
   WalkedEdge,
@@ -45,9 +44,9 @@ import { renderAudit, renderDependencyTrees, sectionsOf } from "./DepsTree";
 /** A collection for requirements made by hand, which nothing here asks of. */
 const NO_COLLECTION = {} as ResolvedCollection;
 
-/** A reference as a registry would vend it; nothing here resolves one. */
-function reference(name: string, versionConstraint?: string): RepositoryRef {
-  return new RepositoryRef({} as RefSource, { name, versionConstraint });
+/** A reference to a package as a reader would make it; nothing here resolves one. */
+function reference(name: string, versionConstraint?: string): ResolvableRef {
+  return new ResolvableRef({} as RefSource, { name, versionConstraint });
 }
 
 /** A reference to a target; nothing here resolves one. */
@@ -218,14 +217,10 @@ describe("renderDependencyTrees", () => {
 
   it("marks provided requirements and edges nothing is installed for", () => {
     const react = delivered("react", "18.3.1", ">=18");
-    const widget = new PackageFileSet(
-      [],
-      "widget",
-      "1.0.0",
-      [react, { reference: reference("fsevents", "~2.3.2") }],
-      undefined,
-      new Map([["react", "expected"]])
-    );
+    const widget = new PackageFileSet([], "widget", "1.0.0", [
+      { ...react, provided: "expected" },
+      { reference: reference("fsevents", "~2.3.2") },
+    ]);
     expect(rendered([["deps", [{ reference: reference("widget", "1.0.0"), package: widget }]]])).to.deep.equal([
       "app",
       "deps",
@@ -239,15 +234,15 @@ describe("renderDependencyTrees", () => {
   });
 
   it("paints packages built in the project, and explains the colour", () => {
-    /* Only a package a target produced is painted. One a registry or the fabr
+    /* Only a package a target produced is painted. One a repository or the fabr
      * installation delivered is not the project's. */
-    const registry = {
+    const published = {
       reference: reference("chai", "^4.0.0"),
       package: new PackageFileSet([], "chai", "4.5.0", [], { kind: "package-resolution" }),
     };
     const local = { reference: target("local"), package: new PackageFileSet([], "local", undefined, [], { kind: "target" }) };
     const lines = renderDependencyTrees(
-      [{ title: "app", parts: walkedParts([["deps", [local, registry]]]) }],
+      [{ title: "app", parts: walkedParts([["deps", [local, published]]]) }],
       (code, text) => `<${code}>${text}</>`
     );
     expect(lines).to.deep.equal([
@@ -312,39 +307,36 @@ const MINIMIST: Advisory = {
 };
 
 /** A target `name` building `builds` whose rule requires the one requirement `requirement`, holding `deps`. */
-class RequiringTarget extends ResolvedTarget {
-  public readonly resolved: ResolvedRequirements;
-
-  constructor(name: string, builds: string, requirement: string, deps: Dependency[]) {
-    super({ key: `built ${name} ${requirement}`, files: () => Computable.resolve(EMPTY_FILESET), builds }, name, undefined, [], {
+function requiringTarget(name: string, builds: string, requirement: string, deps: Dependency[]): ResolvedNode {
+  const resolved = new ResolvedRequirements(
+    new Map([
+      [requirement, { entries: deps.map(dep => ({ source: dep.package!, reference: dep.reference })), reading: "packages", part: 0 }],
+    ]) as never,
+    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+    false
+  );
+  return new ResolvedNode(
+    {
+      key: `built ${name} ${requirement}`,
+      files: () => Computable.resolve(EMPTY_FILESET),
+      builds,
+      requirements: resolved,
+      build: () => Computable.resolve([]),
+    },
+    name,
+    undefined,
+    [],
+    {
       kind: "target",
-    });
-    this.resolved = new ResolvedRequirements(
-      new Map([
-        [
-          requirement,
-          { sources: deps.map(dep => dep.package!), references: deps.map(dep => dep.reference), reading: "packages", part: 0 },
-        ],
-      ]) as never,
-      [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
-      false
-    );
-  }
-
-  public materialize(): Computable<never[]> {
-    return Computable.resolve([]);
-  }
-
-  public projectBuilt(): never[] {
-    return [];
-  }
+    }
+  );
 }
 
 describe("sectionsOf", () => {
   it("shows a target under another operation by what its own build requires", () => {
-    const build = new RequiringTarget("app", "app", "deps", [delivered("lodash", "4.17.21", "^4.17.0")]);
-    const run = new RequiringTarget("app", "app", "build", [{ reference: target("app"), package: build }]);
-    const tree = sectionsOf("app", ResolvedRequirements.of([run], [target("app")], NO_CONFLICTS, NO_COLLECTION));
+    const build = requiringTarget("app", "app", "deps", [delivered("lodash", "4.17.21", "^4.17.0")]);
+    const run = requiringTarget("app", "app", "build", [{ reference: target("app"), package: build }]);
+    const tree = sectionsOf("app", ResolvedRequirements.of([{ source: run, reference: target("app") }], NO_CONFLICTS, NO_COLLECTION));
     expect([...tree.parts].map(([section, deps]) => [section, deps.map(({ edge }) => edge.package?.packageName)])).to.deep.equal([
       ["required by its rule", ["lodash"]],
     ]);

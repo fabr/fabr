@@ -37,7 +37,7 @@ import {
 
 import { DeclKind, ITargetDecl } from "../model/AST";
 import { parseName } from "../model/Parser";
-import { dependenciesOn } from "./Repository";
+import { dependenciesOn } from "./ResolvableRef";
 
 const STEP: IBuildActionDefinition = { id: "test:compile", version: 1, run: () => Computable.resolve({ result: EMPTY_FILESET }) };
 

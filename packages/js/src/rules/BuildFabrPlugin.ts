@@ -75,10 +75,7 @@ export default defineRule({
               built.packageName,
               built.version,
               built.dependencies,
-              built.origin,
-              built.provided,
-              undefined,
-              built.usedFor
+              built.origin
             )
         );
       }

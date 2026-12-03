@@ -99,7 +99,6 @@ export const BROWSER_FORMAT: PackageFormat<BrowserVersion, BrowserConstraint> = 
     throw new FabrError("browsers cannot be published to");
   },
   readContentPackage: () => Computable.reject(new FabrError("content cannot be read as a browser")),
-  makeRunnable: () => Computable.reject(new FabrError("a browser is not a program fabr can run")),
 };
 
 /** Split `<browser>:<version>` (the reference after `@browser:`). A browser has no files, so nothing selects from it. */

@@ -34,7 +34,7 @@ import {
   IDownloadSource,
   MemoryCache,
   parseJson,
-  Repository,
+  Namespace,
   RepositoryImplementation,
   SecureString,
   SEMVER,
@@ -215,7 +215,7 @@ export class NodeDistribution extends Distribution<SemverVersion, SemverConstrai
   }
 }
 
-function createRepository(context: TargetContext): Computable<Repository> {
+function createRepository(context: TargetContext): Computable<Namespace> {
   return context.getRequiredProperty("url").then(prop => {
     const [first, ...rest] = prop.getValues().map(urlRoot);
     if (first === undefined) {

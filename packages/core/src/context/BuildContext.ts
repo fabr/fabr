@@ -21,20 +21,22 @@ import type { BuildAction, BuildResult } from "../core/BuildAction";
 import type { ActionContext, ICreateOptions } from "../core/BuildCache";
 import type { Computable } from "../core/Computable";
 import type { FileSet, FileSource } from "../core/FileSet";
-import type { IProjection, Miss } from "../core/Reference";
-import type { IncompleteRef } from "../core/NamespaceRef";
+import type { NamespaceRef } from "../core/NamespaceRef";
+import type { IncompleteRef } from "../core/IncompleteRef";
 import type { Name } from "../core/Name";
-import type { Materialized, Repository, SourceRef } from "../core/Repository";
+import type { Materialized, Namespace, SourceRef } from "../core/Namespace";
 import type { Credential } from "../core/Credential";
-import type { Unbuilt } from "../core/TargetRef";
-import type { ResolvedTarget } from "./ResolvedTarget";
+import type { ResolvedNode } from "../core/PackageFileSet";
 import type { ResolvedRequirements } from "./Collection";
 import type { IDecl, INameValue, IPropertyDecl, ISpliceDecl, ITargetDecl } from "../model/AST";
-import type { IPropertyEntry } from "../model/Namespace";
+import type { IPropertyEntry } from "../model/DeclaredNamespace";
 import type { Constraints } from "../model/Constraints";
 import type { ExecutionContext } from "../model/ExecutionContext";
 import type { Property } from "../model/Property";
-import type { SubTargetInputs } from "../rules/Types";
+import type { SyntheticTarget, SyntheticTargetInputs } from "./TargetContext";
+import type { IProjection, Miss } from "../core/Reference";
+import type { TargetRef, Unbuilt } from "../core/TargetRef";
+import type { FileSetRef } from "../core/FileSetRef";
 import type { SecureString } from "../core/SecureString";
 import type { CommandListLookup } from "./Commands";
 import type { PropertyMap } from "./PropertyMap";
@@ -65,7 +67,7 @@ export interface BuildContext {
 
   /**
    * Resolve what `ref` names, fetching and building nothing. A target comes
-   * back as its node ({@link ResolvedTarget}, which holds what it requires by
+   * back as its node ({@link ResolvedNode}, which holds what it requires by
    * name), or as a projection over it where the reference selects its files;
    * an external requirement or a catalog member as its package, with its
    * dependencies bound; each as one unnamed requirement. A repository
@@ -78,17 +80,18 @@ export interface BuildContext {
   /**
    * Materialize what `ref` names: build every target it reaches and fetch
    * every external reference, and return the content. A package comes back as
-   * its own files, without its dependency closure. An {@link IncompleteRef} (a
-   * repository named on its own, a name in one such as `@npm:glob`, or a
-   * namespace) has no content and comes back as it stands: a caller wanting
-   * content refuses it ({@link refuseNamespaces}), and one listing names lists
-   * its children. Under `BUILD_OPERATION=run` the name is a program to launch,
+   * its own files, without its dependency closure. A reference that names a
+   * namespace (a {@link NamespaceRef}: a repository named on its own; or an
+   * {@link IncompleteRef}: a name in one that is not yet a complete reference,
+   * such as `@npm:glob`) has no content and comes back as it stands: a caller
+   * wanting content refuses it ({@link refuseNamespaces}), and one listing
+   * names lists its children. Under `BUILD_OPERATION=run` the name is a program to launch,
    * and what it requires is resolved permissively; otherwise the references
    * it names are one strict collection. Rejects where a target fails to
    * build, a reference fails to resolve or fetch, or a strict collection's
    * versions conflict.
    */
-  materialize(ref: INameValue): Computable<Array<FileSource | IncompleteRef>>;
+  materialize(ref: INameValue): Computable<Array<FileSource | IncompleteRef | NamespaceRef>>;
 
   /**
    * Materialize what `ref` names as {@link materialize} does, except that a
@@ -96,7 +99,7 @@ export interface BuildContext {
    * the error of each target that failed. Rejects as {@link materialize} does
    * for anything else.
    */
-  materializeEach(ref: INameValue): Computable<{ sources: Array<FileSource | IncompleteRef>; failures: Error[] }>;
+  materializeEach(ref: INameValue): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }>;
 
   /**
    * @return true if `ref` is a name the project declares — a target, a global
@@ -162,8 +165,11 @@ export interface BuildContext {
  * which outrank a `<k=v>` written on a property's value.
  */
 export interface InternalBuildContext extends BuildContext {
-  /** Get the target `name` names in this configuration, resolved. */
-  resolvedTarget(name: string): Computable<ResolvedTarget>;
+  /** Get the target `name` names in this configuration, resolved. Where
+   * nothing here has resolved it, the node `make` gives, made once and kept by
+   * this configuration under `name` (a target a repository made here answers
+   * with). */
+  resolvedTarget(name: string, make?: () => Computable<ResolvedNode>): Computable<ResolvedNode>;
 
   /**
    * @return the operations the type of the target declared as `name` has
@@ -171,6 +177,13 @@ export interface InternalBuildContext extends BuildContext {
    * `name` declares no target.
    */
   getTargetOperations(name: string): string[];
+  /**
+   * Resolve to true if a rule builds the target declared as `name` under
+   * `operation`, otherwise false: one of its type's rules, or one of the type
+   * of what it is made from (which resolves the target under `build`). False
+   * where `name` declares no target. Loads no rule.
+   */
+  hasRuleFor(name: string, operation: string, stack?: IDependencyStack): Computable<boolean>;
 
   /** The run this configuration belongs to: its cache, log and event listeners. */
   readonly execution: ExecutionContext;
@@ -343,9 +356,8 @@ export interface InternalBuildContext extends BuildContext {
    *   to that value.
    * - A **property** resolves to the sources its value names, the targets
    *   among them resolved in the same way.
-   * - A **repository** resolves to a {@link PartialRepositoryRef} over it, a
-   *   namespace to a {@link NamespaceRef}, and a plain FileSource a provider
-   *   makes (`fetch`) to that source.
+   * - A **repository** resolves to a {@link NamespaceRef} over the namespace
+   *   its type's provider makes.
    *
    * `name` is a whole declared name, with no projection and no `<k=v>`. One
    * that nothing declares and no constraint supplies throws. The result is
@@ -364,12 +376,25 @@ export interface InternalBuildContext extends BuildContext {
   buildSubTarget(
     owner: TargetContext,
     type: string,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     options?: { label?: string; constraints?: Constraints }
   ): Computable<SourceRef[]>;
 
+  /** Apply `projection` to `sources`, as a reference selecting their files
+   * does (see {@link ResolutionContext.project}). */
+  project(
+    sources: Array<SourceRef | Unbuilt | FileSetRef>,
+    projection: IProjection,
+    miss: Miss | undefined
+  ): Array<SourceRef | Unbuilt | FileSetRef> | Computable<Array<SourceRef | Unbuilt | FileSetRef>>;
+
+  /** Make a reference to the target named `name` in this configuration that
+   * the namespace whose context is `creator` states (see
+   * {@link TargetContext.getTargetRef}). */
+  getTargetRef(creator: TargetContext, name: string, target: () => Computable<SyntheticTarget | TargetRef>): TargetRef;
+
   /** Make the repository of `type` that `owner`, a repository's context, holds as a member (see {@link TargetContext.makeRepository}). */
-  makeRepository(owner: TargetContext, type: string, member: IRepositoryMember): Computable<Repository>;
+  makeRepository(owner: TargetContext, type: string, member: IRepositoryMember): Computable<Namespace>;
 
   /** @return true if a plugin in use (or core) defines the repository type `type`, otherwise false. */
   hasRepositoryType(type: string): boolean;
@@ -379,7 +404,7 @@ export interface InternalBuildContext extends BuildContext {
   describeSubTarget(
     owner: TargetContext,
     type: string,
-    inputs: SubTargetInputs,
+    inputs: SyntheticTargetInputs,
     options?: { label?: string; constraints?: Constraints }
   ): Computable<FileSet | undefined>;
 
@@ -390,20 +415,6 @@ export interface InternalBuildContext extends BuildContext {
    * returned as it is. A literal projection that selects nothing rejects.
    */
   applyProjections(sources: ReadonlyArray<Materialized>): Computable<Array<FileSource | FileSet>>;
-
-  /**
-   * Apply `projection` to `sources`, the sources one name reached: a reference
-   * or a package is narrowed, a node gets the projection pending over it, and
-   * a container is projected now, descending into archives. `miss` is the
-   * error for a literal that selects nothing: each source answers its share
-   * (`jointMiss`), a container now and a target or node once built, and
-   * the error is raised once all have answered and none selected anything.
-   */
-  projectSources(
-    sources: Array<SourceRef | Unbuilt>,
-    projection: IProjection,
-    miss: Miss | undefined
-  ): Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>>;
 
   /**
    * Get the entry the build cache holds under `manifest`, making it with
@@ -422,7 +433,7 @@ export interface IRepositoryMember {
   /** Its name in the namespace (`ecr` of `@aws`). */
   readonly name: string;
   /** Values it is made with, read as if its declaration wrote them. */
-  readonly properties?: SubTargetInputs;
+  readonly properties?: SyntheticTargetInputs;
   /** The url it is made with, where its properties write none. */
   readonly url?: SecureString;
   /** What signs its requests in. */

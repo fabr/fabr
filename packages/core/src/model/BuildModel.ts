@@ -18,7 +18,7 @@
  */
 
 import { IPropertyDecl, ITargetDecl, ITargetDefDecl } from "./AST";
-import { IPrefixMatch, IPropertyEntry, Namespace } from "./Namespace";
+import { IPrefixMatch, IPropertyEntry, DeclaredNamespace } from "./DeclaredNamespace";
 import { BuildContext } from "../context/index";
 import { Constraints } from "./Constraints";
 import { ExecutionContext } from "./ExecutionContext";
@@ -82,7 +82,7 @@ export interface BuildModel {
 
   /** @return the namespace of the names the file `file` names declares
    *  privately, or undefined where it declares none. */
-  getPrivateScope(file: string): Namespace | undefined;
+  getPrivateScope(file: string): DeclaredNamespace | undefined;
 
   /** @return the names of the files that declare `name` privately, in name order. */
   getPrivateFiles(name: string): string[];

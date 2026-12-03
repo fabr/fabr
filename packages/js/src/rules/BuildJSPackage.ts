@@ -39,16 +39,10 @@ import {
   Computable,
   Constraints,
   defineRule,
-  Dependency,
-  dependencyName,
-  FabrError,
   FileSet,
   FileSource,
   Flag,
-  IFile,
-  PackageFileSet,
   PackageSources,
-  Provided,
   readJsonFile,
   ResolutionSpec,
   RuleResult,
@@ -77,9 +71,11 @@ import {
   parseJSTarget,
   stripPackageJson,
   compileSourcesOf,
+  packageOf,
+  type PackageEdges,
   withBinShebangs,
 } from "../JSPackage";
-import { NPM_FORMAT } from "../NPMProtocol";
+import { assertPackageVersion, NPM_FORMAT } from "../NPMProtocol";
 import { createPackageJson } from "../PackageJson";
 
 /** The requirements of a package's build. */
@@ -218,51 +214,6 @@ function describePackage(
       );
     }
   );
-}
-
-/** Check that a stated `version` is one npm can read, or throw a FabrError. It
- * is written into the manifest, and whatever resolves against the package
- * compares by it. A package need state no version. */
-function assertPackageVersion(version: string | undefined): void {
-  if (version === undefined) {
-    return;
-  }
-  try {
-    NPM_FORMAT.parseVersion(version);
-  } catch {
-    throw new FabrError(`'${version}' is not a valid package version`).withHelp(
-      "write it as major.minor.patch (1.0.0), optionally followed by a prerelease (1.0.0-beta.1)"
-    );
-  }
-}
-
-/** Make the target's package: `files` under its name at `version`, requiring
- * the packages `edges.dependencies`, `edges.provided` and
- * `edges.optional_provided` lead to, the latter two named as provided. */
-function packageOf(
-  context: TargetContext,
-  files: Iterable<[string, IFile]>,
-  version: string | undefined,
-  edges: PackageEdges
-): PackageFileSet {
-  return new PackageFileSet(
-    files,
-    context.name,
-    version,
-    [...edges.dependencies, ...edges.provided, ...edges.optional_provided],
-    undefined,
-    new Map([
-      ...edges.provided.map((dep): [string, Provided] => [dependencyName(dep), "expected"]),
-      ...edges.optional_provided.map((dep): [string, Provided] => [dependencyName(dep), "optional"]),
-    ])
-  );
-}
-
-/** The edges to the packages among the requirements a package passes on. */
-interface PackageEdges {
-  dependencies: ReadonlyArray<Dependency<PackageFileSet>>;
-  provided: ReadonlyArray<Dependency<PackageFileSet>>;
-  optional_provided: ReadonlyArray<Dependency<PackageFileSet>>;
 }
 
 /** What a package's compile is made from. */

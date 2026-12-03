@@ -18,12 +18,13 @@
  */
 
 import { expect } from "chai";
-import { ResolvedRequirements, ResolvedTarget } from "./context/index";
+import { ResolvedRequirements } from "./context/index";
 import { Computable } from "./core/Computable";
 import { FabrError } from "./core/Errors";
 import { EMPTY_FILESET, FileSource } from "./core/FileSet";
 import { Dependency, PackageFileSet, ResolvedNode } from "./core/PackageFileSet";
-import { RefSource, RepositoryRef } from "./core/Repository";
+import { RefSource, RepositoryReader } from "./core/RepositoryReader";
+import { ResolvableRef } from "./core/ResolvableRef";
 import { TargetRef, TargetSource } from "./core/TargetRef";
 import { IPropertyDecl } from "./model/AST";
 import { Constraints } from "./model/Constraints";
@@ -79,7 +80,7 @@ function audited(name: string, version: string): AuditedPackage {
   return { purl: `pkg:test/${name}@${version}`, packageName: name, version, format: TEST_FORMAT, paths: [] };
 }
 
-/** The provenance of a package resolved from a registry of {@link TEST_FORMAT},
+/** The provenance of a package resolved from a reader of {@link TEST_FORMAT},
  * among `selections`. */
 function resolvedFrom(selections: Array<Selected<string>>): IResolutionOrigin<string> {
   return {
@@ -91,14 +92,22 @@ function resolvedFrom(selections: Array<Selected<string>>): IResolutionOrigin<st
   };
 }
 
-function reference(name: string, versionConstraint?: string): RepositoryRef {
-  return new RepositoryRef({} as RefSource, { name, versionConstraint });
+function reference(name: string, versionConstraint?: string): ResolvableRef {
+  return new ResolvableRef({} as RefSource, { name, versionConstraint });
 }
 
-/** A registry package at `version`, resolved and unfetched, as the edge its reference makes. */
-function registry(name: string, version: string, dependencies: Dependency[] = [], publishedName?: string): Dependency {
+/** A reader of {@link TEST_FORMAT}, which nothing here asks to read. */
+const TEST_READER = { identity: "test", format: TEST_FORMAT } as unknown as RepositoryReader<unknown, unknown>;
+
+/** Make the edge to a package a reader chose at `version`, resolved and unfetched, as its reference makes it. */
+function reader(name: string, version: string, dependencies: Dependency[] = [], publishedName?: string): Dependency {
   const origin = resolvedFrom([{ name, version, ...(publishedName === undefined ? {} : { publishedName }) }]);
-  const content = { key: `fetch ${name}@${version}`, files: () => Computable.resolve(EMPTY_FILESET) };
+  const selection = new ResolvableRef(TEST_READER, {
+    name: publishedName ?? name,
+    versionConstraint: version,
+    ...(publishedName === undefined ? {} : { renameTo: name }),
+  });
+  const content = { key: `fetch ${name}@${version}`, files: () => Computable.resolve(EMPTY_FILESET), selection };
   return { reference: reference(name, `^${version}`), package: new ResolvedNode(content, name, version, dependencies, origin) };
 }
 
@@ -118,96 +127,95 @@ function built(name: string, dependencies: Dependency[] = []): Dependency {
 
 /** A target made from the package `from` is the edge to, as `patched` makes one: named as the
  * target is, at that package's version and with its requirements, its build declared to fix `fixes`. */
-class PatchedTarget extends ResolvedTarget {
-  public readonly resolved: ResolvedRequirements;
-
-  constructor(name: string, from: Dependency, fixes: string[]) {
-    const pkg = from.package!;
-    super(
-      { key: `built ${name}`, files: () => Computable.resolve(EMPTY_FILESET), builds: name },
-      name,
-      pkg.version,
-      pkg.dependencies,
-      {
-        kind: "target",
-      }
-    );
-    this.resolved = new ResolvedRequirements(
-      new Map([["extends", { sources: [pkg], references: [from.reference], reading: "packages", part: 0 }]]) as never,
-      [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
-      false,
-      undefined,
-      fixes
-    );
-  }
-
-  public materialize(): Computable<never[]> {
-    return Computable.resolve([]);
-  }
-
-  public projectBuilt(): never[] {
-    return [];
-  }
+function patchedTarget(name: string, from: Dependency, fixes: string[]): ResolvedNode {
+  const pkg = from.package!;
+  const resolved = new ResolvedRequirements(
+    new Map([["extends", { entries: [{ source: pkg, reference: from.reference }], reading: "packages", part: 0 }]]) as never,
+    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+    false,
+    undefined,
+    fixes
+  );
+  return new ResolvedNode(
+    {
+      key: `built ${name}`,
+      files: () => Computable.resolve(EMPTY_FILESET),
+      builds: name,
+      requirements: resolved,
+      build: () => Computable.resolve([]),
+      /* The selection of the package it is made from. */
+      ...(pkg instanceof ResolvedNode && pkg.content.selection !== undefined ? { selection: pkg.content.selection } : {}),
+    },
+    name,
+    pkg.version,
+    pkg.dependencies,
+    {
+      kind: "target",
+    }
+  );
 }
 
 /** A target `name` whose rule requires what `requirements` hold, building `builds`, declared to fix `fixes`. */
-class RequiringTarget extends ResolvedTarget {
-  public readonly resolved: ResolvedRequirements;
-
-  constructor(name: string, builds: string, requirements: Map<string, Dependency[]>, fixes: string[] = []) {
-    super({ key: `built ${name} ${builds}`, files: () => Computable.resolve(EMPTY_FILESET), builds }, name, undefined, [], {
+function requiringTarget(name: string, builds: string, requirements: Map<string, Dependency[]>, fixes: string[] = []): ResolvedNode {
+  const resolved = new ResolvedRequirements(
+    new Map(
+      [...requirements].map(([key, deps], part) => [
+        key,
+        {
+          entries: deps.map(dep => ({ source: dep.package ?? dep.reference, reference: dep.reference })),
+          reading: "packages",
+          part,
+        },
+      ])
+    ) as never,
+    [...requirements].map(() => ({
+      conflicts: NO_CONFLICTS,
+      conflictsAmong: () => Computable.resolve(NO_CONFLICTS),
+      collection: NO_COLLECTION,
+    })),
+    false,
+    undefined,
+    fixes
+  );
+  return new ResolvedNode(
+    {
+      key: `built ${name} ${builds}`,
+      files: () => Computable.resolve(EMPTY_FILESET),
+      builds,
+      requirements: resolved,
+      build: () => Computable.resolve([]),
+    },
+    name,
+    undefined,
+    [],
+    {
       kind: "target",
-    });
-    this.resolved = new ResolvedRequirements(
-      new Map(
-        [...requirements].map(([key, deps], part) => [
-          key,
-          {
-            sources: deps.map(dep => dep.package ?? dep.reference),
-            references: deps.map(dep => dep.reference),
-            reading: "packages",
-            part,
-          },
-        ])
-      ) as never,
-      [...requirements].map(() => ({
-        conflicts: NO_CONFLICTS,
-        conflictsAmong: () => Computable.resolve(NO_CONFLICTS),
-        collection: NO_COLLECTION,
-      })),
-      false,
-      undefined,
-      fixes
-    );
-  }
-
-  public materialize(): Computable<never[]> {
-    return Computable.resolve([]);
-  }
-
-  public projectBuilt(): never[] {
-    return [];
-  }
+    }
+  );
 }
 
 /** The target `app` under the run operation, whose rule requires only its own
  * build, which requires `deps`: what `app<BUILD_OPERATION=run>` resolves to. */
 function runTarget(deps: Dependency[]): ResolvedName {
-  const build = new RequiringTarget("app", "app", new Map([["deps", deps]]));
-  const run = new RequiringTarget(
+  const build = requiringTarget("app", "app", new Map([["deps", deps]]));
+  const run = requiringTarget(
     "app",
     "app",
     new Map([["build", [{ reference: new TargetRef({} as TargetSource, "app"), package: build }]]])
   );
   return {
     title: "app",
-    resolved: ResolvedRequirements.of([run], [new TargetRef({} as TargetSource, "app")], NO_CONFLICTS, NO_COLLECTION),
+    resolved: ResolvedRequirements.of(
+      [{ source: run, reference: new TargetRef({} as TargetSource, "app") }],
+      NO_CONFLICTS,
+      NO_COLLECTION
+    ),
   };
 }
 
 /** The patched target `name` made from `from`, fixing `fixes`, as the edge the reference to it makes. */
 function patched(name: string, from: Dependency, fixes: string[]): Dependency {
-  return { reference: new TargetRef({} as TargetSource, name), package: new PatchedTarget(name, from, fixes) };
+  return { reference: new TargetRef({} as TargetSource, name), package: patchedTarget(name, from, fixes) };
 }
 
 /** What `title` resolved to: the packages `deps` are the edges to, as one unnamed list. */
@@ -215,8 +223,7 @@ function named(title: string, deps: Dependency[]): ResolvedName {
   return {
     title,
     resolved: ResolvedRequirements.of(
-      deps.map(dep => dep.package!),
-      deps.map(dep => dep.reference),
+      deps.map(dep => ({ source: dep.package!, reference: dep.reference })),
       NO_CONFLICTS,
       NO_COLLECTION
     ),
@@ -262,13 +269,13 @@ const MINIMIST: Advisory = {
 };
 
 describe("auditedPackages", () => {
-  it("lists each registry package once, at its exact version, with the first path per tree and the count of its other edges", async () => {
-    const lodash = registry("lodash", "4.17.15");
+  it("lists each reader package once, at its exact version, with the first path per tree and the count of its other edges", async () => {
+    const lodash = reader("lodash", "4.17.15");
     const app = named("app", [
-      registry("express", "4.17.1", [lodash]),
+      reader("express", "4.17.1", [lodash]),
       lodash,
-      registry("yargs", "17.0.0", [lodash]),
-      registry("chai", "4.3.6"),
+      reader("yargs", "17.0.0", [lodash]),
+      reader("chai", "4.3.6"),
     ]);
     const tool = named("tool", [lodash]);
     expect(await auditedPackages([app, tool])).to.deep.equal([
@@ -286,9 +293,9 @@ describe("auditedPackages", () => {
   });
 
   it("walks a declaration's requirements (a catalog's) as it walks a target's, each package once across its sides", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const express = registry("express", "4.17.1", [lodash]);
-    const side = { sources: [express.package!], references: [express.reference], reading: "packages", part: 0 };
+    const lodash = reader("lodash", "4.17.15");
+    const express = reader("express", "4.17.1", [lodash]);
+    const side = { entries: [{ source: express.package!, reference: express.reference }], reading: "packages", part: 0 };
     const catalog: ResolvedName = {
       title: "@cat",
       resolved: new ResolvedRequirements(
@@ -307,15 +314,15 @@ describe("auditedPackages", () => {
   });
 
   it("walks through a package built in the project and asks about nothing of it", async () => {
-    const lib = built("lib", [registry("semver", "7.6.3")]);
+    const lib = built("lib", [reader("semver", "7.6.3")]);
     expect(await auditedPackages([named("app", [lib])])).to.deep.equal([
       { ...audited("semver", "7.6.3"), paths: [{ path: ["app", "lib", "semver@7.6.3"], others: 0 }] },
     ]);
   });
 
-  it("asks about a target made from a registry package as that package, apart from the package itself", async () => {
-    const semver = registry("semver", "7.6.3");
-    const lodash = registry("lodash", "4.17.15", [semver]);
+  it("asks about a target made from a reader package as that package, apart from the package itself", async () => {
+    const semver = reader("semver", "7.6.3");
+    const lodash = reader("lodash", "4.17.15", [semver]);
     const app = named("app", [built("lib", [patched("lodash", lodash, ["CVE-2021-23337"])])]);
     const tool = named("tool", [lodash]);
     expect(await auditedPackages([app, tool])).to.deep.equal([
@@ -335,24 +342,36 @@ describe("auditedPackages", () => {
     ]);
   });
 
-  it("asks about a renamed package under the name the registry publishes it as", async () => {
-    const aliased = registry("wrap-ansi-cjs", "7.0.0", [], "wrap-ansi");
+  it("asks about a target made from a patched package as the version beneath, with every fix along the way", async () => {
+    const inner = patched("lodash-fixed", reader("lodash", "4.17.15"), ["CVE-2021-23337"]);
+    const outer = patched("lodash-refixed", inner, ["CVE-2020-8203"]);
+    expect(await auditedPackages([named("app", [built("lib", [outer])])])).to.deep.equal([
+      {
+        ...audited("lodash", "4.17.15"),
+        paths: [{ path: ["app", "lib", "lodash-refixed@4.17.15"], others: 0 }],
+        patchedBy: { target: "lodash-refixed", fixes: ["CVE-2020-8203", "CVE-2021-23337"] },
+      },
+    ]);
+  });
+
+  it("asks about a renamed package under the name the reader publishes it as", async () => {
+    const aliased = reader("wrap-ansi-cjs", "7.0.0", [], "wrap-ansi");
     expect((await auditedPackages([named("app", [aliased])])).map(pkg => pkg.purl)).to.deep.equal(["pkg:test/wrap-ansi@7.0.0"]);
   });
 
   it("walks a target's build under another operation as part of the target", async () => {
-    expect(await auditedPackages([runTarget([registry("lodash", "4.17.15")])])).to.deep.equal([
+    expect(await auditedPackages([runTarget([reader("lodash", "4.17.15")])])).to.deep.equal([
       { ...audited("lodash", "4.17.15"), paths: [{ path: ["app", "lodash@4.17.15"], others: 0 }] },
     ]);
   });
 
   it("walks a target read for its files as part of its reader, everything it requires, however deep the reader", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const program = new RequiringTarget("program", "program", new Map([["deps", [lodash]]]));
+    const lodash = reader("lodash", "4.17.15");
+    const program = requiringTarget("program", "program", new Map([["deps", [lodash]]]));
     const read: Dependency = {
       reference: new TargetRef({ resolvedTarget: () => Computable.resolve(program) } as unknown as TargetSource, "program"),
     };
-    const image = new RequiringTarget("image", "image", new Map([["files", [read]]]));
+    const image = requiringTarget("image", "image", new Map([["files", [read]]]));
     const outer = { reference: new TargetRef({} as TargetSource, "image"), package: image };
     expect(await auditedPackages([named("image", [outer])])).to.deep.equal([
       { ...audited("lodash", "4.17.15"), paths: [{ path: ["image", "program", "lodash@4.17.15"], others: 0 }] },
@@ -398,8 +417,8 @@ function written(dependency: Dependency, offset: number, length: number): Depend
 
 describe("auditSarif", () => {
   it("writes each advisory as a rule and each affected package as a result, located where the project requires it", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const names = [named("app", [written(registry("express", "4.17.1", [lodash]), 26, 14)])];
+    const lodash = reader("lodash", "4.17.15");
+    const names = [named("app", [written(reader("express", "4.17.1", [lodash]), 26, 14)])];
     const report = await audit(names, server([[LODASH, ["pkg:test/lodash@4.17.15"]]]));
     const log = auditSarif(report, { version: "1.2.3" }, site => (site.fs === BUILD_FS ? sarifLocation(site) : undefined));
     expect(log.$schema).to.match(/sarif-2\.1\.0/);
@@ -441,7 +460,7 @@ describe("auditSarif", () => {
   });
 
   it("writes a result a patched target fixes as suppressed in source", async () => {
-    const names = [named("app", [built("lib", [patched("lodash", registry("lodash", "4.17.15"), [LODASH.id])])])];
+    const names = [named("app", [built("lib", [patched("lodash", reader("lodash", "4.17.15"), [LODASH.id])])])];
     const report = await audit(names, server([[LODASH, ["pkg:test/lodash@4.17.15"]]]));
     const [result] = auditSarif(report, { version: "1.2.3" }, () => undefined).runs[0].results;
     expect(result.message.text).to.equal(
@@ -452,7 +471,7 @@ describe("auditSarif", () => {
   });
 
   it("writes a result a VEX statement suppresses as suppressed externally", async () => {
-    const names = [named("app", [registry("lodash", "4.17.15")])];
+    const names = [named("app", [reader("lodash", "4.17.15")])];
     const statements = toVexStatements("vex.json")({
       statements: [{ vulnerability: LODASH.id, products: ["pkg:test/lodash@4.17.15"], status: "fixed" }],
     });
@@ -462,7 +481,7 @@ describe("auditSarif", () => {
   });
 
   it("locates nothing for a reference written outside the project, and rates an unrated advisory a warning", async () => {
-    const names = [named("app", [registry("minimist", "0.0.8")])];
+    const names = [named("app", [reader("minimist", "0.0.8")])];
     const report = await audit(names, server([[{ ...MINIMIST, severity: undefined }, ["pkg:test/minimist@0.0.8"]]]));
     const log = auditSarif(report, { version: "1.2.3" }, () => undefined);
     expect(log.runs[0].tool.driver.rules[0].properties).to.deep.equal({ tags: ["security"] });
@@ -539,9 +558,9 @@ describe("fixedVersions", () => {
 
 describe("audit", () => {
   it("queries every package in one batch and reports each advisory against the packages it affects, worst first", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const minimist = registry("minimist", "0.0.8");
-    const names = [named("app", [registry("express", "4.17.1", [lodash]), minimist])];
+    const lodash = reader("lodash", "4.17.15");
+    const minimist = reader("minimist", "0.0.8");
+    const names = [named("app", [reader("express", "4.17.1", [lodash]), minimist])];
     const answers = server([
       [LODASH, ["pkg:test/lodash@4.17.15"]],
       [MINIMIST, ["pkg:test/minimist@0.0.8"]],
@@ -554,11 +573,11 @@ describe("audit", () => {
 
   it("refuses a name resolving to nothing, or to something that is not a package", () => {
     const answers = server([]);
-    const none: ResolvedName = { title: "NONE", resolved: ResolvedRequirements.of([], [], NO_CONFLICTS, NO_COLLECTION) };
+    const none: ResolvedName = { title: "NONE", resolved: ResolvedRequirements.of([], NO_CONFLICTS, NO_COLLECTION) };
     expect(() => audit([none], answers)).to.throw(FabrError, "'NONE' resolves to nothing; name a target or a package");
     const files: ResolvedName = {
       title: "src/*",
-      resolved: ResolvedRequirements.of([EMPTY_FILESET], [undefined], NO_CONFLICTS, NO_COLLECTION),
+      resolved: ResolvedRequirements.of([{ source: EMPTY_FILESET }], NO_CONFLICTS, NO_COLLECTION),
     };
     expect(() => audit([files], answers)).to.throw(FabrError, "'src/*' resolves to something that is not a package");
     expect(answers.queries).to.deep.equal([]);
@@ -572,7 +591,7 @@ describe("audit", () => {
   });
 
   it("reports an advisory a patched target declares it fixes, by id or alias, as fixed there, and a declared fix nothing bears out", async () => {
-    const lodash = registry("lodash", "4.17.15");
+    const lodash = reader("lodash", "4.17.15");
     const OTHER: Advisory = { ...LODASH, id: "GHSA-p6mc-m468-83gw", aliases: [], severity: "LOW" };
     const names = [
       named("app", [built("lib", [patched("lodash", lodash, ["CVE-2021-23337", "GHSA-none"])])]),
@@ -596,8 +615,8 @@ describe("audit", () => {
   });
 
   it("leaves out of the affected packages those a VEX statement's status says an advisory does not affect, by the latest statement", async () => {
-    const lodash = registry("lodash", "4.17.15");
-    const minimist = registry("minimist", "0.0.8");
+    const lodash = reader("lodash", "4.17.15");
+    const minimist = reader("minimist", "0.0.8");
     const names = [named("app", [lodash, minimist])];
     const answers = (): AdvisoryServer =>
       server([
@@ -634,10 +653,10 @@ describe("audit", () => {
     expect(affectsAny(await audit(names, answers(), statements.slice(0, 2)))).to.equal(false);
   });
 
-  it("reports a declared fix of a target made from no registry package as matching nothing", async () => {
-    const vendored = new RequiringTarget("foo", "foo", new Map(), ["GHSA-1"]);
+  it("reports a declared fix of a target made from no reader package as matching nothing", async () => {
+    const vendored = requiringTarget("foo", "foo", new Map(), ["GHSA-1"]);
     const names = [
-      named("app", [{ reference: new TargetRef({} as TargetSource, "foo"), package: vendored }, registry("chai", "4.3.6")]),
+      named("app", [{ reference: new TargetRef({} as TargetSource, "foo"), package: vendored }, reader("chai", "4.3.6")]),
     ];
     const report = await audit(names, server([]));
     expect(report.unmatched).to.deep.equal([{ target: "foo", id: "GHSA-1" }]);

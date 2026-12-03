@@ -383,7 +383,7 @@ string over one throws; `FabrError` and a command line take one as it is.
 
 How a property is read says what its sources are for:
 
-| Read with                                     | What a target named there is | What a registry package (`@npm:foo:1.0.0`) is                                 |
+| Read with                                     | What a target named there is | What a repository's package (`@npm:foo:1.0.0`) is                            |
 | --------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------- |
 | `getFileProperty(name)`                       | Built, and its files used    | That package's own files, nothing it requires                                 |
 | `getPackageProperty(name)`                    | The package it builds        | A requirement, resolved with the target's others: one version of each package |
@@ -398,6 +398,11 @@ A `targetdef` declares each property `FILES` or `PACKAGES`. `getPackageProperty`
 `PACKAGES` property; `getFileProperty` reads either. Give `getPackageProperty` the format the
 rule takes (`getPackageProperty("deps", undefined, NPM_FORMAT)`) unless it handles a package of
 any format: a package of another format among them is refused where it is written.
+
+A rule for one operation that requires its own target under another reads it the same two ways:
+`getPackageSelf(overrides, format?)` reads it as a package, as a `run` rule reads its own
+`build` (`getPackageSelf(BUILD_OVERRIDE, NPM_FORMAT)`), and `getFileSelf(overrides)` reads it
+for its files.
 
 Six requirement names say what the target passes on to whatever depends on it:
 
@@ -422,9 +427,9 @@ depended on.
 A package the rule returns lists what it requires as its `dependencies`: `{ reference, package }`
 pairs, the edges `requirements.packages("dependencies")` hands the evaluation — each package among
 the requirement with the reference it was resolved for. The edges from `provided` and
-`optional_provided` go in the same list, and the package's `provided` map names each of them,
-`"expected"` or `"optional"`. So do the edges from `runtime` and `compile`, which its `usedFor`
-map names, `"run"` or `"build"`: a consumer's collection for the other leaves the edge out.
+`optional_provided` go in the same list, each marked `provided: "expected"` or `"optional"`. So do
+the edges from `runtime` and `compile`, each marked `usage: "run"` or `"build"`: a consumer's
+collection for the other leaves the edge out.
 
 Everything a target depends on belongs in `requirements`, except the **tools** it runs, which are
 read in the evaluation ([below](#running-a-tool)). Whatever the evaluation reads for itself is not part of
@@ -457,7 +462,7 @@ requirements(context) {
 ```
 
 `result` is `{ package, format?, version? }` for a package (the format being the package format
-of the registry the package belongs with, such as `NPM_FORMAT`), or `"files"`. A target declared to
+of the repository the package belongs with, such as `NPM_FORMAT`), or `"files"`. A target declared to
 build files claims no name among packages, so several can be required together; a package's
 node takes the declared name and version. What the rule builds is checked against it, and a rule
 that declares one thing and builds another fails with `'<target>' builds …, though its rule
@@ -567,16 +572,18 @@ declaration's property reads, unmaterialized, on its `build` and `run` sides. Fa
 the declaration's collection points, and the provider is given them, resolved, as its fourth
 argument. A `catalog` is the example: its `deps` are its requirements, read for both sides, and
 `fabr deps @dep` shows them as it shows a target's. Where both sides make the same reads and every
-registry among them resolves alike under both operations (npm, unlike Maven), the two are one
+reader among them resolves alike under both operations (npm, unlike Maven), the two are one
 collection, resolved once. A type that states no requirements is given none.
 
 The provider is called once per
 build configuration that uses the repository, with the declaration's `TargetContext`: its property
 readers, `memoize(tag, key, fn)` to cache the result of a resolution, `fetch(cacheKey, tag,
 request, report, options?)` to download through fabr's cache, and `runTask` to report progress. It
-returns a `Repository`, a plain `FileSource` for a repository that only holds files, or a
-`Namespace` whose names are made when first asked for (`get(name)`), each a repository, a further
-namespace or files: an `aws_account` is one, its services each a repository.
+returns a `Namespace`. A
+`Namespace` looks a name up (`lookup(name, written)`, `written` being how the namespace itself
+was written) and returns a reference to what it names. Where its names are members made when
+first asked for, each a further namespace, `lookupMember(name, written, member)` does the lookup:
+an `aws_account` is one, its services each a namespace of their own.
 
 A namespace can hold repositories of types other plugins define, without importing them:
 `context.makeRepository(type, { name, url, credential })` makes one as a declaration of that type
@@ -585,20 +592,21 @@ provider of the type made is then called with the `url` and `credential` as its 
 arguments: the `url` is used where the repository's properties give none, and the `credential`
 ahead of any its ecosystem would find for itself.
 
-A `Repository` makes references from what is written (`getRepositoryRef`, and
-`getRepositoryPublishRef` for [`sync`](/reference/js/publishing/)). Each reference carries the
-interface that answers it:
+A repository is a namespace that also answers the references it makes, with one of the
+interfaces below. It makes them from what is written (`lookup`, and `getRepositoryPublishRef` for
+[`sync`](/reference/js/publishing/)), and each reference carries the interface that answers it.
+A `ResolvableRef` names something whose version the consuming target's resolution chooses; a
+`TargetRef` names a target the repository makes itself:
 
-| Interface              | Answers                                                                                                                                                                                                                                                                                                                                                                                                                     | Example                        |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `RepositoryReader`     | A registry. The references to it that a target makes are resolved together, one version of each package. It supplies each version's requirements (`getRequirements`), the package (`fetch`), a package's own files (`fetchFiles`), and states the operation of the configuration it was made in (`operation`), which decides whether a reference to it is answered with the package, its files alone, or the program it is. | `npm_repository`               |
-| `RepositoryLookup`     | Each reference on its own (`resolve`, optionally `resolveFiles`).                                                                                                                                                                                                                                                                                                                                                           | `fabr_home`                    |
-| `RepositoryCollection` | A set the repository resolved itself (`member`).                                                                                                                                                                                                                                                                                                                                                                            | `catalog`                      |
-| `RepositoryWriter`     | A destination [`sync`](/reference/js/publishing/) publishes to: it packages each member's content (`package`) and uploads it (`publish`).                                                                                                                                                                                                                                                                                   | `npm_repository`, an S3 bucket |
+| Interface              | Answers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Example                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| `RepositoryReader`     | A repository whose packages are versioned, answering `ResolvableRef`s. The references to it that a target makes are resolved together, one version of each package. It supplies each version's requirements (`getRequirements`) and the package (`fetch`), and states the operation of the configuration it was made in (`operation`). Optionally it says what a version read alone is in that configuration (`resolve(selection)`: what it publishes for `doc` or `sources`), and what target a version is (`getTarget(name)`, a `SyntheticTarget`: npm's and Maven's are an `npm_package` or `maven_package` of no properties), which its lookup answers with under `run` (`getTargetRef`). | `npm_repository` |
+| `TargetSource`         | A repository answering `TargetRef`s: it makes the node of each target it names (`resolvedTarget(name)`), under the operation of its configuration (a program under `run`), and has its configuration keep it, made once, by the target's full name (`context.resolvedTarget("@repo:name", () => node)`). A node that is a version a resolution chose carries that resolution, so a consumer pins its selections and a manifest declares it as the reference it was chosen for. | `fabr_home`, `host_searchpath`, `fetch`, `catalog` |
+| `RepositoryWriter`     | A destination [`sync`](/reference/js/publishing/) publishes to: it packages each member's content (`package`) and uploads it (`publish`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `npm_repository`, an S3 bucket          |
 
 A repository named on its own, or with a scope of its names (`@fabr-home:@fabr-build`), is
-not a package: `getRepositoryRef` may return a `PartialRepositoryRef` for a scope, from which a name
-projected into it (`@fabr-build/js-tools`) goes on. A repository that can list a name's children
+not a package: `lookup` may return an `IncompleteRef` for a scope, from which a name
+projected into it (`@fabr-build/js-tools`) goes on. A namespace that can list a name's children
 implements `children`, which is what `fabr ls` shows: npm lists a package's versions, S3 a
 bucket's objects. This is what lets a property of a group's name
 answer every name in the group; see

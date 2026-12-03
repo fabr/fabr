@@ -25,11 +25,13 @@ import { FSFileSource } from "./core/FSFileSource";
 import { IndexedFileSource } from "./core/IndexedFileSource";
 import { cacheDamageIn, FabrError, MultiError, toError } from "./core/Errors";
 import { refuseNamespaces } from "./core/NamespaceRef";
-import { Dependency, isPackage, Package, ResolvedNode } from "./core/PackageFileSet";
+import { Dependency, hasOwnRequirements, isPackage, ownRequirements, Package, ResolvedNode } from "./core/PackageFileSet";
 import { Reference } from "./core/Reference";
-import { ProjectedPackage, Resolved, SourceRef } from "./core/Repository";
+import { ProjectedPackage, Resolved } from "./core/PackageFileSet";
+import { SourceRef } from "./core/Namespace";
+import type { PackageFormat } from "./resolver/PackageFormat";
 import { TargetRef } from "./core/TargetRef";
-import { EXTENDS_KEY, ResolvedRequirements, ResolvedTarget } from "./context/index";
+import { EXTENDS_KEY, ResolvedRequirements } from "./context/index";
 import { getSourceFileSource, SourceFileSource } from "./core/SourceFileSource";
 import { WatchController } from "./core/WatchController";
 import { BuildContext } from "./context/index";
@@ -41,7 +43,6 @@ import { coreContribution, ILoadOptions, loadProject } from "./model/Loader";
 import { hostDeclarations } from "./model/HostDeclarations";
 import { hostTriple } from "./support/Platform";
 import type { PluginContribution } from "./rules/Types";
-import { builtInProject } from "./model/Target";
 import { SyncSource } from "./rules/BuildSync";
 import { Diagnostic, Log } from "./support/Log";
 import { DESCRIPTION_FILE, type IDescription, toDescription } from "./context/Description";
@@ -230,7 +231,7 @@ export class Fabr {
  */
 export function requireWhole(ref: INameValue, resolved: ReadonlyArray<Resolved>): void {
   for (const source of resolved) {
-    if (source instanceof ProjectedPackage && source.base instanceof ResolvedTarget) {
+    if (source instanceof ProjectedPackage && hasOwnRequirements(source.base)) {
       const name = source.base.packageName;
       throw new FabrError(`'${ref.value.toDisplayString()}' selects files of '${name}'`).withHelp(
         `name it without the selection: '${name}'`
@@ -406,7 +407,7 @@ export function namedPackages({ title, resolved }: ResolvedName): Package[] | un
 export interface RequiredSource {
   /** The target whose rule requires it: the target itself, or what its rule
    * builds under the target's own name. */
-  readonly part: ResolvedTarget;
+  readonly part: ResolvedNode;
   /** The requirement it is among. */
   readonly requirement: string;
   readonly source: Resolved;
@@ -423,23 +424,22 @@ export interface RequiredSource {
  * part reads its own) by their content key, a reference to a target by what
  * it names.
  */
-export function requiredSources(target: ResolvedTarget): { parts: ResolvedTarget[]; required: RequiredSource[] } {
-  const parts: ResolvedTarget[] = [];
+export function requiredSources(target: ResolvedNode): { parts: ResolvedNode[]; required: RequiredSource[] } {
+  const parts: ResolvedNode[] = [];
   const required: RequiredSource[] = [];
   const first = firstOfEach();
-  const walk = (part: ResolvedTarget): void => {
+  const walk = (part: ResolvedNode): void => {
     parts.push(part);
-    for (const [requirement, sources] of part.resolved.sources) {
-      const references = part.resolved.references.get(requirement) ?? [];
-      sources.forEach((source, at) => {
+    for (const [requirement, entries] of ownRequirements(part)?.entries ?? []) {
+      entries.forEach(({ source, reference }) => {
         if (source instanceof ResolvedNode && source.content.builds === target.content.builds) {
-          if (source instanceof ResolvedTarget && !parts.includes(source)) {
+          if (hasOwnRequirements(source) && !parts.includes(source)) {
             walk(source);
           }
           return;
         }
         if (first(source)) {
-          required.push({ part, requirement, source, reference: references[at] });
+          required.push({ part, requirement, source, reference });
         }
       });
     }
@@ -455,15 +455,14 @@ export function requiredSources(target: ResolvedTarget): { parts: ResolvedTarget
  */
 export function declaredSources(resolved: ResolvedRequirements): Array<Omit<RequiredSource, "part">> {
   const first = firstOfEach();
-  return [...resolved.sources].flatMap(([requirement, sources]) => {
-    const references = resolved.references.get(requirement) ?? [];
-    return sources.flatMap((source, at) => (first(source) ? [{ requirement, source, reference: references[at] }] : []));
-  });
+  return [...resolved.entries].flatMap(([requirement, entries]) =>
+    entries.flatMap(({ source, reference }) => (first(source) ? [{ requirement, source, reference }] : []))
+  );
 }
 
 /** @return true if `resolved` is what a name denotes ({@link ResolvedRequirements.of}), otherwise false: it is a declaration's requirements. */
 export function isDenoted(resolved: ResolvedRequirements): boolean {
-  return resolved.sources.has("");
+  return resolved.entries.has("");
 }
 
 /** Make a test of whether a source is the first of its kind seen: the copies of one node by their content key, a reference to a target by what it names. */
@@ -486,13 +485,15 @@ function firstOfEach(): (source: Resolved) => boolean {
   };
 }
 
-/** List the edges to the packages among `sources`, each with the reference it
- * was resolved for (aligned with `sources`). */
-export function edgesOf(sources: ReadonlyArray<Resolved>, references: ReadonlyArray<Reference | undefined>): Dependency[] {
-  return sources.flatMap((source, at): Dependency[] => {
-    const reference = references[at];
-    return isPackage(source) && reference !== undefined ? [{ reference, package: source }] : [];
-  });
+/** List the edges to the packages among `entries` that were resolved for a
+ * reference, each with that reference. A node known to be no package
+ * (`content.plain`) gives none. */
+export function edgesOf(entries: ReadonlyArray<{ readonly source: Resolved; readonly reference?: Reference }>): Dependency[] {
+  return entries.flatMap(({ source, reference }): Dependency[] =>
+    isPackage(source) && !(source instanceof ResolvedNode && source.content.plain) && reference !== undefined
+      ? [{ reference, package: source }]
+      : []
+  );
 }
 
 /**
@@ -504,26 +505,18 @@ export function edgesOf(sources: ReadonlyArray<Resolved>, references: ReadonlyAr
  */
 export function rootEdges(resolved: ResolvedRequirements): Dependency[] {
   if (!isDenoted(resolved)) {
-    const required = declaredSources(resolved);
-    return edgesOf(
-      required.map(each => each.source),
-      required.map(each => each.reference)
-    );
+    return edgesOf(declaredSources(resolved));
   }
   const [only] = resolved.denoted;
-  if (resolved.denoted.length === 1 && only instanceof ResolvedTarget) {
+  if (resolved.denoted.length === 1 && hasOwnRequirements(only)) {
     return requiredEdges(only);
   }
-  return edgesOf(resolved.denoted, resolved.references.get("") ?? []);
+  return edgesOf(resolved.entries.get("") ?? []);
 }
 
 /** List the edges to the packages among what `target` requires ({@link requiredSources}). */
-export function requiredEdges(target: ResolvedTarget): Dependency[] {
-  const { required } = requiredSources(target);
-  return edgesOf(
-    required.map(each => each.source),
-    required.map(each => each.reference)
-  );
+export function requiredEdges(target: ResolvedNode): Dependency[] {
+  return edgesOf(requiredSources(target).required);
 }
 
 /**
@@ -531,12 +524,12 @@ export function requiredEdges(target: ResolvedTarget): Dependency[] {
  * {@link TargetRef} among {@link requiredSources}, its reference that one.
  * What they build becomes part of what `target` builds.
  */
-export function targetsReadForFiles(target: ResolvedTarget): Computable<Dependency[]> {
+export function targetsReadForFiles(target: ResolvedNode): Computable<Dependency[]> {
   const refs = requiredSources(target).required.flatMap(({ source }) => (source instanceof TargetRef ? [source] : []));
   return Computable.forAll(
     refs.map(ref => ref.resolveTarget()),
     (...nodes: ResolvedNode[]) =>
-      nodes.flatMap((node, at): Dependency[] => (node instanceof ResolvedTarget ? [{ reference: refs[at], package: node }] : []))
+      nodes.flatMap((node, at): Dependency[] => (hasOwnRequirements(node) ? [{ reference: refs[at], package: node }] : []))
   );
 }
 
@@ -554,12 +547,8 @@ export interface WalkedEdge {
  * it passes on; then, for a target, the targets it reads for their files,
  * which `readFor` looks up ({@link walkReadingFiles}).
  */
-export function walkedEdges(
-  pkg: Package,
-  whole: boolean,
-  readFor: (target: ResolvedTarget) => ReadonlyArray<Dependency>
-): WalkedEdge[] {
-  const target = pkg instanceof ResolvedTarget ? pkg : undefined;
+export function walkedEdges(pkg: Package, whole: boolean, readFor: (target: ResolvedNode) => ReadonlyArray<Dependency>): WalkedEdge[] {
+  const target = hasOwnRequirements(pkg) ? pkg : undefined;
   return [
     ...(whole && target !== undefined ? requiredEdges(target) : pkg.dependencies).map(edge => ({ edge, whole: false })),
     ...(target === undefined ? [] : readFor(target)).map(edge => ({ edge, whole: true })),
@@ -571,12 +560,9 @@ export function walkedEdges(
  * of starts from: for one target, everything it requires and the targets it
  * reads for their files; for anything else, the packages among what it denotes.
  */
-export function nameEdges(
-  resolved: ResolvedRequirements,
-  readFor: (target: ResolvedTarget) => ReadonlyArray<Dependency>
-): WalkedEdge[] {
+export function nameEdges(resolved: ResolvedRequirements, readFor: (target: ResolvedNode) => ReadonlyArray<Dependency>): WalkedEdge[] {
   const [only] = resolved.denoted;
-  return resolved.denoted.length === 1 && only instanceof ResolvedTarget
+  return resolved.denoted.length === 1 && hasOwnRequirements(only)
     ? walkedEdges(only, true, readFor)
     : rootEdges(resolved).map(edge => ({ edge, whole: false }));
 }
@@ -586,10 +572,10 @@ export function nameEdges(
  * `resolved` is made of reaches reads for their files ({@link nameEdges},
  * {@link walkedEdges}), by the target that reads them.
  */
-export function targetsReadWithin(resolved: ResolvedRequirements): Computable<ReadonlyMap<ResolvedTarget, ReadonlyArray<Dependency>>> {
+export function targetsReadWithin(resolved: ResolvedRequirements): Computable<ReadonlyMap<ResolvedNode, ReadonlyArray<Dependency>>> {
   return walkReadingFiles(readFor => {
-    const read = new Map<ResolvedTarget, ReadonlyArray<Dependency>>();
-    const recorded = (target: ResolvedTarget): ReadonlyArray<Dependency> => {
+    const read = new Map<ResolvedNode, ReadonlyArray<Dependency>>();
+    const recorded = (target: ResolvedNode): ReadonlyArray<Dependency> => {
       const edges = readFor(target);
       read.set(target, edges);
       return edges;
@@ -616,9 +602,9 @@ export function targetsReadWithin(resolved: ResolvedRequirements): Computable<Re
  * target's are not resolved), and again with those it looked up resolved,
  * until it looks up none that are not: its last result.
  */
-export function walkReadingFiles<T>(walk: (readFor: (target: ResolvedTarget) => ReadonlyArray<Dependency>) => T): Computable<T> {
-  const attempt = (read: ReadonlyMap<ResolvedTarget, Dependency[]>): Computable<T> => {
-    const unread = new Set<ResolvedTarget>();
+export function walkReadingFiles<T>(walk: (readFor: (target: ResolvedNode) => ReadonlyArray<Dependency>) => T): Computable<T> {
+  const attempt = (read: ReadonlyMap<ResolvedNode, Dependency[]>): Computable<T> => {
+    const unread = new Set<ResolvedNode>();
     const result = walk(target => {
       const edges = read.get(target);
       if (edges === undefined) {
@@ -637,26 +623,46 @@ export function walkReadingFiles<T>(walk: (readFor: (target: ResolvedTarget) => 
   return attempt(new Map());
 }
 
+/** A version a resolution chose, as an advisory database names it. */
+export interface ChosenVersion {
+  /** Its package URL. */
+  readonly purl: string;
+  /** The package's name, as it is required. */
+  readonly packageName: string;
+  readonly version: string;
+  readonly format: PackageFormat<unknown, unknown>;
+}
+
 /**
- * @return the registry package the target `pkg` is made from, where it
- * `extends` exactly one, directly or through targets that each extend exactly
- * one, with the advisories those targets declare their builds fix; otherwise
- * undefined.
+ * @return the version a resolution chose that `pkg` is, or that `pkg`, a
+ * target's node, is made from: its `content.selection`, at `pkg`'s version.
+ * Undefined where `pkg` carries no selection or no version, or the
+ * selection's format has no purl.
  */
-export function madeFrom(pkg: Package): { readonly from: Package; readonly fixes: ReadonlyArray<string> } | undefined {
-  if (!(pkg instanceof ResolvedTarget)) {
+export function chosenVersionOf(pkg: Package): ChosenVersion | undefined {
+  const selection = pkg instanceof ResolvedNode ? pkg.content.selection : undefined;
+  if (selection === undefined || pkg.version === undefined) {
     return undefined;
   }
-  const sources = pkg.resolved.sources.get(EXTENDS_KEY) ?? [];
+  const { format } = selection.source;
+  const purl = format.purl?.(selection.name, pkg.version, selection.variant);
+  return purl === undefined ? undefined : { purl, packageName: selection.renameTo ?? selection.name, version: pkg.version, format };
+}
+
+/**
+ * @return the advisories the build of `pkg` is declared to fix: those its
+ * target's rule declares, with, where it is made from exactly one package
+ * (`extends`), those that one's build is declared to fix. Empty for a package
+ * that is not a target's node with requirements of its own.
+ */
+export function getFixes(pkg: Package): ReadonlyArray<string> {
+  const requirements = ownRequirements(pkg);
+  if (requirements === undefined) {
+    return [];
+  }
+  const sources = requirements.getSources(EXTENDS_KEY);
   const [only] = sources;
-  if (sources.length !== 1 || !isPackage(only)) {
-    return undefined;
-  }
-  if (!builtInProject(only.origin)) {
-    return { from: only, fixes: pkg.resolved.fixes };
-  }
-  const inner = madeFrom(only);
-  return inner === undefined ? undefined : { from: inner.from, fixes: [...pkg.resolved.fixes, ...inner.fixes] };
+  return sources.length === 1 && isPackage(only) ? [...requirements.fixes, ...getFixes(only)] : requirements.fixes;
 }
 
 /** A target of a project as it is described, under one of the operations it is described under. */

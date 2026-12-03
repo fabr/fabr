@@ -358,7 +358,7 @@ export interface Options {
    *  (`--no-progress`) logs as without one, streaming step output as it
    *  arrives. */
   progress: boolean;
-  /** Revalidate every mutable document fetched this run — a registry's tag or
+  /** Revalidate every mutable document fetched this run — a repository's tag or
    * version list — however recently it was fetched (`--refresh`). */
   refresh: boolean;
   /**

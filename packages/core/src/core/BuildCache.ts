@@ -127,7 +127,7 @@ export const MINIMUM_FRESHNESS_MS = 24 * 60 * 60 * 1000;
  * ignored. With `immutable: false` the entry follows HTTP caching: fresh for the
  * lifetime the origin declares but at least {@link MINIMUM_FRESHNESS_MS}, then
  * revalidated by a conditional GET. Use it for what an origin may replace under
- * one URL, such as a registry's version list or an object in S3.
+ * one URL, such as npm's version list of a package or an object in S3.
  */
 export interface FetchOptions {
   immutable?: boolean;
@@ -363,7 +363,7 @@ export class BuildCache {
   /** The discovered-deps records: one directory per anchor, one immutable file
    * per record. */
   private readonly depsRoot: string;
-  /** The projects registry: one directory per (host, source root) holding that
+  /** The projects store: one directory per (host, source root) holding that
    * project's source index (see {@link readSourceIndex}). */
   private readonly projectsRoot: string;
   /** The build-state records: one directory per target key (see
@@ -1453,7 +1453,7 @@ export class BuildCache {
   }
 
   /*
-   * ── Projects registry ───────────────────────────────────────
+   * ── Projects store ───────────────────────────────────────
    * Records per (host, source root): the source index, a project's stat cache.
    * Advisory: deleting them costs re-hashing, never a different build.
    */
@@ -2210,7 +2210,7 @@ export class BuildCache {
   }
 
   /**
-   * Expire the projects registry and return the blob hashes its surviving
+   * Expire the projects store and return the blob hashes its surviving
    * source indexes keep. A `sources` record past {@link GC_PROJECT_TTL_MS} is
    * deleted, as is any other file past {@link GC_GRACE_MS}. A surviving
    * index's rows are kept where its project is live: for this host, its

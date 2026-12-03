@@ -22,7 +22,6 @@ import {
   Computable,
   Credential,
   FabrError,
-  FileSet,
   IProvenanceStep,
   ISigstoreInstance,
   ITaskReport,
@@ -30,9 +29,8 @@ import {
   Name,
   onlyTo,
   packageCoordinateOf,
-  PackageFileSet,
   PackagePublishRef,
-  PartialRepositoryRef,
+  IncompleteRef,
   Property,
   PUBLIC_SIGSTORE,
   PublishableFileSet,
@@ -41,12 +39,12 @@ import {
   Reference,
   registerProvenanceDescriber,
   registerProvenanceRenderer,
-  Repository,
+  Namespace,
   RepositoryImplementation,
-  RepositoryLookup,
   RepositoryPublishRef,
-  RepositoryRef,
   RepositoryWriter,
+  TargetRef,
+  TargetSource,
   ResolvedNode,
   RunnableFileSet,
   secure,
@@ -142,7 +140,7 @@ interface IImageRequest {
  * image for `OCI_TARGET`'s platform, its layers fetched only when its files
  * are wanted.
  */
-export class OciRepository implements Repository, RepositoryLookup, RepositoryWriter {
+export class OciRepository implements Namespace, TargetSource, RepositoryWriter {
   /** Each image fetched this run, by registry, repository and digest. */
   private readonly images = new MemoryCache<string, ImageFileSet>();
 
@@ -159,7 +157,7 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
     private readonly sigstore: ISigstoreInstance = PUBLIC_SIGSTORE
   ) {}
 
-  public getRepositoryRef(name: Name): RepositoryRef | PartialRepositoryRef {
+  public lookup(name: Name): TargetRef | IncompleteRef {
     const written = name.toDisplayString();
     if (name.getMarker() !== undefined) {
       throw new FabrError(`'${written}' is an image, not resolved, so an override marker means nothing on it`).withHelp(
@@ -168,7 +166,7 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
     }
     const literal = name.getLiteralPrefix();
     if (literal === "" && name.isSimpleName()) {
-      return new PartialRepositoryRef(this, "");
+      return new IncompleteRef(this, "");
     }
     const { name: image, version, rest } = splitImageReference(literal, written);
     if (version === undefined) {
@@ -177,14 +175,19 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
           "an image is named as it is, without a pattern"
         );
       }
-      return new PartialRepositoryRef(this, image);
+      return new IncompleteRef(this, image);
     }
-    const reference = new RepositoryRef(this, { name: image, versionConstraint: version });
+    const reference = this.imageRef(image, version);
     return rest === undefined ? reference : reference.find(name.substring(rest.at), rest.separator === "/" ? `${version}/` : "");
   }
 
+  /** @return the reference to the image `image` at the tag or digest `version`, named `<image>:<version>`. */
+  private imageRef(image: string, version: string): TargetRef {
+    return new TargetRef(this, `${image}:${version}`);
+  }
+
   /** List the tags of the image a namespace names, each as the reference to its image; the registry's every image cannot be listed. */
-  public children({ name }: PartialRepositoryRef): Computable<Map<string, Reference>> {
+  public children(name: string): Computable<Map<string, Reference>> {
     if (name === "") {
       return Computable.reject(
         new FabrError(`${this.context.name} cannot list every image it holds`).withHelp(
@@ -196,9 +199,7 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
       if (tags === undefined) {
         throw new FabrError(`${shownUrl(this.registry.url)} has no image ${name}`);
       }
-      return new Map(
-        [...tags].sort(compareText).map((tag): [string, Reference] => [tag, new RepositoryRef(this, { name, versionConstraint: tag })])
-      );
+      return new Map([...tags].sort(compareText).map((tag): [string, Reference] => [tag, this.imageRef(name, tag)]));
     });
   }
 
@@ -249,19 +250,26 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
     });
   }
 
+  /** Get the node of the image the target `name` (`<image>:<version>`) names, made the first time it is asked for. */
+  public resolvedTarget(name: string): Computable<ResolvedNode> {
+    return this.context.resolvedTarget(`${this.context.name}:${name}`, () => {
+      const { name: image, version } = splitImageReference(name, name);
+      return this.image(image, version!);
+    });
+  }
+
   /**
-   * Resolve `reference` to the node of its image for `OCI_TARGET`'s platform:
-   * a package named as written, at the digest of the platform's manifest,
-   * which its tag resolves to here. Its config and layers are fetched only
-   * when its files are wanted, once a run. Under `run` its files are the
-   * image as a program the container engine runs (see {@link imageRunnable}).
+   * Make the node of the image `image` at `version` for `OCI_TARGET`'s
+   * platform: a package named as written, at the digest of the platform's
+   * manifest, which its tag resolves to here. Its config and layers are
+   * fetched only when its files are wanted, once a run. Under `run` it is
+   * the image as a program ({@link underOperation}).
    */
-  public resolve(reference: RepositoryRef): Computable<ResolvedNode> {
+  private image(image: string, version: string): Computable<ResolvedNode> {
     return this.context.getGlobalString(OCI_TARGET).then(triple => {
-      const version = reference.versionConstraint!;
       const request: IImageRequest = {
-        repository: this.repositoryOf(reference.name),
-        written: `${this.context.name}:${reference.name}:${version}`,
+        repository: this.repositoryOf(image),
+        written: `${this.context.name}:${image}:${version}`,
         wanted: ociPlatformOf(triple.toUnmaskedString()),
       };
       return this.manifestFor(request, version).then(manifest => {
@@ -272,27 +280,27 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
           platform: platformText(request.wanted),
         };
         const key = secure`${this.registry.url} ${request.repository}@${manifest.digest}`.toUnmaskedString();
-        const image = (): Computable<ImageFileSet> =>
-          this.images.getOrCreate(key, () => this.image(request, manifest, reference.name, origin));
-        /* Under `run`, the image is a program the container engine runs. */
-        const files = (): Computable<FileSet> =>
-          this.context.operation === "run" ? image().then(pulled => this.makeRunnable(pulled)) : image();
-        return new ResolvedNode(
-          { key: this.context.operation === "run" ? `runnable ${key}` : key, files },
-          reference.name,
-          manifest.digest,
-          [],
-          origin
-        );
+        const pull = (): Computable<ImageFileSet> => this.images.getOrCreate(key, () => this.pulled(request, manifest, image, origin));
+        return this.underOperation(new ResolvedNode({ key, files: pull }, image, manifest.digest, [], origin));
       });
     });
   }
 
-  /** Make an image this registry resolved a program the container engine runs (see {@link imageRunnable}). */
-  public makeRunnable(pkg: PackageFileSet): Computable<RunnableFileSet> {
-    if (!(pkg instanceof ImageFileSet)) {
-      return Computable.reject(new FabrError(`internal: '${pkg.packageName}' is no image`));
+  /** Resolve what the image `node` is under this instance's operation: under `run`, a
+   *  program the container engine runs (see {@link imageRunnable}); under any
+   *  other, itself. */
+  private underOperation(node: ResolvedNode): Computable<ResolvedNode> {
+    if (this.context.operation !== "run") {
+      return Computable.resolve(node);
     }
+    const program = (): Computable<RunnableFileSet> => node.content.files().then(pulled => this.makeRunnable(pulled as ImageFileSet));
+    return Computable.resolve(
+      new ResolvedNode({ key: `runnable ${node.content.key}`, files: program }, node.packageName, node.version, [], node.origin)
+    );
+  }
+
+  /** Make an image this repository pulled a program the container engine runs (see {@link imageRunnable}). */
+  private makeRunnable(pkg: ImageFileSet): Computable<RunnableFileSet> {
     return this.context
       .getGlobalRunnable("CONTAINER_ENGINE")
       .then(engine => imageRunnable(pkg, pkg.packageName, engine, this.context));
@@ -326,7 +334,7 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
   }
 
   /** Fetch the config and layers of the image `manifest` is, as `request` asked for it. */
-  private image(
+  private pulled(
     { repository, written, wanted }: IImageRequest,
     { document: manifest, digest }: IDigested<IImageManifest>,
     name: string,
@@ -378,7 +386,7 @@ export class OciRepository implements Repository, RepositoryLookup, RepositoryWr
  * given, and a `credential` in place of signing in with the auth files' (see
  * {@link authFileSignIn}). Throws where `provenance` is neither `on` nor `off`.
  */
-function createRepository(context: TargetContext, url?: SecureString, credential?: Credential): Computable<Repository> {
+function createRepository(context: TargetContext, url?: SecureString, credential?: Credential): Computable<Namespace> {
   return Computable.forAll(
     [
       context.getProperty("url"),

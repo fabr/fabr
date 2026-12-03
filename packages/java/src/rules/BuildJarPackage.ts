@@ -29,8 +29,6 @@ import {
   BUILD_OVERRIDE,
   Computable,
   defineRule,
-  Dependency,
-  dependencyName,
   EMPTY_FILESET,
   FabrError,
   FileSet,
@@ -38,14 +36,11 @@ import {
   mapEntryError,
   MetadataMap,
   MetadataValue,
-  PackageFileSet,
   PropertyMap,
   PropertyMapValue,
-  Provided,
   RuleResult,
   SecureString,
   TargetContext,
-  UsedFor,
 } from "@fabr-build/core";
 import { describeJava } from "../Description";
 import { checkPomMetadata } from "../MavenPublish";
@@ -57,6 +52,8 @@ import {
   createJarAction,
   MANIFEST_NAME,
   manifestFile,
+  packageWithEdges,
+  type PackageEdges,
   processorsOf,
 } from "../JarPackage";
 
@@ -69,15 +66,6 @@ interface JarInputs {
   compile: FileSet[];
   runtime: FileSet[];
   compile_deps: FileSet[];
-}
-
-/** The dependencies on the packages among each requirement the jar passes on. */
-interface JarEdges {
-  dependencies: ReadonlyArray<Dependency<PackageFileSet>>;
-  provided: ReadonlyArray<Dependency<PackageFileSet>>;
-  optional_provided: ReadonlyArray<Dependency<PackageFileSet>>;
-  compile: ReadonlyArray<Dependency<PackageFileSet>>;
-  runtime: ReadonlyArray<Dependency<PackageFileSet>>;
 }
 
 /** The `jar_package` rule, under `build`. */
@@ -147,31 +135,6 @@ export function jarNameOf(target: string): string {
   return `${path.posix.basename(target)}.jar`;
 }
 
-/**
- * Make the target's package: `files`, depending on every package in `edges`,
- * the provided ones marked `expected` or `optional` in `provided`, the
- * `runtime` and `compile` ones marked `run` and `build` in `usedFor`, with its
- * `metadata`.
- */
-function packageOf(context: TargetContext, files: FileSet, edges: JarEdges, metadata: MetadataMap): PackageFileSet {
-  return new PackageFileSet(
-    files,
-    context.name,
-    undefined,
-    [...edges.dependencies, ...edges.provided, ...edges.optional_provided, ...edges.runtime, ...edges.compile],
-    undefined,
-    new Map([
-      ...edges.provided.map((dep): [string, Provided] => [dependencyName(dep), "expected"]),
-      ...edges.optional_provided.map((dep): [string, Provided] => [dependencyName(dep), "optional"]),
-    ]),
-    metadata,
-    new Map([
-      ...edges.runtime.map((dep): [string, UsedFor] => [dependencyName(dep), "run"]),
-      ...edges.compile.map((dep): [string, UsedFor] => [dependencyName(dep), "build"]),
-    ])
-  );
-}
-
 /** What a jar's manifest says besides what fabr writes: the class it starts in, checked against the jar, and the attributes `manifest` writes. */
 interface JarAttributes {
   mainClass?: string;
@@ -210,7 +173,7 @@ function manifestAttributesOf(name: string, mainClass: string | undefined, manif
 function buildJar(
   context: TargetContext,
   inputs: JarInputs,
-  edges: JarEdges,
+  edges: PackageEdges,
   attributes: JarAttributes,
   metadata: MetadataMap
 ): Computable<RuleResult> {
@@ -246,7 +209,9 @@ function buildJar(
             ...attributes.written,
           ]);
           const contents = FileSet.unionAll(compiled, ...resources, new FileSet(new Map([[MANIFEST_NAME, manifest]])));
-          return createJarAction(contents, jarNameOf(context.name)).withReshape(files => packageOf(context, files, edges, metadata));
+          return createJarAction(contents, jarNameOf(context.name)).withReshape(files =>
+            packageWithEdges(context, files, undefined, edges, metadata)
+          );
         }
       )
     );

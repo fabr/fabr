@@ -28,21 +28,18 @@ import { renameBuildVersions, serializeResolutionDoc, toResolutionDoc } from "./
 import { expect } from "chai";
 
 /**
- * Mock registry over a literal { pkg: { version: { dep: constraint } } } table.
+ * Mock source over a literal { pkg: { version: { dep: constraint } } } table.
  * The versions present in the table ARE the published set; passing `raisable`
  * additionally enables the floor-raise hook (lowestAvailable) over that set —
- * without it an unpublished version stays a hard failure, as for a registry
+ * without it an unpublished version stays a hard failure, as for a source
  * without the hook.
  */
-function mockRegistry(
-  data: Record<string, Record<string, Record<string, string>>>,
-  raisable = false
-): RequirementSource<SemverVersion> {
-  const registry: RequirementSource<SemverVersion> = {
+function mockSource(data: Record<string, Record<string, Record<string, string>>>, raisable = false): RequirementSource<SemverVersion> {
+  const source: RequirementSource<SemverVersion> = {
     getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
       const deps = data[pkg]?.[versionToString(version)];
       if (deps === undefined) {
-        throw new VersionNotFoundError(pkg, versionToString(version), `${pkg}@${versionToString(version)} not found in mock registry`);
+        throw new VersionNotFoundError(pkg, versionToString(version), `${pkg}@${versionToString(version)} not found in mock source`);
       }
       return Computable.resolve(
         Object.entries(deps).map(([written, constraint]): Requirement => {
@@ -76,7 +73,7 @@ function mockRegistry(
     },
   };
   if (raisable) {
-    registry.lowestAvailable = (pkg: string, constraint: string): Computable<SemverVersion | undefined> => {
+    source.lowestAvailable = (pkg: string, constraint: string): Computable<SemverVersion | undefined> => {
       const parsed = SEMVER.parseConstraint(constraint);
       const satisfying = Object.keys(data[pkg] ?? {})
         .map(parseVersion)
@@ -85,7 +82,7 @@ function mockRegistry(
       return Computable.resolve(satisfying[0]);
     };
   }
-  return registry;
+  return source;
 }
 
 /** Root requirements from the test's shorthand: a trailing '!' marks a force
@@ -119,28 +116,28 @@ function resolve(
   domain: VersionDomain<SemverVersion, SemverConstraint> = SEMVER
 ): MVSResolution<SemverVersion> {
   let result: MVSResolution<SemverVersion> | undefined;
-  resolveMVS(rootRequirements(roots), domain, mockRegistry(data, raisable)).then(resolution => {
+  resolveMVS(rootRequirements(roots), domain, mockSource(data, raisable)).then(resolution => {
     result = resolution;
   });
-  /* The mock registry is synchronous, so resolution completes before we get here */
+  /* The mock source is synchronous, so resolution completes before we get here */
   expect(result).to.not.equal(undefined);
   return result!;
 }
 
 /**
- * As mockRegistry, but every metadata answer is *deferred*: requests queue up
+ * As mockSource, but every metadata answer is *deferred*: requests queue up
  * and are delivered by the caller, so a test can drive the walk through any
  * arrival order. `pick` chooses the index of the next pending request to
  * answer (delivering one may enqueue more).
  */
-function deferredRegistry(
+function deferredSource(
   data: Record<string, Record<string, Record<string, string>>>,
   pick: (pending: string[]) => number,
   raisable: boolean
-): { registry: RequirementSource<SemverVersion>; drain: () => void } {
-  const base = mockRegistry(data, raisable);
+): { source: RequirementSource<SemverVersion>; drain: () => void } {
+  const base = mockSource(data, raisable);
   const queue: Array<{ key: string; deliver: () => void }> = [];
-  const registry: RequirementSource<SemverVersion> = {
+  const source: RequirementSource<SemverVersion> = {
     getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
       return Computable.from((resolve, reject) => {
         const deliver = (): void => {
@@ -160,7 +157,7 @@ function deferredRegistry(
       queue.splice(pick(queue.map(entry => entry.key)), 1)[0].deliver();
     }
   };
-  return { registry, drain };
+  return { source, drain };
 }
 
 /**
@@ -175,9 +172,9 @@ function resolveOrderIndependent(
   raisable = false
 ): MVSResolution<SemverVersion> {
   const under = (pick: (pending: string[]) => number): MVSResolution<SemverVersion> => {
-    const { registry, drain } = deferredRegistry(data, pick, raisable);
+    const { source, drain } = deferredSource(data, pick, raisable);
     let result: MVSResolution<SemverVersion> | undefined;
-    resolveMVS(rootRequirements(roots), SEMVER, registry).then(resolution => {
+    resolveMVS(rootRequirements(roots), SEMVER, source).then(resolution => {
       result = resolution;
     });
     drain();
@@ -197,7 +194,7 @@ function resolveError(
   raisable = false
 ): Error {
   let error: Error | undefined;
-  resolveMVS(rootRequirements(roots), SEMVER, mockRegistry(data, raisable)).then(
+  resolveMVS(rootRequirements(roots), SEMVER, mockSource(data, raisable)).then(
     () => undefined,
     err => {
       error = err as Error;
@@ -444,7 +441,7 @@ describe("MVSResolver", () => {
     expect(failure.version).to.equal("1.2.3");
     expect(failure.rootName).to.equal("A");
     expect(failure.requirerPath).to.deep.equal([]);
-    expect(failure.message).to.equal("A@1.2.3 not found in mock registry");
+    expect(failure.message).to.equal("A@1.2.3 not found in mock source");
   });
 
   it("attributes a transitive metadata failure to the root requirement that reached it", () => {
@@ -462,7 +459,7 @@ describe("MVSResolver", () => {
     expect(failure.packageName).to.equal("C");
     expect(failure.rootName).to.equal("@s/A");
     expect(failure.requirerPath).to.deep.equal(["B@1.2.0", "@s/A@1.0.0"]);
-    expect(failure.message).to.equal("C@2.1.0 not found in mock registry (required by B@1.2.0 < @s/A@1.0.0)");
+    expect(failure.message).to.equal("C@2.1.0 not found in mock source (required by B@1.2.0 < @s/A@1.0.0)");
   });
 
   it("a root override dominates transitive requirements", () => {
@@ -819,7 +816,7 @@ describe("MVSResolver", () => {
     resolveMVS(
       [{ name: "A", versionConstraint: "1.0.0" }],
       SEMVER,
-      mockRegistry({ A: { "1.0.0": { B: "^2.0.0" } }, B: { "1.6.0": {} } }, true)
+      mockSource({ A: { "1.0.0": { B: "^2.0.0" } }, B: { "1.6.0": {} } }, true)
     ).then(
       () => undefined,
       err => {
@@ -863,8 +860,8 @@ describe("MVSResolver", () => {
   it("an existing satisfying selection answers an unpublished floor without any raise", () => {
     /* nise requires fake-timers '>=5' whose 5.x line was never published, and
      * the tree already pins fake-timers 11.2.2 — which satisfies '>=5'. The
-     * pin answers the request outright: no repair phase, no registry
-     * version-list read (the registry here has no raise hook at all), fully
+     * pin answers the request outright: no repair phase, no source
+     * version-list read (the source here has no raise hook at all), fully
      * deterministic. */
     const result = resolve(
       { A: "1.0.0", B: "11.2.2" },
@@ -881,13 +878,13 @@ describe("MVSResolver", () => {
 
   it("attributes a failure of the raise hook itself to the node that provoked it", () => {
     /* The hook is only consulted for an unpublished floor, so its own failure
-     * (an unreachable registry, a package the registry has never heard of)
+     * (an unreachable source, a package the source has never heard of)
      * belongs to the same requirement chain as the 404 that provoked it — not
      * bare against whatever target was being built. */
-    const registry = mockRegistry({ A: { "1.0.0": { B: "^2.0.0" } }, B: { "1.6.0": {} } }, true);
-    registry.lowestAvailable = (): Computable<SemverVersion | undefined> => Computable.reject(new Error("registry unreachable"));
+    const source = mockSource({ A: { "1.0.0": { B: "^2.0.0" } }, B: { "1.6.0": {} } }, true);
+    source.lowestAvailable = (): Computable<SemverVersion | undefined> => Computable.reject(new Error("source unreachable"));
     let error: Error | undefined;
-    resolveMVS([{ name: "A", versionConstraint: "1.0.0" }], SEMVER, registry).then(
+    resolveMVS([{ name: "A", versionConstraint: "1.0.0" }], SEMVER, source).then(
       () => undefined,
       err => {
         error = err as Error;
@@ -897,7 +894,7 @@ describe("MVSResolver", () => {
     const failure = error as MetadataFetchError;
     expect(failure.packageName).to.equal("B");
     expect(failure.rootName).to.equal("A");
-    expect(failure.message).to.equal("registry unreachable (required by A@1.0.0)");
+    expect(failure.message).to.equal("source unreachable (required by A@1.0.0)");
   });
 
   it("without the raise hook an unpublished floor stays a hard failure", () => {
@@ -993,7 +990,7 @@ describe("MVSResolver", () => {
   it("raises a floor demanded after the unpublished answer landed", () => {
     /* C@2.0.5 is unpublished and A's ~2.0.5 can never be repaired (nothing in
      * 2.0.x is published); Z's ^2.0.5 raises cleanly to 2.6.0. Whether Z's
-     * demand is recorded before or after the registry's 404 must not decide
+     * demand is recorded before or after the source's 404 must not decide
      * whether the repair happens — nor may A's unrepairable floor fail a tree
      * that Z's raise makes resolvable. */
     const result = resolveOrderIndependent(
@@ -1065,8 +1062,8 @@ describe("MVSResolver", () => {
       D: { "1.0.0": {}, "1.5.0": {} },
     };
     const calls = new Map<string, number>();
-    const base = mockRegistry(data);
-    const registry: RequirementSource<SemverVersion> = {
+    const base = mockSource(data);
+    const source: RequirementSource<SemverVersion> = {
       getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
         const id = `${pkg}@${versionToString(version)}`;
         calls.set(id, (calls.get(id) ?? 0) + 1);
@@ -1080,7 +1077,7 @@ describe("MVSResolver", () => {
         { name: "C", versionConstraint: "1.0.0" },
       ],
       SEMVER,
-      registry
+      source
     ).then(resolution => {
       result = resolution;
     });
@@ -1111,16 +1108,16 @@ describe("MVSResolver", () => {
     expect(result.errors).to.deep.equal([]);
   });
 
-  it("terminates when the raise hook offers a version the registry then rejects", () => {
-    /* A registry inconsistent with itself: the version list keeps offering
+  it("terminates when the raise hook offers a version the source then rejects", () => {
+    /* A source inconsistent with itself: the version list keeps offering
      * 1.6.0, whose metadata 404s in turn. Repairing that offer re-demands it,
      * and every demanded version is now expanded — so the walk must repair each
      * (node, demand) once rather than trading the same offer back and forth
      * forever. Termination is the property under test; the outcome is the
-     * terminal not-found for the offered version (nothing the registry will
+     * terminal not-found for the offered version (nothing the source will
      * actually serve satisfies the requirement — an unfetchable selection must
      * never look resolved). */
-    const registry: RequirementSource<SemverVersion> = {
+    const source: RequirementSource<SemverVersion> = {
       getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
         if (pkg === "A") {
           return Computable.resolve([{ name: "B", versionConstraint: "^1.0.0" }]);
@@ -1130,7 +1127,7 @@ describe("MVSResolver", () => {
       lowestAvailable: (): Computable<SemverVersion | undefined> => Computable.resolve(parseVersion("1.6.0")),
     };
     let error: Error | undefined;
-    resolveMVS([{ name: "A", versionConstraint: "1.0.0" }], SEMVER, registry).then(
+    resolveMVS([{ name: "A", versionConstraint: "1.0.0" }], SEMVER, source).then(
       () => undefined,
       err => {
         error = err as Error;
@@ -1404,13 +1401,13 @@ describe("force overrides", () => {
       [release, []],
     ]);
     const run = (roots: Requirement[]): MVSResolution<SemverVersion | string> => {
-      const base = mockRegistry(data);
-      const registry: RequirementSource<SemverVersion | string> = {
+      const base = mockSource(data);
+      const source: RequirementSource<SemverVersion | string> = {
         getRequirements: (pkg, version) =>
           isBuildVersion(version) ? Computable.resolve(builds.get(version)!) : base.getRequirements(pkg, version),
       };
       let result: MVSResolution<SemverVersion | string> | undefined;
-      resolveMVS(roots, domain, registry).then(resolution => {
+      resolveMVS(roots, domain, source).then(resolution => {
         result = resolution;
       });
       return result!;
@@ -1634,7 +1631,7 @@ describe("force overrides", () => {
         { name: "T", versionConstraint: "2.1.0", override: "alternate" },
       ],
       SEMVER,
-      mockRegistry({ A: { "1.0.0": { T: ">=1.0.0 <3.0.0" } }, T: { "1.0.0": {}, "1.5.0": {}, "2.1.0": {} } }, false)
+      mockSource({ A: { "1.0.0": { T: ">=1.0.0 <3.0.0" } }, T: { "1.0.0": {}, "1.5.0": {}, "2.1.0": {} } }, false)
     ).then(resolution => {
       result = resolution;
     });
@@ -1786,7 +1783,7 @@ describe("resolved edges", () => {
       expect(selectionStrings(result).sort()).to.deep.equal(["semver-old@7.5.0", "semver@7.6.0"]);
       expect(result.violations).to.deep.equal([]);
       expect(result.selections.every(sel => sel.fork === undefined)).to.equal(true);
-      /* The registry's name for it rides the selection, for fetching alone. */
+      /* The source's name for it rides the selection, for fetching alone. */
       expect(result.selections.map(sel => [sel.name, sel.publishedName])).to.deep.equal([
         ["semver", undefined],
         ["semver-old", "semver"],
@@ -1854,7 +1851,7 @@ describe("resolved edges", () => {
 
     function resolveMVSSync(roots: Requirement[]): MVSResolution<SemverVersion> {
       let result: MVSResolution<SemverVersion> | undefined;
-      resolveMVS(roots, SEMVER, mockRegistry(semver)).then(resolution => {
+      resolveMVS(roots, SEMVER, mockSource(semver)).then(resolution => {
         result = resolution;
       });
       return result!;
@@ -1921,14 +1918,14 @@ describe("persisted resolution documents", () => {
     const build = buildKey("chai=@npm:chai:5.0.0", "cccccccc");
     const named = buildKey("", "1");
     const builds = new Map<string, Requirement[]>([[build, [{ name: "lib", versionConstraint: "^1.0.0" }]]]);
-    const base = mockRegistry(data);
-    const registry: RequirementSource<SemverVersion | string> = {
+    const base = mockSource(data);
+    const source: RequirementSource<SemverVersion | string> = {
       getRequirements: (pkg, version) =>
         isBuildVersion(version) ? Computable.resolve(builds.get(version)!) : base.getRequirements(pkg, version),
     };
     const roots: Requirement[] = [{ name: "tool", versionConstraint: build }];
     let result: MVSResolution<SemverVersion | string> | undefined;
-    resolveMVS(roots, domain, registry).then(resolution => {
+    resolveMVS(roots, domain, source).then(resolution => {
       result = resolution;
     });
     const doc = JSON.parse(JSON.stringify(serializeResolutionDoc(roots, result!, domain.versionToString)));

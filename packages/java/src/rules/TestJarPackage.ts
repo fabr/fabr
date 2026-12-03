@@ -37,7 +37,7 @@ export default defineRule({
   requirements(context) {
     return {
       build: {
-        pkg: context.resolveSelfWithOverrides(BUILD_OVERRIDE),
+        pkg: context.getPackageSelf(BUILD_OVERRIDE, MAVEN_FORMAT),
         srcs: context.getFileProperty("srcs", BUILD_OVERRIDE),
         tests: context.getFileProperty("tests", BUILD_OVERRIDE),
         test_resources: context.getFileProperty("test_resources", BUILD_OVERRIDE),
@@ -47,7 +47,7 @@ export default defineRule({
         test_deps: context.getPackageProperty("test_deps", BUILD_OVERRIDE, MAVEN_FORMAT),
       },
       run: {
-        run_pkg: context.resolveSelfWithOverrides(BUILD_OVERRIDE),
+        run_pkg: context.getPackageSelf(BUILD_OVERRIDE, MAVEN_FORMAT),
         run_provided: context.getPackageProperty("provided_deps", BUILD_OVERRIDE, MAVEN_FORMAT),
         run_optional_provided: context.getPackageProperty("optional_provided_deps", BUILD_OVERRIDE, MAVEN_FORMAT),
         run_test_deps: context.getPackageProperty("test_deps", BUILD_OVERRIDE, MAVEN_FORMAT),

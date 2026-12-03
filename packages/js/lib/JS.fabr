@@ -250,6 +250,33 @@ default flag js/node_globals { }
 ################### JS-specific targets ####################
 
 #
+# An npm package made from its files as they are, such as a vendored copy or
+# an unpacked tarball:
+#
+#     npm_package left-pad {
+#       srcs = vendor/left-pad:**;
+#       deps = @npm:repeat-string:1.6.1;
+#     }
+#
+# Its requirements are the packages written here, never its `package.json`'s.
+# `fabr build` produces the package, and `fabr run` runs its command-line
+# program, a bin its `package.json` declares.
+#
+targetdef npm_package {
+    # The package's files, named from the package's root (`package.json`, not
+    # `package/package.json`).
+    srcs = FILES;
+    # The packages it requires.
+    deps = PACKAGES;
+    # The packages it requires that whoever uses it supplies.
+    provided_deps = PACKAGES;
+    # As `provided_deps`, for packages whoever uses it may leave out.
+    optional_provided_deps = PACKAGES;
+    # The package's version; its `package.json`'s where this is not written.
+    version = STRING;
+}
+
+#
 # An npm package compiled from TypeScript or JavaScript sources, with a
 # generated `package.json`:
 #
@@ -264,7 +291,7 @@ default flag js/node_globals { }
 # `fabr sources` gives its sources.
 #
 
-targetdef js_package {
+targetdef js_package extends npm_package {
     # The sources to compile: TypeScript, JavaScript and stylesheets. A
     # `package.json` here supplies fields for the generated one.
     srcs = FILES;
@@ -739,8 +766,9 @@ default js_script JS_CYPRESS_RUNNER {
 #
 # How the js target types are built, and the npm, Node.js and browser repository types made.
 #
+rule npm_package pkg<BUILD_OPERATION=build> = @fabr-build/js:rules/BuildNPMPackage;
+rule npm_package pkg<BUILD_OPERATION=run> = @fabr-build/js:rules/RunNPMPackage;
 rule js_package pkg<BUILD_OPERATION=build> = @fabr-build/js:rules/BuildJSPackage;
-rule js_package pkg<BUILD_OPERATION=run> = @fabr-build/js:rules/RunJSPackage;
 rule js_package pkg<BUILD_OPERATION=test> = @fabr-build/js:rules/TestJSPackage;
 rule fabr_plugin p<BUILD_OPERATION=build> = @fabr-build/js:rules/BuildFabrPlugin;
 rule js_test t<BUILD_OPERATION=test> = @fabr-build/js:rules/TestJSTest;
