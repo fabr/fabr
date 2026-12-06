@@ -121,6 +121,12 @@ describe("Computable", () => {
     expect(values).to.deep.equal([8, 10]);
   });
 
+  it("resolve, given a node, answers with that node, as Promise.resolve does with a promise", () => {
+    const inner = Computable.resolve(3);
+    expect(Computable.resolve(inner)).to.equal(inner);
+    expect(Computable.resolve(inner).value).to.equal(3);
+  });
+
   it("propagates errors to dependent computables", () => {
     const errors: string[] = [];
     const c = Computable.reject<number>(new Error("boom"));

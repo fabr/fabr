@@ -20,7 +20,7 @@
 import { expect } from "chai";
 import { PublishableFileSet } from "../core/PublishableFileSet";
 import { PackagePublishRef, RepositoryWriter } from "../core/RepositoryWriter";
-import { batchName, publishBatches, publishOrder } from "./BuildSync";
+import { batchName, publishBatches, publishOrder } from "./SyncRepository";
 
 /* The sort reads only the provides/dependsOn tokens; the destination is inert
  * here. Tokens are npm-style names, addresses written name:version. */

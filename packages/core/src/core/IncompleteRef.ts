@@ -20,22 +20,20 @@
 import { Computable } from "./Computable";
 import { FabrError } from "./Errors";
 import { NO_REFERENCE_FIELDS, Reference, ReferenceFields } from "./Reference";
-import type { Name } from "./Name";
-import type { TargetRef } from "./TargetRef";
+import { Name, NAME_LEVEL_SEPARATOR } from "./Name";
 import type { Namespace } from "./Namespace";
 import type { RepositoryPublishRef } from "./RepositoryWriter";
-import type { ResolvableRef } from "./ResolvableRef";
 import type { NamespaceRef } from "./NamespaceRef";
 
 /**
  * A reference to a name in a repository that is not yet a complete reference
  * (`@fabr-home:@fabr-build`, a scope; `@npm:glob`, a package with no
  * version): what a repository answers such a name with. It names no package
- * and no files, so a collection point refuses it. A name written after it is
- * completed into the reference the repository answers the whole name with
- * (`A:4.17.21` with `A = @npm:lodash;` is `@npm:lodash:4.17.21`), or the
- * publish ref. Where the repository can list it, its {@link children} are what
- * `fabr ls` shows.
+ * and no files, so a collection point refuses it, and resolves nothing itself:
+ * a name written after it is completed ({@link complete}) and the repository
+ * asked for the whole name, as if it had been written there
+ * (`A:4.17.21` with `A = @npm:lodash;` is `@npm:lodash:4.17.21`). Where the
+ * repository can list it, its {@link children} are what `fabr ls` shows.
  */
 export class IncompleteRef extends Reference {
   public override namesNamespace(): this is IncompleteRef | NamespaceRef {
@@ -56,33 +54,31 @@ export class IncompleteRef extends Reference {
     super(fields);
   }
 
-  /** Look up this name completed by `name`, written after `separator` (`:` or
-   *  `/`; see {@link Namespace.lookup}), carrying the repository's written
-   *  name. */
-  public lookup(
-    name: Name,
-    separator: string,
-    repositoryName = this.repositoryName
-  ): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return Computable.resolve(undefined)
-      .then(() => this.repository.lookup(this.completedBy(name, separator), `${this.toString()}${separator}`))
-      .then(ref => (repositoryName === undefined ? ref : ref.withRepositoryName(repositoryName)));
+  /** @return this name completed by `name`, written after `separator` (`:`
+   *  or `/`): the whole name, as written after the repository's own, which the
+   *  repository is asked for in this reference's place. */
+  public complete(name: Name, separator: string): Name {
+    return this.name === "" ? name : name.withPrefix(`${this.name}${separator}`);
   }
 
   /** Vend the publish ref for this name completed by `name`, written after
-   *  `separator` (see {@link Namespace.getRepositoryPublishRef}), carrying
-   *  the repository's written name. Throws where the repository is not a
-   *  publish destination. */
-  public getRepositoryPublishRef(name: Name, separator: string, repositoryName = this.repositoryName): RepositoryPublishRef {
-    const completed = this.completedBy(name, separator);
-    if (this.repository.getRepositoryPublishRef === undefined) {
-      const written = repositoryName ?? this.toString();
+   *  `separator` (see {@link Namespace.getPublishRef}). Throws where the
+   *  repository is not a publish destination. */
+  public getPublishRef(name: Name, separator: string): RepositoryPublishRef | Computable<RepositoryPublishRef> {
+    const written = this.toString();
+    if (this.repository.getPublishRef === undefined) {
       throw new FabrError(
         `'${written}' is not a publish destination (cannot sync to '${written}${separator}${name.toDisplayString()}')`
       );
     }
-    const ref = this.repository.getRepositoryPublishRef(completed);
-    return repositoryName === undefined ? ref : ref.withRepositoryName(repositoryName);
+    const ref = this.repository.getPublishRef(this.complete(name, separator));
+    const { repositoryName } = this;
+    if (repositoryName === undefined) {
+      return ref;
+    }
+    return ref instanceof Computable
+      ? ref.then(made => made.withRepositoryName(repositoryName))
+      : ref.withRepositoryName(repositoryName);
   }
 
   /** @return a copy carrying the written repository name (see
@@ -95,16 +91,21 @@ export class IncompleteRef extends Reference {
   }
 
   /**
-   * List this name's children, as the repository lists them (see {@link
-   * Namespace.children}). Rejects, attributed to this reference, where the
+   * Get this name's children, as the repository has them (see
+   * {@link Namespace.children}). Rejects, attributed to this reference, where the
    * repository cannot list it.
    */
   public children(): Computable<Map<string, Reference>> {
-    return this.listedChildren(this.repository.children?.(this.name, this.toString()));
+    return this.listedChildren(this.repository.children?.(this.name));
+  }
+
+  /** List the names under this name as `fabr ls` shows them (see {@link Namespace.list}). Rejects, attributed to this reference, where they cannot be listed. */
+  public list(): Computable<string[]> {
+    return this.listedNames(this.repository.list?.(this.name), () => this.children());
   }
 
   public toString(): string {
-    return [this.repositoryName, this.name].filter(part => part !== undefined && part !== "").join(":");
+    return [this.repositoryName, this.name].filter(part => part !== undefined && part !== "").join(NAME_LEVEL_SEPARATOR);
   }
 
   /** Refuse a rename: neither a repository nor an incomplete reference into
@@ -135,11 +136,6 @@ export class IncompleteRef extends Reference {
             "write the rest of the name after it"
           )
     );
-  }
-
-  /** Complete this repository name by `name`, written after `separator`. */
-  private completedBy(name: Name, separator: string): Name {
-    return this.name === "" ? name : name.withPrefix(`${this.name}${separator}`);
   }
 
   protected withFields(fields: ReferenceFields): this {

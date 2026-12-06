@@ -28,12 +28,10 @@ import { Computable } from "../core/Computable";
 import { FabrError } from "../core/Errors";
 import { Name } from "../core/Name";
 import { PackageFileSet, UsedFor } from "../core/PackageFileSet";
-import { IncompleteRef } from "../core/IncompleteRef";
-import { Namespace } from "../core/Namespace";
+import { INamespaceMatch, Namespace } from "../core/Namespace";
+import { DefaultRepository } from "./DefaultRepository";
 import { RepositoryReader } from "../core/RepositoryReader";
-import { ResolvableRef } from "../core/ResolvableRef";
 import { PackageFormat } from "./PackageFormat";
-import { vendPackageRef } from "./PackageResolver";
 import { Requirement } from "./Types";
 
 /** A constraint read for compatibility: the lower bound it states (`floor`), absent where it states none. */
@@ -90,10 +88,11 @@ export function compatibilityReader<V, C>(
   return new CompatibilityReader(reader);
 }
 
-class CompatibilityReader<V, C> implements RepositoryReader<V, CompatibilityConstraint<V>>, Namespace {
+class CompatibilityReader<V, C> extends DefaultRepository<V, CompatibilityConstraint<V>> {
   public readonly format: PackageFormat<V, CompatibilityConstraint<V>>;
 
   constructor(private readonly reader: RepositoryReader<V, C>) {
+    super();
     this.format = compatibilityFormat(reader.format);
   }
 
@@ -109,13 +108,13 @@ class CompatibilityReader<V, C> implements RepositoryReader<V, CompatibilityCons
     return this.reader.operation;
   }
 
-  /** Vend the reference to the package `name` names; a reference selecting files is refused, as a package read for compatibility has none. */
-  public lookup(name: Name): ResolvableRef | IncompleteRef {
-    const ref = vendPackageRef(this, this.format, name);
-    if (ref instanceof ResolvableRef && ref.projections.length > 0) {
+  /** Get the entry `name` names (see {@link DefaultRepository}); a reference selecting files is refused, as a package read for compatibility has none. */
+  public override getPrefixMatches(name: Name): INamespaceMatch[] {
+    const matches = super.getPrefixMatches(name);
+    if (matches.some(match => !match.rest.isEmpty())) {
       throw new FabrError(`'${name.toDisplayString()}' selects files, and a package read for compatibility has none`);
     }
-    return ref;
+    return matches;
   }
 
   public environmentKey(usage: UsedFor): Computable<string> {

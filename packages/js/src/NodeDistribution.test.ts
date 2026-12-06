@@ -28,20 +28,23 @@ import {
   BuildCache,
   Computable,
   FileSet,
+  holdsNodes,
   HttpStatusError,
   IFetchRequest,
   IFile,
+  INamespaceMatch,
+  IncompleteRef,
   IntegrityError,
   LogFormatter,
   LogLevel,
   MemoryFile,
   Name,
+  Namespace,
   PackageFileSet,
   packToTarball,
   packToZip,
   parseName,
-  IncompleteRef,
-  TargetRef,
+  Reference,
   ResolvedNode,
   RunnableArgument,
   RunnableFileSet,
@@ -49,12 +52,18 @@ import {
   SymlinkFile,
   TARGET,
   TargetContext,
+  TargetRef,
   toArgv,
   VersionNotFoundError,
-  holdsNodes,
 } from "@fabr-build/core";
 
 import { NodeDistribution } from "./NodeDistribution";
+
+/** Look `name` up in `repo` as a reference written after the repository's name is: its entry, the rest of the name projected over it. */
+function lookUp(repo: Namespace, name: Name): Reference {
+  const [{ ref, rest, retainedPrefix }] = repo.getPrefixMatches(name) as INamespaceMatch[];
+  return rest.isEmpty() ? ref : ref.find(rest, retainedPrefix);
+}
 
 /** @return the command line `args` are run as ({@link toArgv}), as text. */
 function argvText(args: readonly RunnableArgument[], anchor?: string): string[] {
@@ -167,7 +176,7 @@ describe("NodeDistribution", () => {
 
   /** Resolve `written` (after `@node:`) in `dist` to the node it names. */
   function resolve(dist: NodeDistribution, written: string): Computable<ResolvedNode> {
-    return dist.resolvedTarget((dist.lookup(Name.fromLiteral(written)) as TargetRef).name);
+    return dist.resolvedTarget((lookUp(dist, Name.fromLiteral(written)) as TargetRef).name);
   }
 
   /** Fetch the files of the release `written` names. */
@@ -251,7 +260,7 @@ describe("NodeDistribution", () => {
     await publish(served, DIST, "24.15.0", ["linux-x64"]);
     await publish(served, UNOFFICIAL, "24.15.0", ["linux-x64-musl"]);
     const alone = new NodeDistribution(servingContext(served, cache, "x86_64-unknown-linux-musl", "build"), [SecureString.of(DIST)]);
-    const err = await rejection(alone.resolvedTarget((alone.lookup(Name.fromLiteral("24.15.0")) as TargetRef).name));
+    const err = await rejection(alone.resolvedTarget((lookUp(alone, Name.fromLiteral("24.15.0")) as TargetRef).name));
     expect(err.message).to.equal("Node.js 24.15.0 is not published for x86_64-unknown-linux-musl");
   });
 
@@ -271,23 +280,33 @@ describe("NodeDistribution", () => {
     expect((await rejection(resolve(distribution(served), "23"))).message).to.contain(
       "No Node.js release for arm64-apple-darwin24.0.0 satisfies '23'"
     );
+    /* A range with no lower bound selects no release. */
+    for (const floorless of ["*", "<24"]) {
+      expect((await rejection(resolve(distribution(served), floorless))).message).to.equal(
+        `'${floorless}' has no version lower bound, so it selects no Node.js release`
+      );
+    }
   });
 
-  it("lists the versions index.json lists, newest first", async () => {
+  it("lists the versions index.json lists, newest first, and takes none as children", async () => {
     const served = new Map<string, Buffer>([
       [`${DIST}/index.json`, Buffer.from(JSON.stringify([{ version: "v22.23.3" }, { version: "v24.22.1" }]))],
     ]);
-    const children = await toPromise(distribution(served).children());
-    expect([...children.keys()]).to.deep.equal(["24.22.1", "22.23.3"]);
+    expect(await toPromise(distribution(served).list())).to.deep.equal(["24.22.1", "22.23.3"]);
+    const refused = await toPromise(distribution(served).children()).then(
+      () => undefined,
+      (err: Error) => err.message
+    );
+    expect(refused).to.match(/names no release/);
   });
 
   it("reads a reference as a version of node and a projection into it, and refuses a marker", () => {
     const dist = distribution(new Map());
-    const ref = dist.lookup(Name.fromLiteral("24.22.1:bin/node")) as TargetRef;
+    const ref = lookUp(dist, Name.fromLiteral("24.22.1:bin/node")) as TargetRef;
     expect(ref.name).to.equal("24.22.1");
     expect(ref.projections.map(projection => projection.pattern.toUnmaskedString())).to.deep.equal(["bin/node"]);
-    expect(dist.lookup(Name.fromLiteral(""))).to.be.instanceOf(IncompleteRef);
-    expect(() => dist.lookup(parseName("24.22.1!"))).to.throw(/override marker means nothing/);
+    expect(lookUp(dist, Name.fromLiteral(""))).to.be.instanceOf(IncompleteRef);
+    expect(() => lookUp(dist, parseName("24.22.1!"))).to.throw(/override marker means nothing/);
   });
 
   it("runs the file a projection selects or the command it names, keeping the release's own symlinks out of the entries", async () => {

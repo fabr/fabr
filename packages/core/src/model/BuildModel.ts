@@ -18,7 +18,7 @@
  */
 
 import { IPropertyDecl, ITargetDecl, ITargetDefDecl } from "./AST";
-import { IPrefixMatch, IPropertyEntry, DeclaredNamespace } from "./DeclaredNamespace";
+import { IDeclaredMatch, IPropertyEntry, DeclaredNamespace } from "./DeclaredNamespace";
 import { BuildContext } from "../context/index";
 import { Constraints } from "./Constraints";
 import { ExecutionContext } from "./ExecutionContext";
@@ -97,7 +97,10 @@ export interface BuildModel {
   /** Look up the declaration a prefix of `name` names, as written in the file
    *  `file` names: the longest prefix declared, that file's private
    *  declaration of it before a public one. */
-  getPrefixMatch(name: Name, file?: string): IPrefixMatch | undefined;
+  getPrefixMatch(name: Name, file?: string): IDeclaredMatch | undefined;
+
+  /** Look up the namespace the project declares at `path` (its parts split at `:` and `/`). */
+  getDeclaredNamespace(path: string): DeclaredNamespace | undefined;
 
   /**
    * Look up the declared target a written reference names, by the prefix of

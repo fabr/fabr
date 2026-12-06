@@ -442,5 +442,5 @@ GitHub Actions steps.
 | `error:https://osv.example.com/v1/querybatch answered 404: …` | `ADVISORIES_URL` names something that isn't an OSV API server, or has a path on the end. | Set `ADVISORIES_URL` to the server's root URL, such as `https://api.osv.dev`. |
 | `error:getaddrinfo ENOTFOUND osv.example.com` | The advisory server can't be reached. | Check the URL and the network; behind a proxy, set `HTTPS_PROXY`. |
 | `error: 'app:**' selects files of 'app'` | Both commands take a target or package, not a selection of its files. | Name the target: `app`. |
-| `'app_*' is not a name the project declares` | A pattern or a path names files in the current directory, not targets. | Name each target, or a property listing them (`APPS = app_a app_b;`). |
+| `'app_*' matched nothing` or `'./app' names files, not a target or a package` | A pattern or a path names files in the current directory, not targets. | Name each target, or a property listing them (`APPS = app_a app_b;`). |
 | `Option '--format' is not valid for the 'sbom' command` | `fabr sbom` writes only CycloneDX JSON. | Leave `--format` out. |

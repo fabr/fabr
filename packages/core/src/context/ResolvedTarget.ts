@@ -293,6 +293,14 @@ function declaredVersion(declared: Builds | undefined): string | undefined {
   return declared === undefined || declared === "files" ? undefined : declared.version;
 }
 
+/** @return the configuration `context` is evaluated in as a key's text: each of its constraints as `key=value`, sorted. */
+export function getConfigurationKey(context: TargetContext): string {
+  return [...context.taskDescription().constraints]
+    .map(([key, value]) => `${key}=${value}`)
+    .sort()
+    .join(",");
+}
+
 /**
  * Make the content of the node of the target `context` names, in its
  * configuration: what `built` builds, told whether the target is read for its
@@ -308,10 +316,7 @@ function targetContent(
   let described: Computable<FileSet> | undefined;
   const constraints = context.taskDescription().constraints;
   /* One target under two configurations is two nodes. */
-  const configuration = [...constraints]
-    .map(([key, value]) => `${key}=${value}`)
-    .sort()
-    .join(",");
+  const configuration = getConfigurationKey(context);
   const plain = isFilesOperation(constraints.get(BUILD_OPERATION));
   const shown = shownConstraints(constraints)
     .map(([key, value]) => `${key}=${value}`)

@@ -30,6 +30,7 @@
 import {
   Computable,
   Credential,
+  DefaultRepository,
   DOC_OPERATION,
   EXPAND_TAG,
   expandOnce,
@@ -45,38 +46,32 @@ import {
   MemoryCache,
   MemoryFile,
   Name,
+  Namespace,
   onlyTo,
   packageCoordinateOf,
   PackageFileSet,
-  IncompleteRef,
   Property,
   PublishableFileSet,
   PublishAttachment,
   PublishMember,
   PublishStatus,
-  Reference,
-  Namespace,
   RepositoryImplementation,
   RepositoryPublishRef,
-  RepositoryReader,
-  ResolvableRef,
   RepositoryWriter,
   Requirement,
+  ResolvedNode,
   SecureString,
   sendRequest,
   shownUrl,
   SOURCES_OPERATION,
-  TargetContext,
-  urlJoin,
-  UsedFor,
-  urlRoot,
-  vendPackageRef,
-  versionChildren,
-  VersionNotFoundError,
-  ResolvedNode,
-  getTargetRef,
   SyntheticTarget,
+  TargetContext,
   TargetRef,
+  urlJoin,
+  urlRoot,
+  UsedFor,
+  versionNames,
+  VersionNotFoundError,
 } from "@fabr-build/core";
 import { MAVEN_FORMAT, mavenName, mavenVariantOf, parseMavenPublishCoordinate, splitMavenName } from "./MavenProtocol";
 import { javaPluginContext, MavenAuth } from "./MavenAuth";
@@ -242,7 +237,7 @@ function lowestSatisfying(versions: readonly MavenVersion[], constraint: MavenCo
 }
 
 /** A `maven_repository`: reads packages from, and publishes them to, the Maven repository at `url`. */
-export class MavenRepository implements Namespace, RepositoryReader<MavenVersion, MavenConstraint>, RepositoryWriter {
+export class MavenRepository extends DefaultRepository<MavenVersion, MavenConstraint> implements RepositoryWriter {
   public readonly format = MAVEN_FORMAT;
   private readonly versions = new MemoryCache<string, MavenVersion[] | undefined>();
   private readonly revalidatedVersions = new MemoryCache<string, MavenVersion[] | undefined>();
@@ -261,6 +256,7 @@ export class MavenRepository implements Namespace, RepositoryReader<MavenVersion
     credential: Credential,
     private readonly publishing: MavenPublishing
   ) {
+    super();
     this.credential = onlyTo(new URL(url.toUnmaskedString()).origin, credential);
     this.publishUrl = publishing.url;
     this.publishServer = publishing.serverId;
@@ -307,15 +303,9 @@ export class MavenRepository implements Namespace, RepositoryReader<MavenVersion
     return this.context.operation;
   }
 
-  /** Vend the reference `name` names; under `run`, a reference to the
-   * target of the version it names ({@link getTarget}). */
-  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
-    const vended = vendPackageRef(this, this.format, name);
-    return this.operation === "run"
-      ? getTargetRef(vended, identity =>
-          this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)))
-        )
-      : vended;
+  /** Get the target the version `identity` is under `run`: the synthetic `maven_package` {@link getTarget} states. */
+  protected versionTarget(identity: string): TargetRef {
+    return this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)));
   }
 
   /** Get the target the version `name` is: a `maven_package` with no
@@ -325,15 +315,15 @@ export class MavenRepository implements Namespace, RepositoryReader<MavenVersion
   }
 
   /** List a package's published versions. A group, or the whole repository, cannot be listed. */
-  public children(name: string): Computable<Map<string, Reference>> {
-    if (!name.includes("/")) {
+  public list(within: string): Computable<string[]> {
+    if (!within.includes("/")) {
       return Computable.reject(
         new FabrError(
-          `the repository at ${shownUrl(this.url)} cannot list ${name === "" ? "every package it holds" : `the packages in ${name}`}`
-        ).withHelp(`name a package to list its versions, as in '${this.name}:${name === "" ? "<group>" : name}:<artifact>'`)
+          `the repository at ${shownUrl(this.url)} cannot list ${within === "" ? "every package it holds" : `the packages in ${within}`}`
+        ).withHelp(`name a package to list its versions, as in '${this.name}:${within === "" ? "<group>" : within}:<artifact>'`)
       );
     }
-    return versionChildren(this, this.format, name, this.publishedVersions(name, true));
+    return versionNames(this.format, within, this.publishedVersions(within, true));
   }
 
   /**
@@ -341,7 +331,7 @@ export class MavenRepository implements Namespace, RepositoryReader<MavenVersion
    * the version exact, or with a variant, `<group>:<artifact>/<classifier>:<version>`
    * (see {@link parseMavenPublishCoordinate}).
    */
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef {
     return new MavenPublishRef(this, parseMavenPublishCoordinate(name));
   }
 
@@ -365,29 +355,28 @@ export class MavenRepository implements Namespace, RepositoryReader<MavenVersion
   }
 
   /**
-   * Package this destination's members (RepositoryWriter implementation): each
-   * its artifact and a POM generated from what its package requires, with
+   * Package a member of this destination (RepositoryWriter implementation): its
+   * artifact and a POM generated from what its package requires, with
    * checksums, and signatures where the repository signs, at their paths in
    * the repository. A dependency on a target of the project records the
    * coordinate the release publishes it at.
    */
   public package(
-    members: PublishMember[],
+    member: PublishMember,
     release: readonly RepositoryPublishRef[],
     targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
-  ): Computable<PublishableFileSet[]> {
+  ): Computable<PublishableFileSet> {
+    /* The packages the release publishes at this repository, each a member
+     * another may be uploaded after. */
     const coMembers = new Set(
-      members.filter(member => variantOf(member.destination) === undefined).map(member => member.destination.name)
+      release
+        .filter(coordinate => coordinate.source === this && variantOf(coordinate) === undefined)
+        .map(coordinate => coordinate.name)
     );
     return this.signer().then(sign =>
-      Computable.forAll(
-        members.map(member =>
-          variantOf(member.destination) === undefined
-            ? packageMavenMember(member, targets, coMembers, release, sign)
-            : packageClassifiedMember(member, release, sign)
-        ),
-        (...carriers: PublishableFileSet[]) => carriers
-      )
+      variantOf(member.destination) === undefined
+        ? packageMavenMember(member, targets, coMembers, release, sign)
+        : packageClassifiedMember(member, release, sign)
     );
   }
 

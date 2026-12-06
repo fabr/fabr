@@ -20,7 +20,17 @@
 import * as http from "node:http";
 import { AddressInfo } from "node:net";
 import { expect } from "chai";
-import { Computable, Name, NamespaceRef, parseName, IncompleteRef, SecureString, TargetContext, holdsNodes } from "@fabr-build/core";
+import {
+  Computable,
+  holdsNodes,
+  INamespaceMatch,
+  Name,
+  Namespace,
+  NamespaceRef,
+  parseName,
+  SecureString,
+  TargetContext,
+} from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { EcrSignIn, tokenRequest, toEcrToken } from "./Ecr";
 import { RequestSigner, requestUrl } from "./Signing";
@@ -34,8 +44,10 @@ const TYPES = new Map([
 
 /* A repository that answers a lookup with a reference written as it is asked for, standing in for the container plugin's. */
 const STUB_REGISTRY = {
-  lookup: (name: Name) => stubRef(name.toUnmaskedString()),
-  getRepositoryPublishRef: (name: Name) => stubRef(name.toUnmaskedString()),
+  getPrefixMatches: (name: Name) => [
+    { name: name.toUnmaskedString(), retainedPrefix: "", rest: Name.fromLiteral(""), ref: stubRef(name.toUnmaskedString()) },
+  ],
+  getPublishRef: (name: Name) => stubRef(name.toUnmaskedString()),
 };
 
 function stubRef(
@@ -45,14 +57,20 @@ function stubRef(
   return { name, repositoryName, withRepositoryName: (written: string) => stubRef(name, written) };
 }
 
-/** Look `name`, written after `separator`, up in the namespace `source`. */
-function refIn(source: unknown, name: Name, separator: ":" | "/"): Computable<unknown> {
-  return (source as NamespaceRef).lookup(name, separator);
+/** Get the namespace `path` names in `account`, one level at a time, each made as asking for it makes it. */
+function namespaceAt(account: AwsAccount, ...path: string[]): Computable<Namespace> {
+  return path.reduce(
+    (at, part) =>
+      at.then(namespace =>
+        Computable.resolve(namespace.getPrefixMatches(Name.fromLiteral(part))).then(([match]) => (match.ref as NamespaceRef).namespace)
+      ),
+    Computable.resolve<Namespace>(account)
+  );
 }
 
-/** Vend the reference `name`, written after `@aws:`, makes in `account`, as looking it up does. */
-function refOf(account: AwsAccount, name: string): Computable<unknown> {
-  return refIn(new NamespaceRef(account, "@aws"), parseName(name), ":");
+/** Get what `namespace` answers `name`, written after it, with. */
+function matchIn(namespace: Computable<Namespace>, name: string): Computable<INamespaceMatch> {
+  return namespace.then(found => Computable.resolve(found.getPrefixMatches(parseName(name))).then(([match]) => match));
 }
 
 describe("ECR's token request", () => {
@@ -160,8 +178,7 @@ describe("signing in to ECR", () => {
       region: "us-east-1",
       endpoint,
     });
-    await refOf(account, "ecr");
-    await refOf(account, "ecr:app:1");
+    await matchIn(namespaceAt(account, "ecr"), "app:1");
     expect(made).to.deep.equal([{ type: "oci_repository", name: "ecr", url: endpoint.toUnmaskedString() }]);
     expect(signed).to.have.lengthOf(0);
   });
@@ -186,7 +203,11 @@ describe("signing in to ECR", () => {
       region: "eu-west-2",
       accountId: "123456789012",
     });
-    await refOf(account, "ecr");
+    /* The registry is made once a name goes through it. */
+    await namespaceAt(account, "ecr");
+    await account.children("");
+    expect(made).to.deep.equal([]);
+    await matchIn(namespaceAt(account, "ecr"), "app:1");
     expect(made).to.deep.equal(["https://123456789012.dkr.ecr.eu-west-2.amazonaws.com"]);
     expect(signed).to.have.lengthOf(0);
   });
@@ -225,7 +246,7 @@ describe("an account's ECR registry", () => {
       credentials: "profile:default",
       region: "us-east-1",
     });
-    const err = await refOf(account, "ecr:app:1").then(
+    const err = await matchIn(namespaceAt(account, "ecr"), "app:1").then(
       () => undefined,
       e => e as Error
     );
@@ -251,10 +272,8 @@ describe("an account's ECR registry", () => {
       credentials: "profile:default",
       region: "eu-west-2",
     });
-    const registry = (await refOf(account, "111122223333:ecr")) as IncompleteRef;
-    await refOf(account, "111122223333:ecr:app:1");
+    await matchIn(namespaceAt(account, "111122223333", "ecr"), "app:1");
     expect(made).to.deep.equal([{ name: "111122223333:ecr", url: "https://111122223333.dkr.ecr.eu-west-2.amazonaws.com" }]);
-    expect(registry.toString()).to.equal("@aws:111122223333:ecr");
     const failureOf = (outcome: Computable<unknown>): Promise<string | undefined> =>
       Promise.resolve(
         outcome.then(
@@ -262,7 +281,7 @@ describe("an account's ECR registry", () => {
           e => (e as Error).message
         )
       );
-    expect(await failureOf(refOf(account, "111122223333:s3:bucket:key"))).to.equal("@aws:111122223333 has no service 's3'");
-    expect(await failureOf(refOf(account, "12345:x"))).to.equal("@aws has no service '12345'");
+    expect(await failureOf(namespaceAt(account, "111122223333", "s3"))).to.equal("@aws:111122223333 has no service 's3'");
+    expect(await failureOf(namespaceAt(account, "12345"))).to.equal("@aws has no service '12345'");
   });
 });

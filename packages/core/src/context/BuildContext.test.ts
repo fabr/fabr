@@ -34,13 +34,17 @@ import {
   RepositoryWriter,
   PublishAttachment,
 } from "../core/RepositoryWriter";
-import { Namespace, SourceRef } from "../core/Namespace";
+import { INamespaceMatch, isNamespace, matchAt, Namespace, SourceRef } from "../core/Namespace";
+import { DefaultNamespace } from "../core/DefaultNamespace";
+import { Reference } from "../core/Reference";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { dependencyName, isPackage, ownRequirements, PackageFileSet, ResolvedNode, UsedFor } from "../core/PackageFileSet";
 import { buildOperation, describeOperation, prepareOperation, resolvedName } from "../Fabr";
 import { materializeTargets, TargetRef, TargetSource } from "../core/TargetRef";
 import { PublishableFileSet } from "../core/PublishableFileSet";
-import sync, { SyncSource } from "../rules/BuildSync";
+import syncRepository from "../rules/SyncRepository";
+import { expandNamespaces, IExpanded } from "../Fabr";
+import { getResolvedRequirements } from "./ResolvedTarget";
 import files from "../rules/DefaultFilesRule";
 import { RunnableArgument, RunnableFileSet } from "../core/RunnableFileSet";
 import { HostLink } from "../core/SymlinkFile";
@@ -66,9 +70,10 @@ import {
 import type { SyntheticTarget } from "./TargetContext";
 import script from "../rules/RunScript";
 import { BuildContext, InternalBuildContext } from "./BuildContext";
-import { ResolvedRequirements } from "./Collection";
+import { ResolvedRequirements, unmaterialized } from "./Collection";
 import { isWords, mapEntryOrigin, PropertyMap, PropertyMapValue } from "./PropertyMap";
 import {
+  isContentOperation,
   BUILD_OPERATION,
   BUILD_OVERRIDE,
   Constraints,
@@ -87,7 +92,8 @@ import { instantiatePackage, publishesNothingFor, vendPackageRef, getTargetRef }
 import { dependenciesOn } from "../core/ResolvableRef";
 import { RepositoryReader } from "../core/RepositoryReader";
 import { IncompleteRef } from "../core/IncompleteRef";
-import { lookupMember, NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
+import { Flag } from "../core/Flag";
+import { NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
 import {
   CircularDependencyError,
   DependencyFailedError,
@@ -111,7 +117,8 @@ import { toPosix } from "../support/Paths";
 import { deleteTreeSync } from "../core/FSWrapper";
 
 /** The requirements of a repository whose type states none. */
-const NO_REQUIREMENTS = new ResolvedRequirements(new Map(), [], false);
+/* A repository's requirements where it states none, as its provider is given them. */
+const NO_REQUIREMENTS = unmaterialized({} as InternalBuildContext, new ResolvedRequirements(new Map(), [], false));
 
 chai.use(chaiAsPromised);
 
@@ -161,7 +168,6 @@ const internal = (config: BuildContext): InternalBuildContext => config as Inter
  * through `registerRule` and `registerRepositoryProvider`. */
 const testRules: RuleDefinition[] = [];
 /* Core's rules, with the type and guards STD.fabr declares them with. */
-const syncRule: RuleDefinition = { type: "sync", properties: { [BUILD_OPERATION]: "build" }, ...sync };
 const defaultFilesRule: RuleDefinition = { properties: { [BUILD_OPERATION]: FILES_OPERATION }, ...files };
 const scriptRunRule: RuleDefinition = { type: "script", properties: { [BUILD_OPERATION]: "run" }, ...script };
 const testRepos: RepositoryRegistration[] = [];
@@ -201,6 +207,13 @@ testRules.push(
     evaluateResolved: (_context, requirements) => requirements.materializeAll().then(() => EMPTY_FILESET),
   })
 );
+/* A value, as the `flag` rule's: a flag of the target's name. */
+testRules.push({
+  type: "test_flag",
+  properties: {},
+  value: true,
+  evaluate: context => Computable.resolve(new Flag(context.name, [])),
+});
 /* Yields a package under its own target name, so a reference to it delivers one
  * — the subject of a `-> name` package rename. */
 testRules.push({
@@ -569,6 +582,11 @@ const batchCalls: { repo: string; name: string }[] = [];
 abstract class TestTargets implements Namespace, TargetSource {
   private readonly nodes = new Map<string, Computable<ResolvedNode>>();
 
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
+    /* The reference vended consumes the whole name. */
+    return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+  }
+
   public lookup(name: Name): TargetRef | IncompleteRef {
     const ref = new TargetRef(this, name.toBaseString());
     const renameTo = name.getRenameTo()?.toUnmaskedString();
@@ -607,7 +625,7 @@ class TestRepo extends TestTargets {
     super();
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef {
     throw new Error(`test_repo is not a publish destination ('${name.toDisplayString()}')`);
   }
 
@@ -627,6 +645,23 @@ class TestRepo extends TestTargets {
 }
 registerRepositoryProvider("test_repo", context => Computable.resolve(new TestRepo(context.name)));
 
+/* Repository double named as an S3 bucket is: its first part a bucket, a namespace alone, the
+ * target holding `v3/model.bin` where more of the name follows. */
+class TestBucketRepo extends TestRepo {
+  public override getPrefixMatches(name: Name): INamespaceMatch[] {
+    const literal = name.getLiteralPrefix();
+    const end = literal.search(/[:/]/);
+    return end === -1
+      ? [matchAt(name, literal.length, new IncompleteRef(this, literal))]
+      : [matchAt(name, end, new TargetRef(this, literal.substring(0, end)))];
+  }
+
+  protected override answer(): Computable<FileSet> {
+    return Computable.resolve(new FileSet(new Map([["v3/model.bin", MemoryFile.from("model")]])));
+  }
+}
+registerRepositoryProvider("test_bucket_repo", context => Computable.resolve(new TestBucketRepo(context.name)));
+
 /* Repository double that answers every name with one secret file, `key`. */
 class TestSecretRepo extends TestRepo {
   protected override answer(name: string): Computable<FileSet> {
@@ -643,7 +678,7 @@ class TestDeferringRepo extends TestTargets {
     super();
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef {
     throw new Error(`test_deferring_repo is not a publish destination ('${name.toDisplayString()}')`);
   }
 
@@ -711,6 +746,11 @@ class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     private readonly context?: TargetContext
   ) {}
 
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
+    /* The reference vended consumes the whole name. */
+    return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+  }
+
   public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
     return this.asTarget(vendPackageRef(this, REGISTRY_FORMAT, name));
   }
@@ -729,7 +769,7 @@ class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     return { type: "test_version", name: `${this.name}:${name}`, properties: {} };
   }
 
-  public getRepositoryPublishRef(name: Name): never {
+  public getPublishRef(name: Name): never {
     throw new Error(`test_reader is not a publish destination ('${name.toDisplayString()}')`);
   }
 
@@ -826,6 +866,14 @@ class TestVersionedReader extends TestReader {
 registerRepositoryProvider("test_versioned_reader", context =>
   Computable.resolve(new TestVersionedReader(`${context.name}#${++readers}`, context.operation, context.name, context))
 );
+/** List each child of `expanded` by name, with the names of its files. */
+function childFiles(expanded: IExpanded): Array<[string, string[]]> {
+  return expanded.children.map(({ name, sources }) => [
+    name,
+    sources.flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort(),
+  ]);
+}
+
 /* A reader of one identity in every configuration, as npm's, named by its URL, is. */
 registerRepositoryProvider("test_url_reader", context =>
   Computable.resolve(new TestReader(`url:${context.name}`, context.operation, context.name, context))
@@ -835,20 +883,34 @@ registerRepositoryProvider("test_url_reader", context =>
  * its answer, and a bare scope with the namespace of it — a stand-in for
  * `fabr_home`. */
 class TestNamespaceRepo extends TestTargets {
+  constructor(private readonly operation: string = "build") {
+    super();
+  }
+
   public override lookup(name: Name): TargetRef | IncompleteRef {
     const literal = name.toUnmaskedString();
     return /^@[^/:]+$/.test(literal) ? new IncompleteRef(this, literal) : super.lookup(name);
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef {
     throw new Error(`not a publish destination: ${name.toDisplayString()}`);
   }
 
   protected answer(name: string): Computable<FileSet> {
     return Computable.resolve(new PackageFileSet(new Map([["from-fallback", MemoryFile.from("")]]), name, "1.0.0"));
   }
+
+  /** Get a scope's packages, `tool` and `other`, as `fabr_home` does: content, so none under an operation other than `build` and the files operations. */
+  public children(within: string): Computable<Map<string, Reference>> {
+    if (!isContentOperation(this.operation)) {
+      return Computable.resolve(new Map<string, Reference>());
+    }
+    return Computable.resolve(
+      new Map(["tool", "other"].map((child): [string, Reference] => [child, new TargetRef(this, `${within}/${child}`)]))
+    );
+  }
 }
-registerRepositoryProvider("test_ns_repo", () => Computable.resolve(new TestNamespaceRepo()));
+registerRepositoryProvider("test_ns_repo", context => Computable.resolve(new TestNamespaceRepo(context.operation)));
 
 /* Every member any destination has been asked to package, in call order — the
  * probe behind the "packages only what is named" test. */
@@ -863,7 +925,7 @@ const packagedTargets: Array<ReadonlyMap<string, readonly RepositoryPublishRef[]
  * member's content verbatim plus a `manifest.txt` naming its address — for
  * exercising the sync rules. */
 class TestPubRepo extends TestRepo implements RepositoryWriter {
-  public override getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public override getPublishRef(name: Name): RepositoryPublishRef {
     const written = name.toBaseString();
     if (written.endsWith("/")) {
       return new RepositoryPublishRef(this, { name: written });
@@ -873,20 +935,17 @@ class TestPubRepo extends TestRepo implements RepositoryWriter {
   }
 
   public package(
-    members: PublishMember[],
+    member: PublishMember,
     _release: readonly RepositoryPublishRef[],
     targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
-  ): Computable<PublishableFileSet[]> {
+  ): Computable<PublishableFileSet> {
     packagedTargets.push(targets);
-    packagedMembers.push(...members.map(member => member.destination.toString()));
-    packagedContent.push(...members.map(member => member.content));
+    packagedMembers.push(member.destination.toString());
+    packagedContent.push(member.content);
     return Computable.resolve(
-      members.map(
-        member =>
-          new PublishableFileSet(
-            FileSet.unionAll(member.content, new FileSet(new Map([["manifest.txt", MemoryFile.from(member.destination.toString())]]))),
-            member.destination
-          )
+      new PublishableFileSet(
+        FileSet.unionAll(member.content, new FileSet(new Map([["manifest.txt", MemoryFile.from(member.destination.toString())]]))),
+        member.destination
       )
     );
   }
@@ -929,12 +988,14 @@ registerRepositoryProvider("test_member", (context, url, credential) =>
   })
 );
 /* A namespace holding a repository of the type `memberType` as `m`, made as the namespace is made, and as `n` a namespace like this one. */
-class TestAccountRepo implements Namespace {
-  constructor(public readonly member: Computable<Namespace>) {}
+class TestAccountRepo extends DefaultNamespace {
+  constructor(public readonly member: Computable<Namespace>) {
+    super();
+  }
 
-  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return lookupMember(name, written, first =>
-      first === "n" ? Computable.resolve<Namespace>(new TestAccountRepo(this.member)) : this.member
+  protected lookup(first: string): Computable<NamespaceRef> {
+    return (first === "n" ? Computable.resolve<Namespace>(new TestAccountRepo(this.member)) : this.member).then(
+      made => new NamespaceRef(made, first)
     );
   }
 }
@@ -953,9 +1014,10 @@ const accountProvider =
     );
 registerRepositoryProvider("test_account", accountProvider("test_member"));
 registerRepositoryProvider("test_account_of_nothing", accountProvider("no_such_type"));
-/* The real sync rule, exercised against the double — with the generic files
- * rule, which is what serves a sync under `files` (it has none of its own). */
-testRules.push(syncRule, defaultFilesRule);
+/* The real sync repository type, exercised against the double — with the
+ * generic files rule, which serves every target under `files`. */
+testRepos.push({ type: "sync", ...syncRepository });
+testRules.push(defaultFilesRule);
 
 /* A rule gathering two properties and a global through ONE collection point:
  * all of their references must land in a single joint resolution batch */
@@ -2172,16 +2234,11 @@ describe("BuildContext", () => {
   const namesOf = (sources: unknown[]): string[] => sources.flatMap(source => [...(source as FileSet)].map(([name]) => name)).sort();
 
   it("Addresses a sync member's files by coordinate, identically under build and files", async () => {
-    /* The release is a namespace: a projection into it names a member's file by
-     * the ordinary written-name rule (alias separators as path separators), and
-     * means the same thing under either operation — `files` yields the build's
-     * own content, never a differently-shaped view of it, which is what lets one
-     * written reference mean one thing at the CLI and in a build script. */
+    /* The release is a namespace whose targets are its members: a projection
+     * after a member's coordinate names a file of its artifact, and means the
+     * same thing under either operation. */
     for (const operation of ["files", "build"]) {
       const config = releaseConfig(operation);
-      const slash = await config.materialize(writtenOnCommandLine("release/pub/alpha/1.0.0/manifest.txt"));
-      expect(namesOf(slash), operation).to.deep.equal(["release/pub/alpha/1.0.0/manifest.txt"]);
-      /* Colon form strips to the last alias boundary, as anywhere else. */
       const colon = await config.materialize(writtenOnCommandLine("release:pub:alpha:1.0.0:manifest.txt"));
       expect(namesOf(colon), operation).to.deep.equal(["manifest.txt"]);
       /* The vended ref's display form is the full written coordinate — the
@@ -2191,40 +2248,46 @@ describe("BuildContext", () => {
     }
   });
 
-  it("Addresses a member published to a directory by the directory, without its coordinate's trailing '/'", async () => {
+  it("Addresses a member published to a directory by the directory, and a path into it as a path in the release", async () => {
     const config = releaseConfig("build", RELEASE_INPUT.replace("pub:alpha:1.0.0 = c1;", "pub:site/ = c1;"));
-    const files = await config.materialize(writtenOnCommandLine("release/pub/site/manifest.txt"));
-    expect(namesOf(files)).to.deep.equal(["release/pub/site/manifest.txt"]);
-    const file = await (files[0] as FileSet).get("release/pub/site/manifest.txt");
+    expect(namesOf(await config.materialize(writtenOnCommandLine("release:pub:site")))).to.deep.equal(["f.txt", "manifest.txt"]);
+    /* A `/` keeps the levels written after the last `:`, as after a declared name. */
+    const files = await config.materialize(writtenOnCommandLine("release:pub:site/manifest.txt"));
+    expect(namesOf(files)).to.deep.equal(["site/manifest.txt"]);
+    const file = await (files[0] as FileSet).get("site/manifest.txt");
     expect(await file!.readString()).to.equal("pub:site/");
+    const missing = await Promise.resolve(config.materialize(writtenOnCommandLine("release:pub:site/absent.txt"))).then(
+      () => undefined,
+      (error: Error) => error
+    );
+    expect(String(missing)).to.include("Unable to resolve 'release:pub:site/absent.txt'");
   });
 
-  it("Yields the carrier itself for a member named in full, and its files for a glob", async () => {
+  it("Yields the carrier itself for a member named in full, and every member's files for the release", async () => {
     const config = releaseConfig("build");
     /* Naming a member outright yields the entity — still publishable, which is
-     * what lets `fabr sync release/pub/alpha/1.0.0` publish just that one. */
-    const member = await config.materialize(writtenOnCommandLine("release/pub/alpha/1.0.0"));
+     * what lets `fabr sync release:pub:alpha:1.0.0` publish just that one. */
+    const member = await config.materialize(writtenOnCommandLine("release:pub:alpha:1.0.0"));
     expect(member).to.have.length(1);
     expect(member[0]).to.be.instanceOf(PublishableFileSet);
     expect((member[0] as PublishableFileSet).destination.toString()).to.equal("pub:alpha:1.0.0");
     /* Its content is the wire artifact as the destination made it, root-relative. */
     expect(namesOf(member)).to.deep.equal(["f.txt", "manifest.txt"]);
 
-    /* A glob is a match over the namespace's files, not a name for an entry. */
-    const globbed = await config.materialize(writtenOnCommandLine("release/**/manifest.txt"));
-    expect(namesOf(globbed)).to.deep.equal(["release/pub/alpha/1.0.0/manifest.txt", "release/pub/beta/2.0.0/manifest.txt"]);
-
-    /* A bare `**` spans every member — what a name that stops AT the release
-     * asks for, and how the file verbs list one (they hold files, so a source
-     * that is not itself a FileSet is opened out this way rather than silently
-     * listing nothing). */
-    const all = await releaseConfig("build").materialize(writtenOnCommandLine("release"));
-    const everything = await (all[0] as SyncSource).find(parseName("**"));
-    expect([...everything].map(([name]) => name).sort()).to.deep.equal([
-      "pub/alpha/1.0.0/f.txt",
-      "pub/alpha/1.0.0/manifest.txt",
-      "pub/beta/2.0.0/f.txt",
-      "pub/beta/2.0.0/manifest.txt",
+    /* The release itself is a namespace, copied as its children: each
+     * member's files under its coordinate's levels. */
+    const files = releaseConfig("files");
+    const all = await files.materialize(writtenOnCommandLine("release"));
+    expect(all[0]).to.be.instanceOf(NamespaceRef);
+    expect(childFiles(await expandNamespaces(files, all))).to.deep.equal([
+      ["pub:alpha:1.0.0", ["f.txt", "manifest.txt"]],
+      ["pub:beta:2.0.0", ["f.txt", "manifest.txt"]],
+    ]);
+    /* Built, it is its declaration's node, whose build is every member packaged. */
+    const built = await config.materialize(writtenOnCommandLine("release"));
+    expect(built.map(carrier => (carrier as PublishableFileSet).destination.toString())).to.deep.equal([
+      "pub:alpha:1.0.0",
+      "pub:beta:2.0.0",
     ]);
   });
 
@@ -2304,10 +2367,8 @@ describe("BuildContext", () => {
       "}\n";
     const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
     expect(errors).to.deep.equal([]);
-    const [release] = await model
-      .getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution)
-      .materialize(writtenOnCommandLine("release"));
-    const carriers = await (release as SyncSource).members();
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const carriers = (await config.materialize(writtenOnCommandLine("release"))) as PublishableFileSet[];
     /* `test_file` has a rule for any operation, so `c1` is attached; `test_carrier`
      * has one for `build` only, so `lib` is not; a declared member at an
      * attachment's coordinate is that member. */
@@ -2328,7 +2389,7 @@ describe("BuildContext", () => {
 
   it("Tells the writer every target the release publishes, packaging one member or all", async () => {
     packagedTargets.length = 0;
-    await releaseConfig("build").materialize(writtenOnCommandLine("release/pub/alpha/1.0.0/manifest.txt"));
+    await releaseConfig("build").materialize(writtenOnCommandLine("release:pub:alpha:1.0.0:manifest.txt"));
     const [targets] = packagedTargets;
     expect([...targets].map(([name, coordinates]) => [name, coordinates.map(each => each.toString())])).to.deep.equal([
       ["c1", ["pub:alpha:1.0.0"]],
@@ -2338,17 +2399,15 @@ describe("BuildContext", () => {
 
   it("Refuses to publish a secret", async () => {
     const config = releaseConfig(
-      "build",
+      "files",
       "targetdef test_pub { }\ntargetdef test_secret_repo { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\ntest_secret_repo vault { }\nsync release { pub:alpha:1.0.0 = vault:ca; }\n"
     );
-    let err: unknown;
-    try {
-      const [release] = await config.materialize(writtenOnCommandLine("release"));
-      await (release as SyncSource).members();
-    } catch (e) {
-      err = e;
-    }
-    expect(String(err)).to.contain("'key' is a secret (vault:ca), so it cannot be published (sync member 'pub/alpha/1.0.0')");
+    const [release] = await config.materialize(writtenOnCommandLine("release"));
+    const [member] = await config.materializeChildren(release as NamespaceRef);
+    expect(member.sources).to.deep.equal([]);
+    expect(member.failures.map(String).join("\n")).to.contain(
+      "'key' is a secret (vault:ca), so it cannot be published (sync member 'pub:alpha:1.0.0')"
+    );
   });
 
   it("Packages only the members a reference names", async () => {
@@ -2357,29 +2416,184 @@ describe("BuildContext", () => {
      * `fetch` table has — the table is a pin, not a download list). */
     packagedMembers.length = 0;
     const config = releaseConfig("build");
-    await config.materialize(writtenOnCommandLine("release/pub/alpha/1.0.0/manifest.txt"));
+    await config.materialize(writtenOnCommandLine("release:pub:alpha:1.0.0:manifest.txt"));
     expect(packagedMembers).to.deep.equal(["pub:alpha:1.0.0"]);
 
-    /* And the whole release when the whole release is named. */
+    /* And the whole release when the whole release is built. */
     packagedMembers.length = 0;
-    const all = await releaseConfig("build").materialize(writtenOnCommandLine("release"));
-    const release = all[0] as SyncSource;
-    const everything = await release.members();
+    await releaseConfig("build").materialize(writtenOnCommandLine("release"));
     expect([...packagedMembers].sort()).to.deep.equal(["pub:alpha:1.0.0", "pub:beta:2.0.0"]);
-    /* Selecting every member IS naming them all: `members()` narrows nothing
-     * rather than being a second way in, so the two cannot drift apart. */
-    const globbed = await release.members(parseName("**"));
-    expect(globbed).to.deep.equal(everything);
   });
 
   it("Reports a name that no member answers against the declared members", async () => {
     const config = releaseConfig("files");
     try {
-      await config.materialize(writtenOnCommandLine("release/pub/gamma/3.0.0/manifest.txt"));
+      await config.materialize(writtenOnCommandLine("release:pub:gamma:3.0.0:manifest.txt"));
       expect.fail("expected an unknown-member failure");
     } catch (err) {
-      expect(toError(err).message).to.match(/release has no member matching 'pub\/gamma\/3\.0\.0\/manifest\.txt'/);
+      const messages: string[] = [];
+      for (let current: unknown = err; current instanceof Error; current = (current as { cause?: unknown }).cause) {
+        messages.push(current.message);
+      }
+      expect(messages.join("\n")).to.match(/release has no member matching 'pub:gamma:3\.0\.0:manifest\.txt'/);
     }
+  });
+
+  it("Matches a member by whole coordinate levels, the longest declared first", async () => {
+    const config = releaseConfig("build", RELEASE_INPUT.replace("pub:beta:2.0.0 = c2;", "pub:alpha-x:1.0.0 = c2;"));
+    const [file] = await config.materialize(writtenOnCommandLine("release:pub:alpha:1.0.0:manifest.txt"));
+    expect(await (await (file as FileSet).get("manifest.txt"))!.readString()).to.equal("pub:alpha:1.0.0");
+  });
+
+  it("Refuses a file and a directory published at one path", async () => {
+    const config = releaseConfig("build", RELEASE_INPUT.replace("pub:beta:2.0.0 = c2;", "pub:alpha:1.0.0/ = c2;"));
+    const messages: string[] = [];
+    await Promise.resolve(config.materialize(writtenOnCommandLine("release"))).catch((err: unknown) => {
+      for (let current: unknown = err; current instanceof Error; current = (current as { cause?: unknown }).cause) {
+        messages.push(current.message);
+      }
+    });
+    expect(messages.join("\n")).to.contain("is already published by this sync");
+  });
+
+  it("Builds a release named with a requirement in the configuration it requires", async () => {
+    const config = releaseConfig("build", "default MODE = plain;\n" + RELEASE_INPUT.replace("content = one;", "content = ${MODE};"));
+    const carriers = (await config.materialize(writtenOnCommandLine("release<MODE=fancy>"))) as PublishableFileSet[];
+    const alpha = carriers.find(each => each.destination.toString() === "pub:alpha:1.0.0")!;
+    expect(await (await alpha.get("f.txt"))!.readString()).to.equal("fancy");
+  });
+
+  it("Builds a release a pattern matches, as it builds one named", async () => {
+    const config = releaseConfig(
+      "build",
+      RELEASE_INPUT.replace("sync release", "sync pkgs/release") +
+        "REL = pkgs/release;\nRELS = pkgs:*;\nR2 = REL;\nP = pkgs;\nRSUB = ${P}/release;\n"
+    );
+    /* Whatever way it is named: a pattern after `/` or `:`, or a global holding it, nested or substituted. */
+    for (const name of ["pkgs/*", "pkgs/re*", "pkgs:*", "pkgs:re*", "REL", "RELS", "R2", "RSUB", "REL<MODE=x>"]) {
+      const carriers = (await config.materialize(writtenOnCommandLine(name))) as PublishableFileSet[];
+      expect(carriers.map(carrier => carrier.destination.toString()).sort(), name).to.deep.equal([
+        "pub:alpha:1.0.0",
+        "pub:beta:2.0.0",
+      ]);
+      /* Resolved, it is its node, whatever way it is named. */
+      expect([...(await config.resolve(writtenOnCommandLine(name))).entries.keys()], name).to.have.lengthOf(1);
+    }
+    /* A name written after a global holding it reaches a member, as after the release's own name. */
+    for (const name of ["pkgs/release:pub:alpha:1.0.0", "REL:pub:alpha:1.0.0", "R2:pub:alpha:1.0.0"]) {
+      const [member] = (await config.materialize(writtenOnCommandLine(name))) as PublishableFileSet[];
+      expect(member.destination.toString(), name).to.equal("pub:alpha:1.0.0");
+    }
+    /* And a global a constraint gives (`-DGIVEN=pkgs/release`, overriding its declaration), whole or before a member. */
+    const errors: string[] = [];
+    const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+    const given = toBuildModel(
+      [
+        parseBuildString(
+          EMPTY_FILESET,
+          "TEST.fabr",
+          RELEASE_INPUT.replace("sync release", "sync pkgs/release") + "GIVEN = c1;\n",
+          logger
+        ),
+      ],
+      logger,
+      testContributions
+    ).getConfig(Constraints.of({ [BUILD_OPERATION]: "build", GIVEN: "pkgs/release" }), execution);
+    const whole = (await given.materialize(writtenOnCommandLine("GIVEN"))) as PublishableFileSet[];
+    expect(whole.map(carrier => carrier.destination.toString()).sort()).to.deep.equal(["pub:alpha:1.0.0", "pub:beta:2.0.0"]);
+    const [member] = (await given.materialize(writtenOnCommandLine("GIVEN:pub:alpha:1.0.0"))) as PublishableFileSet[];
+    expect(member.destination.toString()).to.equal("pub:alpha:1.0.0");
+  });
+
+  it("Builds an empty release as nothing", async () => {
+    const config = releaseConfig("build", "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\nsync empty { }\n");
+    expect(await config.materialize(writtenOnCommandLine("empty"))).to.deep.equal([]);
+  });
+
+  it("Reports a member that fails beside the members that build", async () => {
+    const config = releaseConfig(
+      "files",
+      RELEASE_INPUT.replace("test_file c2 { content = two; }\n", "targetdef test_fail { }\ntest_fail c2 { }\n")
+    );
+    const [release] = await config.materialize(writtenOnCommandLine("release"));
+    const expanded = await expandNamespaces(config, [release]);
+    expect(
+      expanded.children.flatMap(child => child.sources).map(source => (source as PublishableFileSet).destination.toString())
+    ).to.deep.equal(["pub:alpha:1.0.0"]);
+    expect(expanded.failures.map(String).join("\n")).to.contain("dependency 'c2' failed");
+  });
+
+  it("Has no member a test applies to, and packages none to find that out", async () => {
+    packagedMembers.length = 0;
+    const config = releaseConfig("test");
+    const [release] = await config.materialize(writtenOnCommandLine("release"));
+    expect(await config.materializeChildren(release as NamespaceRef)).to.deep.equal([]);
+    expect(packagedMembers).to.deep.equal([]);
+  });
+  it("Resolves a release, as a target is, to its node, which holds what it publishes", async () => {
+    const resolved = await releaseConfig("build").resolve(writtenOnCommandLine("release"));
+    const [node] = resolved.denoted;
+    expect(node).to.be.instanceOf(ResolvedNode);
+    expect([...getResolvedRequirements(node as ResolvedNode).entries.keys()].sort()).to.deep.equal([
+      "pub:alpha:1.0.0",
+      "pub:beta:2.0.0",
+    ]);
+  });
+
+  it("Matches a pattern across the members, naming results as a projection is named", async () => {
+    const config = releaseConfig("files");
+    /* Colon form: the result is named after the last `:`. */
+    expect(namesOf(await config.materialize(writtenOnCommandLine("release:pub:*:*:manifest.txt")))).to.deep.equal([
+      "manifest.txt",
+      "manifest.txt",
+    ]);
+    /* Slash form keeps the path, each member's levels among it. */
+    expect(namesOf(await config.materialize(writtenOnCommandLine("release/**/manifest.txt")))).to.deep.equal([
+      "release/pub/alpha/1.0.0/manifest.txt",
+      "release/pub/beta/2.0.0/manifest.txt",
+    ]);
+    /* A pattern reaching no member selects nothing. */
+    expect(namesOf(await config.materialize(writtenOnCommandLine("release:pub:gamma:*:manifest.txt")))).to.deep.equal([]);
+  });
+
+  it("Reads a pattern glued to a member's coordinate as a pattern across the members", async () => {
+    const config = releaseConfig("files");
+    /* `1.0.0*` matches the member `pub:alpha:1.0.0` whole, as a glob would. */
+    expect(namesOf(await config.materialize(writtenOnCommandLine("release:pub:alpha:1.0.0*")))).to.deep.equal([
+      "f.txt",
+      "manifest.txt",
+    ]);
+  });
+
+  it("Matches a pattern across the members as one tree of their files, `**` crossing into them", async () => {
+    const config = releaseConfig("files");
+    const names = async (name: string): Promise<string[]> => namesOf(await config.materialize(writtenOnCommandLine(name))).sort();
+    expect(await names("release:**/manifest.txt")).to.deep.equal(["pub/alpha/1.0.0/manifest.txt", "pub/beta/2.0.0/manifest.txt"]);
+    expect(await names("release:**/1.0.0/manifest.txt")).to.deep.equal(["pub/alpha/1.0.0/manifest.txt"]);
+    /* `**` descends into every member it reaches, never taking one whole. */
+    const everyFile = ["pub/alpha/1.0.0/f.txt", "pub/alpha/1.0.0/manifest.txt", "pub/beta/2.0.0/f.txt", "pub/beta/2.0.0/manifest.txt"];
+    expect(await names("release:**")).to.deep.equal(everyFile);
+    expect(await names("release:**/*")).to.deep.equal(everyFile);
+    expect(await names("release:**/1.0.0")).to.deep.equal([]);
+    /* Without `**`, a pattern matching a member whole is the member; one reaching into it selects its files. */
+    expect(await names("release:pub:*:*")).to.deep.equal(["f.txt", "f.txt", "manifest.txt", "manifest.txt"]);
+    /* Each such member is an element, written as its coordinate. */
+    const elements = await config.materializeElements(writtenOnCommandLine("release:pub:*:*"));
+    expect(elements.map(element => [element.written.toUnmaskedString(), namesOf(element.sources)])).to.deep.equal([
+      ["release:pub:alpha:1.0.0", ["f.txt", "manifest.txt"]],
+      ["release:pub:beta:2.0.0", ["f.txt", "manifest.txt"]],
+    ]);
+    expect(await names("release:pub/*/*/*")).to.deep.equal(everyFile);
+    /* After a `/`, the levels written since the last `:` are kept. */
+    expect(await names("release/pub/*/2.0.0/f.txt")).to.deep.equal(["release/pub/beta/2.0.0/f.txt"]);
+  });
+
+  it("Gives a member's node what the member is made of, for a walk of a name reading it", async () => {
+    const config = releaseConfig("files");
+    const [release] = await config.materialize(writtenOnCommandLine("release"));
+    const member = (await (release as NamespaceRef).children()).get("pub:alpha:1.0.0") as TargetRef;
+    const node = await member.resolveTarget();
+    expect([...getResolvedRequirements(node).entries.keys()]).to.deep.equal(["pub:alpha:1.0.0"]);
   });
 
   it("Defers a multi-source same-name collision to the consumer that unions", async () => {
@@ -4127,57 +4341,54 @@ describe("unresolved-name diagnostics", () => {
     }
   });
 
-  it("refuses to build a reference that selects files of a target", async () => {
-    const input = "targetdef test_file { content = STRING; }\ntest_file mytarget { content = x; }\n";
-    const model = modelOf(input);
-    const context = model.getConfig(Constraints.of({}), execution);
-    const failure = await Promise.resolve(buildOperation(context, [writtenOnCommandLine("mytarget:build/x.js")])).then(
-      () => undefined,
-      (err: FabrError) => err
-    );
-    expect(failure?.message).to.equal("'mytarget:build/x.js' selects files of 'mytarget'");
-    expect(failure?.help.join("\n")).to.contain("name it without the selection: 'mytarget'");
-  });
-
-  it("builds a name the project declares, whatever it resolves to, and nothing else", async () => {
+  it("builds what a name names, as a requirement on it would", async () => {
     const input =
       "targetdef test_file { content = STRING; }\ntest_file mytarget { content = x; }\n" +
-      "ALL = mytarget;\nMIXED = mytarget mytarget:nothing/*.zzz;\n";
-    const model = modelOf(input);
-    const context = model.getConfig(Constraints.of({}), execution);
-    const refused = (name: string): Promise<string | undefined> =>
+      "test_file tools/a { content = x; }\ntest_file tools/sub/b { content = y; }\n" +
+      "ALL = mytarget;\nMIXED = mytarget mytarget:nothing/*.zzz;\nN = tools;\ntargetdef test_flag { }\ntest_flag myflag { }\nFL = mytarget myflag;\n";
+    const context = modelOf(input).getConfig(Constraints.of({}), execution);
+    const built = (name: string): Promise<string[] | string> =>
       Promise.resolve(buildOperation(context, [writtenOnCommandLine(name)])).then(
+        ([sources]) => sources.flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort(),
+        (err: FabrError) => err.message
+      );
+    for (const name of ["mytarget", "ALL", "N/a", "tools/*", "FL"]) {
+      expect(await built(name), name).to.deep.equal(["f.txt"]);
+    }
+    /* A namespace is built by naming what is in it; one a pattern matches is left out. */
+    expect(await built("N/sub")).to.contain("names a namespace");
+    expect(await built("N/sub/*")).to.deep.equal(["f.txt"]);
+    expect(await built("tools/su*")).to.equal("'tools/su*' matched nothing");
+    /* Files, a selection of a target's files among them, are refused before anything is built. */
+    expect(await built("mytarget:*")).to.equal("'mytarget:*' selects files of 'mytarget'");
+    expect(await built("MIXED")).to.equal("'MIXED' selects files of 'mytarget'");
+    /* A flag is left out, and a name naming nothing else is refused. */
+    expect(await built("myflag")).to.equal("'myflag' names only flags, which are not built");
+    expect(await built("tools/zz*")).to.equal("'tools/zz*' matched nothing");
+    expect(await built("zz*")).to.equal("'zz*' matched nothing");
+  });
+
+  it("resolves a name naming whole targets or packages for a command reading what it requires", async () => {
+    const input =
+      "targetdef test_file { content = STRING; }\ntest_file mytarget { content = x; }\n" +
+      "targetdef test_repo { }\ntest_repo @repo { }\nALL = mytarget;\ntest_file ns/a { content = x; }\ntest_file ns/b { content = y; }\n" +
+      "test_file deep/in/c { content = z; }\n";
+    const context = modelOf(input).getConfig(Constraints.of({}), execution);
+    /* What a namespace holds is named by a pattern over it. */
+    const { resolved } = await resolvedName(context, writtenOnCommandLine("ns/*"), "ns/*");
+    expect(resolved.denoted.map(node => (node as ResolvedNode).packageName).sort()).to.deep.equal(["ns/a", "ns/b"]);
+    const refused = (name: string): Promise<string | undefined> =>
+      Promise.resolve(resolvedName(context, writtenOnCommandLine(name), name)).then(
         () => undefined,
         (err: FabrError) => err.message
       );
-    /* A target, and a global: one naming a target, one naming files too. */
     expect(await refused("mytarget")).to.equal(undefined);
     expect(await refused("ALL")).to.equal(undefined);
-    expect(await refused("MIXED")).to.equal(undefined);
-    /* A pattern is no declared name, so a mistyped one does not pass. */
-    expect(await refused("nothing/*.zzz")).to.equal("'nothing/*.zzz' is not a name the project declares");
-  });
-
-  it("resolves a name the project declares, or a name within one, for a command reading what it requires", async () => {
-    const input =
-      "targetdef test_file { content = STRING; }\ntest_file mytarget { content = x; }\n" +
-      "targetdef test_repo { }\ntest_repo @repo { }\nALL = mytarget;\n";
-    const model = modelOf(input);
-    const context = model.getConfig(Constraints.of({}), execution);
-    const declared = (name: string, prefix: boolean): Promise<boolean> =>
-      Promise.resolve(context.isDeclared(writtenOnCommandLine(name), prefix));
-    expect(await declared("mytarget", true)).to.equal(true);
-    expect(await declared("ALL", true)).to.equal(true);
-    expect(await declared("@repo:pkg:1.0.0", true)).to.equal(true);
-    expect(await declared("@repo:pkg:1.0.0", false)).to.equal(false);
-    expect(await declared("mytarget:x", true)).to.equal(true);
-    expect(await declared("my*", true)).to.equal(false);
-    expect(await declared("./src", true)).to.equal(false);
-    const refused = await Promise.resolve(resolvedName(context, writtenOnCommandLine("nothing/*.zzz"), "nothing/*.zzz")).then(
-      () => undefined,
-      (err: FabrError) => err.message
-    );
-    expect(refused).to.equal("'nothing/*.zzz' is not a name the project declares");
+    expect(await refused("ns")).to.contain("names a namespace");
+    expect(await refused("deep/*")).to.equal("'deep/*' matched nothing");
+    expect(await refused("mytarget:x")).to.equal("'mytarget:x' selects files of 'mytarget'");
+    /* A pattern at the top is a path, naming files. */
+    expect(await refused("my*")).to.equal("'my*' matched nothing");
   });
 });
 
@@ -4485,7 +4696,8 @@ describe("an incomplete reference", () => {
 });
 
 describe("a namespace's fallback property", () => {
-  const preamble = "targetdef test_ns_repo { }\ntargetdef test_package { }\ntest_ns_repo @root { }\n";
+  const preamble =
+    "targetdef test_ns_repo { }\ntargetdef test_package { }\ntargetdef test_carrier { deps = PACKAGES; }\ntest_ns_repo @root { }\n";
 
   function load(source: string): { model: ReturnType<typeof toBuildModel>; errors: string[] } {
     const errors: string[] = [];
@@ -4528,12 +4740,244 @@ describe("a namespace's fallback property", () => {
     expect(await answer(model, "@ns/other")).to.deep.equal({ name: "@ns/other", fallback: true });
   });
 
-  it("materializes the namespace's own name as its value, a namespace of a repository, which content refuses", async () => {
+  it("materializes the namespace's own name as the namespace, which content refuses", async () => {
     const { model } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\n");
     const sources = await Promise.resolve(model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@ns")));
     expect(sources).to.have.lengthOf(1);
-    expect(sources[0]).to.be.instanceOf(IncompleteRef);
-    expect(() => refuseNamespaces(sources)).to.throw("'@root:@ns' is not a complete reference, so it names no package or files");
+    expect(sources[0]).to.be.instanceOf(NamespaceRef);
+    expect(() => refuseNamespaces(sources)).to.throw("'@ns' names a namespace, not a package or files");
+  });
+
+  it("matches a pattern after it across what it declares and what its fallback holds", async () => {
+    const { model, errors } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\n");
+    expect(errors).to.deep.equal([]);
+    for (const written of ["@ns/*", "@ns:*"]) {
+      const sources = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine(written));
+      expect(
+        await Promise.all(
+          sources.map(async source => [
+            (source as PackageFileSet).packageName,
+            (await (source as FileSet).get("from-fallback")) !== undefined,
+          ])
+        ),
+        written
+      ).to.deep.equal([
+        ["@ns/tool", false],
+        ["@ns/other", true],
+      ]);
+    }
+  });
+
+  /** List the children of `@ns` under `operation`, each with whether the fallback's repository answers it. */
+  async function childrenOf(model: ReturnType<typeof toBuildModel>, operation: string): Promise<Array<[string, boolean]>> {
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: operation }), execution);
+    const [ns] = await config.materialize(writtenOnCommandLine("@ns"));
+    const children = await (ns as NamespaceRef).children();
+    return [...children].map(([name, ref]) => [name, isNamespace((ref as TargetRef).source)]);
+  }
+
+  it("lists the targets it declares, then what its fallback holds that it does not declare", async () => {
+    const { model, errors } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\ntest_carrier @ns/lib { }\n");
+    expect(errors).to.deep.equal([]);
+    expect(await childrenOf(model, "build")).to.deep.equal([
+      ["tool", false],
+      ["lib", false],
+      ["other", true],
+    ]);
+  });
+
+  it("is materialized as the children the configuration's operation applies to", async () => {
+    const { model } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\ntest_carrier @ns/lib { }\n");
+    /* Under `test`, `lib`'s type has no rule for it, and the fallback's packages are content: neither is a child. */
+    expect((await childrenOf(model, "test")).map(([name]) => name)).to.deep.equal(["tool"]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "test" }), execution);
+    const [ns] = await config.materialize(writtenOnCommandLine("@ns"));
+    expect((await config.materializeChildren(ns as NamespaceRef)).map(child => child.name)).to.deep.equal(["tool"]);
+  });
+
+  it("has as its children the names that resolve under each operation", async () => {
+    const { model } = load(
+      "default @ns = @root:@ns;\ntest_package @ns/tool { }\ntest_carrier @ns/lib { }\ntest_ns_repo @ns/repo { }\n"
+    );
+    const expected = new Map([
+      ["build", ["tool", "lib", "repo", "other"]],
+      ["files", ["tool", "lib", "repo", "other"]],
+      /* `lib`'s type has no rule for `test`, and the fallback's packages are content. */
+      ["test", ["tool", "repo"]],
+    ]);
+    for (const [operation, names] of expected) {
+      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: operation }), execution);
+      const [ns] = await config.materialize(writtenOnCommandLine("@ns"));
+      const children = await (ns as NamespaceRef).children();
+      expect([...children.keys()], operation).to.deep.equal(names);
+      /* Each target among them is what its name resolves to in that configuration; a repository with nothing to build is a namespace. */
+      for (const key of names.filter(name => name !== "other" && name !== "repo")) {
+        await config.resolve(writtenOnCommandLine(`@ns/${key}`));
+      }
+    }
+  });
+
+  it("has a repository declared in it as a namespace among its children", async () => {
+    const { model } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\ntest_ns_repo @ns/repo { }\n");
+    const [ns] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@ns"));
+    const children = await (ns as NamespaceRef).children();
+    expect(children.get("repo")?.namesNamespace()).to.equal(true);
+    expect(children.get("tool")?.namesNamespace()).to.equal(false);
+  });
+
+  it("takes, under the files operation, a namespace it holds as that namespace's children, named under it", async () => {
+    const { model } = load("test_package @ns/tool { }\ntest_package @ns/deep/inner { }\n");
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "files" }), execution);
+    const [ns] = await config.materialize(writtenOnCommandLine("@ns"));
+    const children = await config.materializeChildren(ns as NamespaceRef);
+    expect(children.map(child => child.name).sort()).to.deep.equal(["deep/inner", "tool"]);
+  });
+
+  it("takes each element a name names as if it were written alone, and builds only the targets among them", async () => {
+    const { model } = load(
+      "test_package @ns/tool { }\ntest_package @ns/deep/inner { }\nNS = @ns/*;\nONE = @ns/tool;\nSEL = @ns/tool:index.js;\nD = @ns;\nPAT = ${D}/*;\nSUB = ${D}/tool:index.js;\nG2 = NS;\n"
+    );
+    const config = (operation: string): BuildContext => model.getConfig(Constraints.of({ [BUILD_OPERATION]: operation }), execution);
+    const written = async (name: string): Promise<string[][]> =>
+      (await config("files").materializeElements(writtenOnCommandLine(name))).map(({ written: text, sources }) => [
+        text.toUnmaskedString(),
+        ...sources.map(source => (source instanceof NamespaceRef ? `namespace ${source.name}` : "files")),
+      ]);
+    const elements = [
+      ["@ns/tool", "files"],
+      ["@ns/deep", "namespace @ns/deep"],
+    ];
+    expect(await written("@ns/*")).to.deep.equal(elements);
+    /* A global stands for its values, as in a property. */
+    expect(await written("NS")).to.deep.equal(elements);
+    expect(await written("G2")).to.deep.equal(elements);
+    expect(await written("PAT")).to.deep.equal(elements);
+    /* A value is written as it is once substituted. */
+    expect(await written("SUB")).to.deep.equal([["@ns/tool:index.js", "files"]]);
+    expect(await written("ONE")).to.deep.equal([["@ns/tool", "files"]]);
+    expect(await written("SEL")).to.deep.equal([["@ns/tool:index.js", "files"]]);
+    /* A rename over a pattern renames each match as it renames its path. */
+    const renamed = await config("build").materialize(writtenOnCommandLine("@ns/* -> z/*"));
+    expect(renamed.map(source => (source as PackageFileSet).packageName)).to.deep.equal(["z/tool"]);
+    const built = await config("build").materialize(writtenOnCommandLine("@ns/*"));
+    expect(built.flatMap(source => [...(source as FileSet)].map(([file]) => file))).to.deep.equal(["index.js"]);
+  });
+
+  it("matches a pattern across its children, and leaves a name it does not declare to the path", async () => {
+    const { model } = load("test_package @ns/tool { }\ntest_package @ns/other { }\n");
+    const config = model.getConfig(Constraints.of({}), execution);
+    const names = async (name: string): Promise<string[]> =>
+      (await config.materialize(writtenOnCommandLine(name))).flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort();
+    expect(await names("@ns:*")).to.deep.equal(["index.js", "index.js"]);
+    expect(await names("@ns/t*/index.js")).to.deep.equal(["@ns/tool/index.js"]);
+    /* Not a name it declares, nor a pattern: a path, which here names nothing. */
+    const missing = await Promise.resolve(config.materialize(writtenOnCommandLine("@ns/readme.txt"))).then(
+      () => undefined,
+      (err: unknown) => String(err)
+    );
+    expect(missing).to.not.contain("names a namespace");
+  });
+
+  it("resolves only the children a pattern reaches, so a target may read its siblings by a pattern", async () => {
+    const { model, errors } = load(
+      "MODE = m;\ntest_package @ns/a1 { }\ntest_package @ns/a2 { }\ntest_carrier @ns/c { deps = @ns/a*; }\n"
+    );
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const [built] = await config.materialize(writtenOnCommandLine("@ns/c"));
+    expect((built as PackageFileSet).packages.map(pkg => pkg.packageName).sort()).to.deep.equal(["@ns/a1", "@ns/a2"]);
+  });
+
+  it("matches a `**` across nested namespaces, each laid out under its path", async () => {
+    const { model, errors } = load("test_package @ns/a { }\ntest_package @ns/sub/a { }\n");
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const names = async (name: string): Promise<string[]> =>
+      (await config.materialize(writtenOnCommandLine(name))).flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort();
+    expect(await names("@ns:**")).to.deep.equal(["a/index.js", "sub/a/index.js"]);
+    expect(await names("@ns:sub/*")).to.deep.equal(["index.js"]);
+    /* A pattern matching one file names it as the literal does. */
+    expect(await names("@ns:sub/a:index.*")).to.deep.equal(await names("@ns:sub/a:index.js"));
+    /* Without `**`, a namespace a pattern matches whole is an element, which building leaves out. */
+    expect(await names("@ns:*")).to.deep.equal(["index.js"]);
+    /* A `?` ending a name that names nothing is part of the pattern. */
+    expect(await names("@ns:?")).to.deep.equal(["index.js"]);
+  });
+
+  it("refuses two entries of nested namespaces a pattern renames to one name", async () => {
+    const { model, errors } = load("test_package @ns/s1/a { }\ntest_package @ns/s2/a { }\n");
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const err = await Promise.resolve(config.materialize(writtenOnCommandLine("@ns:*/a -> x"))).then(
+      () => undefined,
+      (e: unknown) => String(e)
+    );
+    expect(err).to.contain("s1/a").and.to.contain("s2/a");
+  });
+
+  it("judges a name that reaches several namespaces over all of them", async () => {
+    const { model, errors } = load("test_package @a/x { }\ntest_package @b/y { }\nBOTH = @a @b;\n");
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const names = (name: string): Promise<string[] | string> =>
+      Promise.resolve(config.materialize(writtenOnCommandLine(name))).then(
+        sources => sources.flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort(),
+        (err: Error) => err.message
+      );
+    expect(await names("BOTH/y")).to.deep.equal(["index.js"]);
+    expect(await names("BOTH/z")).to.contain("declares nothing named 'z'");
+  });
+
+  it("names what a namespace answers after a '/' by the path as written, an alias's included", async () => {
+    const { model, errors } = load("test_package @ns/a { }\ntest_package @ns/b { }\nN = @ns;\n");
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const names = async (name: string): Promise<string[]> =>
+      (await config.materialize(writtenOnCommandLine(name))).flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort();
+    expect(await names("N/a/index.js")).to.deep.equal(["N/a/index.js"]);
+    expect(await names("N/**")).to.deep.equal(["N/a/index.js", "N/b/index.js"]);
+    expect(await names("N:a/index.js")).to.deep.equal(["a/index.js"]);
+  });
+
+  it("names what an alias of a name a repository completes answers by the path as written", async () => {
+    const { model, errors } = load("targetdef test_bucket_repo { }\ntest_bucket_repo @b { }\nB = @b:acme;\n");
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const names = async (name: string): Promise<string[]> =>
+      (await config.materialize(writtenOnCommandLine(name))).flatMap(source => [...(source as FileSet)].map(([file]) => file)).sort();
+    expect(await names("B/v3/model.bin")).to.deep.equal(["B/v3/model.bin"]);
+    expect(await names("B:v3/model.bin")).to.deep.equal(["v3/model.bin"]);
+    expect(await names("@b:acme/v3/model.bin")).to.deep.equal(["acme/v3/model.bin"]);
+  });
+
+  it("looks up only the entries of a nested namespace that a pattern reaches", async () => {
+    const { model, errors } = load("MODE = m;\ntest_package @ns/sub/x { }\ntest_carrier @ns/sub/y { deps = @ns/*/x*; }\n");
+    expect(errors).to.deep.equal([]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const [built] = await config.materialize(writtenOnCommandLine("@ns/sub/y"));
+    expect((built as PackageFileSet).packages.map(pkg => pkg.packageName)).to.deep.equal(["@ns/sub/x"]);
+  });
+
+  it("answers a property of its name whose value is no namespace with that value", async () => {
+    const { model, errors } = load("test_package @ns/tool { }\n@ns = @ns/tool;\n");
+    expect(errors).to.deep.equal([]);
+    expect(await answer(model, "@ns")).to.deep.equal({ name: "@ns/tool", fallback: false });
+  });
+
+  it("names a namespace with no property of its name", async () => {
+    const { model } = load("test_package @ns/tool { }\n");
+    expect(await childrenOf(model, "build")).to.deep.equal([["tool", false]]);
+  });
+
+  it("is built as its children, the targets it declares over its fallback's", async () => {
+    const { model } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\n");
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const expanded = await expandNamespaces(config, await config.materialize(writtenOnCommandLine("@ns")));
+    expect(expanded.failures).to.deep.equal([]);
+    expect(childFiles(expanded)).to.deep.equal([
+      ["tool", ["index.js"]],
+      ["other", ["from-fallback"]],
+    ]);
   });
 
   it("conflicts with a target of the namespace's name", () => {
@@ -5278,6 +5722,16 @@ describe("a reference to a target", () => {
     );
     expect(failure).to.equal("Unknown name 'nosuch'");
     expect(evaluated).to.deep.equal([]);
+  });
+
+  it("builds the names it was given beside one naming targets that fail", async () => {
+    const config = configOf("gen g { }\nlib c1 { deps = c2; }\nlib c2 { deps = c1; }\nlib b { deps = nosuch; }\nBOTH = b c1;\n");
+    const failure = await Promise.resolve(buildOperation(config, [writtenOnCommandLine("g"), writtenOnCommandLine("BOTH")])).then(
+      () => undefined,
+      (err: FabrError) => err.message
+    );
+    expect(failure).to.contain("Circular dependency");
+    expect(evaluated).to.include("g");
   });
 
   it("gives each file a target delivers the reference that resolves to it", async () => {

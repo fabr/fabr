@@ -210,17 +210,22 @@ packages' dependencies on the target match it.
 ### Check, then publish
 
 `fabr build` on the target produces exactly what would be uploaded, a tarball and its
-`package.json` for each entry, and uploads nothing:
+`package.json` for each entry, and uploads nothing. Each entry is named by its coordinate:
 
 ```sh
 fabr build release
 fabr ls release
-#   @npm/@acme/core/1.4.0/@acme/core-1.4.0.tgz
-#   @npm/@acme/core/1.4.0/package.json
-#   …
-fabr cat release/@npm/@acme/widgets/1.4.0/package.json
+#   @npm:@acme/core:1.4.0
+#   @npm:@acme/widgets:1.4.0
+fabr ls release:@npm:@acme/core:1.4.0
+#   @acme/core-1.4.0.tgz
+#   package.json
+fabr cat release:@npm:@acme/widgets:1.4.0:package.json
 fabr cp release ./to-publish
 ```
+
+`fabr cp` lays each entry out under its coordinate, one directory per level
+(`to-publish/release/@npm/@acme/core/1.4.0/`).
 
 `fabr sync` uploads them:
 

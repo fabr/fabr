@@ -23,7 +23,9 @@ import { expect } from "chai";
 import { IFetchContext, IFetchRequest } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
-import { Namespace } from "../core/Namespace";
+import { INamespaceMatch, Namespace } from "../core/Namespace";
+import { NamespaceRef } from "../core/NamespaceRef";
+import { DefaultNamespace } from "../core/DefaultNamespace";
 import { holdsNodes } from "../core/TargetRef";
 import { TargetRef, TargetSource } from "../core/TargetRef";
 import { Name, NameBuilder } from "../core/Name";
@@ -31,10 +33,12 @@ import { SecureString } from "../core/SecureString";
 import { Property } from "../model/Property";
 import { TargetContext } from "../context/index";
 import { FETCH_PROVENANCE, fetchSourceRegistration } from "./FetchSource";
-import { ResolvedRequirements } from "../context/Collection";
+import { ResolvedRequirements, unmaterialized } from "../context/Collection";
+import type { InternalBuildContext } from "../context/BuildContext";
 
 /** The requirements of a repository whose type states none. */
-const NO_REQUIREMENTS = new ResolvedRequirements(new Map(), [], false);
+/* A repository's requirements where it states none, as its provider is given them. */
+const NO_REQUIREMENTS = unmaterialized({} as InternalBuildContext, new ResolvedRequirements(new Map(), [], false));
 
 const BODY = "tarball bytes";
 const sri = (content = BODY): string => `sha256-${crypto.createHash("sha256").update(content).digest("base64")}`;
@@ -86,6 +90,7 @@ function fakeContext(members: Record<string, string>, log: FetchLog, body: strin
           createOutput: () => output,
         } as unknown as IFetchContext);
       }),
+    operation: "build",
   } as unknown as TargetContext;
 }
 
@@ -123,6 +128,7 @@ function cachedContext(members: Record<string, string>, log: FetchLog, cachedByt
       log.urls.push(cacheKey);
       return Computable.resolve(new FileSet(new Map([["stored", storedFile("stored", cachedBytes)]])));
     },
+    operation: "build",
   } as unknown as TargetContext;
 }
 
@@ -144,10 +150,15 @@ function sourceFor(members: Record<string, string>, log: FetchLog, body?: string
 
 /** Get the table as what its one target builds: a source over its members, downloading as it is read. */
 function membersOf(source: FetchTable, name = Name.fromLiteral("amperize.tgz")): Computable<FileSource> {
-  const ref = source.lookup(name, "@dl:") as TargetRef;
+  const [{ ref }] = source.getPrefixMatches(name) as INamespaceMatch[];
   return source
     .resolvedTarget(ref.name)
     .then(node => (node.content.files() as Computable<ReadonlyArray<FileSource>>).then(([members]) => members));
+}
+
+/** Get what the table answers `name` with. */
+function matchOf(source: FetchTable, name: Name): INamespaceMatch {
+  return (source.getPrefixMatches(name) as INamespaceMatch[])[0];
 }
 
 /** Select `name`, written after `@dl:`, from the table's members, as the reference's projection does directly. */
@@ -213,7 +224,7 @@ describe("fetch source", () => {
   it("downloads nothing until the target's files are wanted", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    source.lookup(Name.fromLiteral("amperize.tgz"), "@dl:");
+    matchOf(source, Name.fromLiteral("amperize.tgz"));
     expect(log.urls).to.deep.equal([]);
   });
 
@@ -255,27 +266,31 @@ describe("fetch source", () => {
     expect(log.urls).to.deep.equal(["https://host/b/sha"]);
   });
 
-  it("makes a literal reference that selects nothing an error, and a pattern no error", async () => {
-    const source = await sourceFor(TABLE, newLog());
-    const literal = source.lookup(Name.fromLiteral("amperize.tgz:package:nope.js"), "@dl:") as TargetRef;
-    const miss = literal.projections[0].miss!;
-    expect(miss(true)).to.equal(undefined);
-    expect(miss(false)?.message).to.equal("Unable to resolve '@dl:amperize.tgz:package:nope.js'");
-    const pattern = source.lookup(new NameBuilder().appendLiteralString("amperize.tgz:").appendGlobMetachars("*").name(), "@dl:");
-    expect((pattern as TargetRef).projections[0].miss).to.equal(undefined);
+  it("lays its members out once under the path a pattern matched it into across levels", async () => {
+    const source = await sourceFor({ "sub/b.tgz": `https://host/b/sha ${sri()}` }, newLog());
+    const [match] = await DefaultNamespace.matchNested(
+      new NamespaceRef(source, "@dl"),
+      new NameBuilder().appendGlobMetachars("**").name(),
+      "dl"
+    );
+    const ref = match.ref as TargetRef;
+    expect(ref.projections.map(({ pattern }) => [pattern.toBaseString(), pattern.getRenameTo()?.toUnmaskedString()])).to.deep.equal([
+      ["sub/b.tgz", undefined],
+      ["**/*", "dl/**/*"],
+    ]);
   });
 
-  it("keeps the written name in what a slash-form reference selects", async () => {
+  it("answers a name with the table, the whole of the name left to select from it", async () => {
     const source = await sourceFor({ "sub/b.tgz": `https://host/b/sha ${sri()}` }, newLog());
-    expect((source.lookup(Name.fromLiteral("sub/b.tgz"), "@dl/") as TargetRef).projections[0].prefix).to.equal("@dl/");
-    expect((source.lookup(Name.fromLiteral("sub/b.tgz"), "@dl:") as TargetRef).projections[0].prefix).to.equal("");
+    const match = matchOf(source, Name.fromLiteral("sub/b.tgz"));
+    expect([match.name, match.rest.toUnmaskedString()]).to.deep.equal(["", "sub/b.tgz"]);
   });
 
   it("keys the table by its members and their digests, whatever a reference selects", async () => {
     const keyOf = (table: Record<string, string>, name: Name): Promise<string> =>
       new Promise((resolve, reject) =>
         sourceFor(table, newLog())
-          .then(source => source.resolvedTarget((source.lookup(name, "@dl:") as TargetRef).name))
+          .then(source => source.resolvedTarget(((source.getPrefixMatches(name) as INamespaceMatch[])[0].ref as TargetRef).name))
           .then(node => resolve(node.content.key), reject)
       );
     const into = new NameBuilder().appendLiteralString("amperize.tgz:").appendGlobMetachars("**").name();
@@ -290,7 +305,7 @@ describe("fetch source", () => {
   it("lists the members it declares, downloading nothing", async () => {
     const log = newLog();
     const source = await sourceFor(TABLE, log);
-    const children = await new Promise<Map<string, unknown>>((resolve, reject) => source.children!("", "@dl:").then(resolve, reject));
+    const children = await new Promise<Map<string, unknown>>((resolve, reject) => source.children!("").then(resolve, reject));
     expect([...children.keys()]).to.deep.equal(["amperize.tgz", "other.tgz"]);
     expect(log.urls).to.deep.equal([]);
   });

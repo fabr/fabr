@@ -23,11 +23,15 @@ import { Computable, ComputableSource, ComputableState } from "./core/Computable
 import { AbsolutePathSource } from "./core/AbsolutePathSource";
 import { FSFileSource } from "./core/FSFileSource";
 import { IndexedFileSource } from "./core/IndexedFileSource";
-import { cacheDamageIn, FabrError, MultiError, toError } from "./core/Errors";
-import { refuseNamespaces } from "./core/NamespaceRef";
+import { cacheDamageIn, CycleError, FabrError, MultiError, toError } from "./core/Errors";
+import { DependencyFailedError, ReferenceFailedError } from "./model/Errors";
+import { NamespaceRef, refuseNamespaces } from "./core/NamespaceRef";
+import type { IncompleteRef } from "./core/IncompleteRef";
+import { FileSet, FileSource } from "./core/FileSet";
+import { Flag } from "./core/Flag";
 import { Dependency, hasOwnRequirements, isPackage, ownRequirements, Package, ResolvedNode } from "./core/PackageFileSet";
 import { Reference } from "./core/Reference";
-import { ProjectedPackage, Resolved } from "./core/PackageFileSet";
+import { Resolved } from "./core/PackageFileSet";
 import { SourceRef } from "./core/Namespace";
 import type { PackageFormat } from "./resolver/PackageFormat";
 import { TargetRef } from "./core/TargetRef";
@@ -43,7 +47,6 @@ import { coreContribution, ILoadOptions, loadProject } from "./model/Loader";
 import { hostDeclarations } from "./model/HostDeclarations";
 import { hostTriple } from "./support/Platform";
 import type { PluginContribution } from "./rules/Types";
-import { SyncSource } from "./rules/BuildSync";
 import { Diagnostic, Log } from "./support/Log";
 import { DESCRIPTION_FILE, type IDescription, toDescription } from "./context/Description";
 import { readJsonFile } from "./support/Json";
@@ -226,95 +229,131 @@ export class Fabr {
 }
 
 /**
- * Throw where any of `resolved` (what `ref` resolved to) is a selection of a
- * target's files rather than the whole target.
+ * Throw where `sources`, what `ref` was looked up to, are not whole targets
+ * or packages: plain files, a selection of a target's or a package's files,
+ * or a namespace, which is built by naming what is in it. Flags among them
+ * are left out, and where nothing else is left the name matched nothing.
  */
-export function requireWhole(ref: INameValue, resolved: ReadonlyArray<Resolved>): void {
-  for (const source of resolved) {
-    if (source instanceof ProjectedPackage && hasOwnRequirements(source.base)) {
-      const name = source.base.packageName;
-      throw new FabrError(`'${ref.value.toDisplayString()}' selects files of '${name}'`).withHelp(
-        `name it without the selection: '${name}'`
+function requireWhole(ref: INameValue, sources: ReadonlyArray<SourceRef>): void {
+  const written = ref.value.toDisplayString();
+  const rest = sources.filter(source => !(source instanceof Flag) && !(source instanceof FileSet && source.isEmpty()));
+  if (rest.length === 0) {
+    throw new FabrError(
+      sources.some(source => source instanceof Flag)
+        ? `'${written}' names only flags, which are not built`
+        : `'${written}' matched nothing`
+    );
+  }
+  for (const source of rest) {
+    if (source instanceof Reference && source.namesNamespace()) {
+      throw source.refused();
+    }
+    if (!(source instanceof Reference)) {
+      throw new FabrError(`'${written}' names files, not a target or a package`).withHelp("read files with ls, cat or cp");
+    }
+    if (!source.whole) {
+      throw new FabrError(`'${written}' selects files of '${source.name}'`).withHelp(
+        "name the target or package without a selection of its files; read files with ls, cat or cp"
       );
     }
   }
 }
 
-/**
- * Build what each of `refs` names under `config`'s operation, by materializing
- * it. Each must be a name the project declares (a target, a global, a
- * repository), with any `<k=v>` on it. Each result rejects where any name is
- * a path, a pattern or a selection of a target's files, or not declared
- * (and then none is built), or where what it names is a namespace.
- */
-function build(config: BuildContext, refs: INameValue[]): Computable<SourceRef[]>[] {
-  const declared = requireAllDeclared(config, refs);
-  return refs.map(ref => declared.then(() => config.materialize(ref)).then(sources => refuseNamespaces(sources)));
+/** @return true if `err` is the failure of one or more targets, each a cycle or a target's own failure, otherwise false. */
+function isTargetFailure(err: unknown): boolean {
+  if (err instanceof MultiError) {
+    return err.errors.every(isTargetFailure);
+  }
+  return err instanceof CycleError || err instanceof DependencyFailedError || err instanceof ReferenceFailedError;
 }
 
-/** Refuse `refs` where any of them is not a name the project declares. */
-function requireAllDeclared(config: BuildContext, refs: INameValue[]): Computable<void> {
+/**
+ * Look `ref` up and refuse it where it names anything but whole targets or
+ * packages ({@link requireWhole}). A failure of a target it names is left to
+ * building it to report.
+ */
+function lookUpWhole(config: BuildContext, ref: INameValue): Computable<void> {
+  return config.lookUp(ref).then(
+    sources => requireWhole(ref, sources),
+    err => {
+      if (!isTargetFailure(err)) {
+        throw err;
+      }
+    }
+  );
+}
+
+/**
+ * Build what each of `refs` names under `config`'s operation, by materializing
+ * it, as a target's requirement on it would. Each result rejects where any
+ * name is refused ({@link lookUpAll}; and then none is built).
+ */
+function build(config: BuildContext, refs: INameValue[]): Computable<SourceRef[]>[] {
+  const declared = lookUpAll(config, refs);
+  return refs.map(ref => declared.then(() => config.materialize(ref)));
+}
+
+/** What {@link expandNamespaces} makes of a name's sources. */
+export interface IExpanded {
+  /** The sources that were no namespace, as they were. */
+  readonly sources: FileSource[];
+  /** Each child of each namespace among them, by its name, with whether it is whole and its content. */
+  readonly children: ReadonlyArray<{ readonly name: string; readonly whole: boolean; readonly sources: FileSource[] }>;
+  /** The errors of what failed among the children. */
+  readonly failures: Error[];
+}
+
+/**
+ * Get `sources` with each namespace among them, which must be enumerable,
+ * taken as its children ({@link BuildContext.materializeChildren}): each
+ * child's content by its name, with the errors of what failed in them.
+ * Rejects where a namespace among them cannot be expanded.
+ */
+export function expandNamespaces(
+  config: BuildContext,
+  sources: ReadonlyArray<FileSource | IncompleteRef | NamespaceRef>
+): Computable<IExpanded> {
+  const plain = sources.filter((source): source is FileSource => !(source instanceof Reference));
+  const namespaces = sources.filter((source): source is IncompleteRef | NamespaceRef => source instanceof Reference);
   return Computable.forAll(
-    refs.map(ref =>
-      requireDeclared(config, ref, false, "'build' and 'test' act on a declared target or global; read files with ls, cat or cp")
-    ),
+    namespaces.map(namespace => config.materializeChildren(namespace)),
+    (...found: Array<Array<{ name: string; whole: boolean; sources: FileSource[]; failures: Error[] }>>): IExpanded => ({
+      sources: plain,
+      children: found.flat(),
+      failures: found.flat().flatMap(child => child.failures),
+    })
+  );
+}
+
+/** Look each of `refs` up ({@link lookUpWhole}), rejecting where any is refused. */
+function lookUpAll(config: BuildContext, refs: INameValue[]): Computable<void> {
+  return Computable.forAll(
+    refs.map(ref => lookUpWhole(config, ref)),
     () => undefined
   );
 }
 
 /**
- * Refuse `ref` where it is not a name the project declares, or, with
- * `prefix`, a name within one ({@link BuildContext.isDeclared}), `help`
- * saying what may be named instead.
- */
-function requireDeclared(config: BuildContext, ref: INameValue, prefix: boolean, help: string): Computable<void> {
-  return config.isDeclared(ref, prefix).then(declared => {
-    if (declared) {
-      return undefined;
-    }
-    /* Resolving it rejects a name that names nothing, with suggestions;
-     * anything else is refused here, as a selection of a target's files or as
-     * not declared. */
-    return config.resolve(ref).then((resolved): void => {
-      requireWhole(ref, resolved.denoted);
-      throw new FabrError(`'${ref.value.toDisplayString()}' is not a name the project declares`).withHelp(help);
-    });
-  });
-}
-
-/**
  * Resolve `ref` under `config` to what it names, titled `title`, as `deps`,
- * `audit` and `sbom` read their names. It must be a name the project declares
- * or a name within one (a repository's reference, `@npm:express:4.19.2`);
- * a path, a pattern and a selection of a target's files are refused.
+ * `audit` and `sbom` read their names: whole targets and packages, refused
+ * where it names anything else ({@link lookUpWhole}).
  */
 export function resolvedName(config: BuildContext, ref: INameValue, title: string): Computable<ResolvedName> {
-  return requireDeclared(
-    config,
-    ref,
-    true,
-    "name a declared target, global or catalog, or a repository's package; read files with ls, cat or cp"
-  )
+  return lookUpWhole(config, ref)
     .then(() => config.resolve(ref))
-    .then(resolved => {
-      requireWhole(ref, resolved.denoted);
-      return { title, resolved };
-    });
+    .then(resolved => ({ title, resolved }));
 }
 
 /**
  * Build what each of `refs` names under `config`'s operation (the `build`
- * verb), and yield what each built, in order. Each must be a name the project
- * declares, with any `<k=v>` on it; a path, a pattern, a selection of a
- * target's files or an undeclared name is refused, and refusing any one
- * builds none. A `sync` target's build also packages every member it
- * publishes, publishing nothing. Rejects where any name is refused or any
- * build fails.
+ * verb), and yield what each built, in order. A name is built as a
+ * target's requirement on it would be, with any `<k=v>` on it; a name that
+ * names nothing, or a namespace (build what is in it, as `tools/*`), is
+ * refused, and refusing any one builds none. Rejects where any name is
+ * refused or any build fails.
  */
 export function buildOperation(config: BuildContext, refs: INameValue[]): Computable<SourceRef[][]> {
-  return Computable.forAll(build(config, refs), (...results: SourceRef[][]) =>
-    Computable.forAll(results.map(realiseNamespaces), () => results)
-  );
+  return Computable.forAll(build(config, refs), (...results: SourceRef[][]) => results);
 }
 
 /** What {@link testOperation} built of one name: the sources built, its test
@@ -334,7 +373,7 @@ export interface ITestedName {
  * and with the failures holding a {@link CacheDamagedError} where any does.
  */
 export function testOperation(config: BuildContext, refs: INameValue[]): Computable<ITestedName[]> {
-  return requireAllDeclared(config, refs).then(() =>
+  return lookUpAll(config, refs).then(() =>
     Computable.forAll(
       refs.map(ref =>
         config
@@ -364,7 +403,7 @@ export function testOperation(config: BuildContext, refs: INameValue[]): Computa
  * name is refused or any target fails to build.
  */
 export function prepareOperation(config: BuildContext, refs: INameValue[]): Computable<void> {
-  return requireAllDeclared(config, refs).then(() =>
+  return lookUpAll(config, refs).then(() =>
     Computable.forAll(
       refs.map(ref =>
         config
@@ -496,22 +535,10 @@ export function edgesOf(entries: ReadonlyArray<{ readonly source: Resolved; read
   );
 }
 
-/**
- * List the edges a name's dependencies start from: for one target, the
- * packages among what it requires ({@link requiredSources}); for a
- * declaration's requirements, the packages among them ({@link
- * declaredSources}); for anything else, the packages among what the name
- * denotes.
- */
-export function rootEdges(resolved: ResolvedRequirements): Dependency[] {
-  if (!isDenoted(resolved)) {
-    return edgesOf(declaredSources(resolved));
-  }
+/** @return the one target `resolved` denotes, where it denotes exactly one target with requirements of its own, otherwise undefined: a name whose dependencies are that target's. */
+export function soleTarget(resolved: ResolvedRequirements): ResolvedNode | undefined {
   const [only] = resolved.denoted;
-  if (resolved.denoted.length === 1 && hasOwnRequirements(only)) {
-    return requiredEdges(only);
-  }
-  return edgesOf(resolved.entries.get("") ?? []);
+  return isDenoted(resolved) && resolved.denoted.length === 1 && hasOwnRequirements(only) ? only : undefined;
 }
 
 /** List the edges to the packages among what `target` requires ({@link requiredSources}). */
@@ -557,14 +584,24 @@ export function walkedEdges(pkg: Package, whole: boolean, readFor: (target: Reso
 
 /**
  * List the edges a walk of what the name that resolved to `resolved` is made
- * of starts from: for one target, everything it requires and the targets it
- * reads for their files; for anything else, the packages among what it denotes.
+ * of starts from: for one target ({@link soleTarget}), everything it requires
+ * and the targets it reads for their files; for a declaration's
+ * requirements, the packages among them ({@link declaredSources}); for
+ * anything else, what the name denotes, each target among it walked through
+ * everything it requires, as one alone is.
  */
 export function nameEdges(resolved: ResolvedRequirements, readFor: (target: ResolvedNode) => ReadonlyArray<Dependency>): WalkedEdge[] {
-  const [only] = resolved.denoted;
-  return resolved.denoted.length === 1 && hasOwnRequirements(only)
-    ? walkedEdges(only, true, readFor)
-    : rootEdges(resolved).map(edge => ({ edge, whole: false }));
+  if (!isDenoted(resolved)) {
+    return edgesOf(declaredSources(resolved)).map(edge => ({ edge, whole: false }));
+  }
+  const only = soleTarget(resolved);
+  if (only !== undefined) {
+    return walkedEdges(only, true, readFor);
+  }
+  return edgesOf(resolved.entries.get("") ?? []).map(edge => ({
+    edge,
+    whole: edge.package !== undefined && hasOwnRequirements(edge.package),
+  }));
 }
 
 /**
@@ -753,18 +790,6 @@ export function forceTargets(model: BuildModel, execution: ExecutionContext, nam
       execution.forceTarget(target);
     }
   }
-}
-
-/**
- * Package every member of each `sync` result among `sources`, which packages a
- * member only when something names it, so that building a `sync` target
- * packages everything it would publish, without publishing it.
- */
-function realiseNamespaces(sources: SourceRef[]): Computable<unknown> {
-  return Computable.forAll(
-    sources.filter((source): source is SyncSource => source instanceof SyncSource).map(release => release.members()),
-    (...realised: unknown[]) => realised
-  );
 }
 
 /**

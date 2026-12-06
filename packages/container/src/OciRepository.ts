@@ -22,15 +22,18 @@ import {
   Computable,
   Credential,
   FabrError,
+  INamespaceMatch,
+  IncompleteRef,
   IProvenanceStep,
   ISigstoreInstance,
   ITaskReport,
+  matchAt,
   MemoryCache,
   Name,
+  Namespace,
   onlyTo,
   packageCoordinateOf,
   PackagePublishRef,
-  IncompleteRef,
   Property,
   PUBLIC_SIGSTORE,
   PublishableFileSet,
@@ -39,18 +42,17 @@ import {
   Reference,
   registerProvenanceDescriber,
   registerProvenanceRenderer,
-  Namespace,
   RepositoryImplementation,
   RepositoryPublishRef,
   RepositoryWriter,
-  TargetRef,
-  TargetSource,
   ResolvedNode,
   RunnableFileSet,
   secure,
   SecureString,
   shownUrl,
   TargetContext,
+  TargetRef,
+  TargetSource,
   urlRoot,
 } from "@fabr-build/core";
 import { ImageFileSet, ILayerRecord } from "./ImageFileSet";
@@ -157,28 +159,23 @@ export class OciRepository implements Namespace, TargetSource, RepositoryWriter 
     private readonly sigstore: ISigstoreInstance = PUBLIC_SIGSTORE
   ) {}
 
-  public lookup(name: Name): TargetRef | IncompleteRef {
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
     const written = name.toDisplayString();
-    if (name.getMarker() !== undefined) {
-      throw new FabrError(`'${written}' is an image, not resolved, so an override marker means nothing on it`).withHelp(
-        "write the reference without the marker"
-      );
-    }
-    const literal = name.getLiteralPrefix();
-    if (literal === "" && name.isSimpleName()) {
-      return new IncompleteRef(this, "");
+    const base = name.withoutMarker();
+    const literal = base.getLiteralPrefix();
+    if (literal === "" && base.isSimpleName()) {
+      return [matchAt(name, 0, new IncompleteRef(this, ""), "an image")];
     }
     const { name: image, version, rest } = splitImageReference(literal, written);
     if (version === undefined) {
-      if (!name.isSimpleName()) {
+      if (!base.isSimpleName()) {
         throw new FabrError(`'${written}' does not name its image literally`).withHelp(
           "an image is named as it is, without a pattern"
         );
       }
-      return new IncompleteRef(this, image);
+      return [matchAt(name, literal.length, new IncompleteRef(this, image), "an image")];
     }
-    const reference = this.imageRef(image, version);
-    return rest === undefined ? reference : reference.find(name.substring(rest.at), rest.separator === "/" ? `${version}/` : "");
+    return [matchAt(name, rest === undefined ? literal.length : rest.at - 1, this.imageRef(image, version), "an image")];
   }
 
   /** @return the reference to the image `image` at the tag or digest `version`, named `<image>:<version>`. */
@@ -186,25 +183,34 @@ export class OciRepository implements Namespace, TargetSource, RepositoryWriter 
     return new TargetRef(this, `${image}:${version}`);
   }
 
-  /** List the tags of the image a namespace names, each as the reference to its image; the registry's every image cannot be listed. */
-  public children(name: string): Computable<Map<string, Reference>> {
-    if (name === "") {
+  /** Refuse to take children: an image's tags are named one at a time ({@link list} lists them), and the registry lists no images. */
+  public children(within: string): Computable<Map<string, Reference>> {
+    return this.list(within).then(() => {
+      throw new FabrError(`'${this.context.name}:${within}' names no tag`).withHelp(
+        `name one tag, as in '${this.context.name}:${within}:<tag>'; 'fabr ls ${this.context.name}:${within}' lists them`
+      );
+    });
+  }
+
+  /** List the tags of the image `within` names; the registry's every image cannot be listed. */
+  public list(within: string): Computable<string[]> {
+    if (within === "") {
       return Computable.reject(
         new FabrError(`${this.context.name} cannot list every image it holds`).withHelp(
           `name an image to list its tags, as in '${this.context.name}:node'`
         )
       );
     }
-    return this.registry.tags(this.repositoryOf(name)).then(tags => {
+    return this.registry.tags(this.repositoryOf(within)).then(tags => {
       if (tags === undefined) {
-        throw new FabrError(`${shownUrl(this.registry.url)} has no image ${name}`);
+        throw new FabrError(`${shownUrl(this.registry.url)} has no image ${within}`);
       }
-      return new Map([...tags].sort(compareText).map((tag): [string, Reference] => [tag, this.imageRef(name, tag)]));
+      return [...tags].sort(compareText);
     });
   }
 
   /** Vend the publish coordinate `name` names: an image's name and the tag it is published under. */
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef {
     const written = name.toDisplayString();
     const { name: image, version, rest } = splitImageReference(name.getLiteralPrefix(), written);
     if (!name.isSimpleName() || version === undefined || isDigest(version) || rest !== undefined) {
@@ -215,15 +221,10 @@ export class OciRepository implements Namespace, TargetSource, RepositoryWriter 
     return new PackagePublishRef(this, { name: image, version });
   }
 
-  /** Package each member's image for this registry, named as it is published here (see {@link packageImage}). */
-  public package(members: PublishMember[]): Computable<PublishableFileSet[]> {
-    return Computable.forAll(
-      members.map(member => {
-        const { name, version } = packageCoordinateOf(member.destination);
-        return packageImage(this.context, member, `${this.publishedName(name)}:${version}`);
-      }),
-      (...carriers: PublishableFileSet[]) => carriers
-    );
+  /** Package a member's image for this registry, named as it is published here (see {@link packageImage}). */
+  public package(member: PublishMember): Computable<PublishableFileSet> {
+    const { name, version } = packageCoordinateOf(member.destination);
+    return packageImage(this.context, member, `${this.publishedName(name)}:${version}`);
   }
 
   /**

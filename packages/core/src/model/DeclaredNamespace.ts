@@ -19,6 +19,7 @@
 
 import { DeclKind, INamedDecl, IPropertyDecl, IPropertySchema, ITargetDecl, ITargetDefDecl } from "./AST";
 import { NAME_COMPONENT_SEPARATOR, Name } from "../core/Name";
+import type { IPrefixMatch } from "../core/Namespace";
 
 /**
  * Every declaration of one property, in the two tiers a read consults: those
@@ -71,24 +72,11 @@ export function isNamespaceNode(entry: NamespaceEntry): entry is NamespaceNode {
 type ContentType = DeclaredNamespace | ITargetDecl | IPropertyEntry;
 
 /** The declaration a prefix of a name names, and what is left of the name. */
-export interface IPrefixMatch {
+export interface IDeclaredMatch extends IPrefixMatch {
   /** The matched target, or the property's declarations. */
   decl: ITargetDecl | IPropertyEntry;
-  /** The matched name, qualified by the namespace path it was found under. */
-  name: string;
-  /** The matched prefix after its last ':', through the separator after it,
-   *  if any: matching `a/b:c/d` at `c` retains `c/`, and a match followed by
-   *  `:` retains nothing. */
-  retainedPrefix: string;
-  /** The rest of the name after the matched prefix and its separator. */
-  rest: Name;
-}
-
-/** The separator the rest of a name was written after, given the
- *  {@link IPrefixMatch.retainedPrefix} of its match: `:`, which retains
- *  nothing, or `/`, which retains the prefix through it. */
-export function writtenSeparator(retainedPrefix: string): ":" | "/" {
-  return retainedPrefix === "" ? ":" : "/";
+  /** Where the name is a namespace, which its fallback answers: that namespace. */
+  namespace?: DeclaredNamespace;
 }
 
 /**
@@ -118,6 +106,13 @@ export class DeclaredNamespace {
   private entry(key: string): ContentType | undefined {
     const found = this.node.content.get(key) ?? this.node.defaultTargets.get(key);
     return found !== undefined && isNamespaceNode(found) ? DeclaredNamespace.of(found) : found;
+  }
+
+  /** @return the targets declared here and the namespaces under this one, each by its name here, in declaration order. */
+  public getChildren(): Array<[string, ITargetDecl | DeclaredNamespace]> {
+    return this.entries().flatMap(([key, item]): Array<[string, ITargetDecl | DeclaredNamespace]> =>
+      item instanceof DeclaredNamespace || item.kind === DeclKind.Target ? [[key, item as ITargetDecl | DeclaredNamespace]] : []
+    );
   }
 
   /** @return every name here with what it names, those `content` holds first. */
@@ -240,7 +235,7 @@ export class DeclaredNamespace {
    * that namespace's fallback property answers. Undefined where `name` has no
    * literal prefix or nothing answers.
    */
-  public getPrefixMatch(name: Name): IPrefixMatch | undefined {
+  public getPrefixMatch(name: Name): IDeclaredMatch | undefined {
     const literalPrefix = name.getLiteralPathPrefix();
     if (literalPrefix === "") {
       return undefined;
@@ -248,7 +243,7 @@ export class DeclaredNamespace {
     const parts = literalPrefix.split(/[:/]/);
     let node: DeclaredNamespace = this;
 
-    const matchAt = (decl: ITargetDecl | IPropertyEntry, count: number): IPrefixMatch => {
+    const matchAt = (decl: ITargetDecl | IPropertyEntry, count: number): IDeclaredMatch => {
       const matched = parts.slice(0, count).join(NAME_COMPONENT_SEPARATOR);
       const matchPrefix = literalPrefix.substring(0, matched.length + 1);
       const rest = name.substring(matched.length + 1);
@@ -264,12 +259,15 @@ export class DeclaredNamespace {
       } else if (next?.kind === DeclKind.Target || next?.kind === DeclKind.Property) {
         return matchAt(next, idx + 1);
       } else {
-        /* Nothing declared here: the namespace's fallback answers, if any. */
-        return next === undefined && node.fallback !== undefined ? matchAt(node.fallback, idx) : undefined;
+        /* Nothing declared here: the namespace's fallback answers, if any; where the literal ends at the namespace (a pattern follows), as the namespace. */
+        if (next !== undefined || node.fallback === undefined) {
+          return undefined;
+        }
+        return parts[idx] === "" ? { ...matchAt(node.fallback, idx), namespace: node } : matchAt(node.fallback, idx);
       }
     }
     /* The name IS a namespace: its fallback is what it names as a target. */
-    return node.fallback !== undefined ? matchAt(node.fallback, parts.length) : undefined;
+    return node.fallback !== undefined ? { ...matchAt(node.fallback, parts.length), namespace: node } : undefined;
   }
 
   /** @return the declaration named exactly `name` (a namespace's name giving
@@ -279,6 +277,11 @@ export class DeclaredNamespace {
     const targetName = parts.pop()!; /* Array must contain at least 1 element */
     const item = this.getNamespacePrefix(parts)?.entry(targetName);
     return item instanceof DeclaredNamespace ? item.fallback : item;
+  }
+
+  /** @return the namespace declared at `path` (its parts split at `:` and `/`), or undefined. */
+  public getNamespace(path: string): DeclaredNamespace | undefined {
+    return this.getNamespacePrefix(path.split(/[:/]/));
   }
 
   /** @return the namespace the path `parts` names, or undefined. */

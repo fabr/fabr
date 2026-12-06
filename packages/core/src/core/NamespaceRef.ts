@@ -18,52 +18,21 @@
  */
 
 import { Computable } from "./Computable";
-import { FabrError, toError } from "./Errors";
+import { FabrError, NoEntryError, toError } from "./Errors";
 import { IncompleteRef } from "./IncompleteRef";
 import { NO_REFERENCE_FIELDS, Reference, ReferenceFields } from "./Reference";
 import { isRepository } from "./Namespace";
-import type { Namespace } from "./Namespace";
+import { isRepositoryReader } from "./RepositoryReader";
+import type { Namespace, SourceRef } from "./Namespace";
 import type { RepositoryPublishRef } from "./RepositoryWriter";
-import type { ResolvableRef } from "./ResolvableRef";
-import { Name } from "./Name";
 import type { TargetRef } from "./TargetRef";
-
-/**
- * Look `name` up in a namespace of members (an AWS account's services): its
- * first part, up to its first `:` or `/`, names the member, which `member`
- * gets, and the rest is looked up in the member, after the separator it was
- * written with. A name of the member alone resolves to a {@link NamespaceRef}
- * to the member. `written` is how the namespace was written, with its
- * separator. Rejects, saying the name names the namespace, where the first
- * part is empty, or where the name has no separator and is not all literal.
- */
-export function lookupMember(
-  name: Name,
-  written: string,
-  member: (first: string) => Computable<Namespace>
-): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-  const literal = name.getLiteralPrefix();
-  const end = literal.search(/[:/]/);
-  const first = end === -1 ? literal : literal.substring(0, end);
-  if (first === "" || (end === -1 && literal !== name.toUnmaskedString())) {
-    const named = written.slice(0, -1);
-    return Computable.reject(
-      new FabrError(`'${named}' names a namespace, not a package or files`).withHelp(
-        `name what you want in it, as in '${named}:<name>:…'`
-      )
-    );
-  }
-  return member(first).then(made => {
-    const ref = new NamespaceRef(made, `${written}${first}`);
-    return end === -1 ? ref : ref.lookup(name.substring(end + 1), literal[end]);
-  });
-}
+import { Name, NAME_COMPONENT_SEPARATOR, NAME_LEVEL_SEPARATOR } from "./Name";
 
 /**
  * A reference to a {@link Namespace}: what a name declared as one finds, or a
  * namespace's member that is one. It names no package and no files, so a
  * collection point refuses it. A name written after it is looked up in the
- * namespace ({@link lookup}).
+ * namespace ({@link Namespace.getPrefixMatches}).
  */
 export class NamespaceRef extends Reference {
   public override namesNamespace(): this is IncompleteRef | NamespaceRef {
@@ -74,40 +43,32 @@ export class NamespaceRef extends Reference {
     public readonly namespace: Namespace,
     /** The namespace's name as written (`@aws`, `@aws:111122223333`). */
     public readonly name: string,
-    fields: ReferenceFields = NO_REFERENCE_FIELDS
+    fields: ReferenceFields = NO_REFERENCE_FIELDS,
+    /** The target a name naming this namespace's root whole stands for: the
+     *  declaration's node, where the project declares it with a type that
+     *  builds something (a `catalog`, a `sync` release) and the configuration
+     *  is under `build`. Building it builds that; resolving it reads what the
+     *  declaration requires. */
+    public readonly rootTarget?: TargetRef
   ) {
     super(fields);
   }
 
   /**
-   * Look `name`, written after `separator`, up in the namespace (see
-   * {@link Namespace.lookup}). A reference the namespace answers with carries
-   * this name as its repository's, where nothing nearer named it. Rejects,
-   * attributed to this reference, where the namespace refuses the name.
-   */
-  public lookup(name: Name, separator: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return Computable.resolve(undefined)
-      .then(() => this.namespace.lookup(name, `${this.name}${separator}`))
-      .then(
-        ref => ref.withRepositoryName(this.name, false),
-        err => {
-          throw this.attributed(toError(err));
-        }
-      );
-  }
-
-  /**
    * Vend the publish ref `name`, written after `separator`, names: the
-   * namespace's own where it has {@link Namespace.getRepositoryPublishRef},
+   * namespace's own where it has {@link Namespace.getPublishRef},
    * otherwise the one the member its first part names makes. Throws or
    * rejects, attributed to this reference, where that first part names no
    * member that is a namespace.
    */
-  public getRepositoryPublishRef(name: Name, separator: string): RepositoryPublishRef | Computable<RepositoryPublishRef> {
+  public getPublishRef(name: Name, separator: string): RepositoryPublishRef | Computable<RepositoryPublishRef> {
     const { namespace } = this;
-    if (namespace.getRepositoryPublishRef !== undefined) {
-      const ref = namespace.getRepositoryPublishRef(name);
-      return ref.withRepositoryName(this.name);
+    if (namespace.getPublishRef !== undefined) {
+      /* A ref a deeper namespace already named keeps that name. */
+      const named = (ref: RepositoryPublishRef): RepositoryPublishRef =>
+        ref.repositoryName === undefined ? ref.withRepositoryName(this.name) : ref;
+      const ref = namespace.getPublishRef(name);
+      return ref instanceof Computable ? ref.then(named) : named(ref);
     }
     const refused = (): Error =>
       this.attributed(
@@ -120,17 +81,45 @@ export class NamespaceRef extends Reference {
     if (end <= 0) {
       throw refused();
     }
-    return this.lookup(Name.fromLiteral(literal.substring(0, end)), separator).then(member => {
-      if (!(member instanceof NamespaceRef)) {
-        throw refused();
-      }
-      return member.getRepositoryPublishRef(name.substring(end + 1), literal[end]);
-    });
+    return Computable.resolve(undefined)
+      .then(() => this.namespace.getPrefixMatches(name.substring(0, end)))
+      .then(
+        matches => {
+          const [match] = matches;
+          if (matches.length !== 1 || !match.rest.isEmpty() || !(match.ref instanceof NamespaceRef)) {
+            throw refused();
+          }
+          return match.ref.withName(`${this.name}${separator}${match.name}`).getPublishRef(name.substring(end + 1), literal[end]);
+        },
+        err => {
+          throw this.attributed(err instanceof NoEntryError ? err.reason : toError(err));
+        }
+      );
   }
 
-  /** List the names in the namespace. Rejects, attributed to this reference, where it cannot be listed. */
+  /** Get the children of the namespace (see {@link Namespace.children}), a
+   * namespace among them named under this one. Rejects, attributed to this
+   * reference, where it has none to take. */
   public children(): Computable<Map<string, Reference>> {
-    return this.listedChildren(this.namespace.children?.("", this.name));
+    return this.listedChildren(this.namespace.children?.("")).then(
+      children =>
+        new Map(
+          [...children].map(([key, child]) => [
+            key,
+            child instanceof NamespaceRef ? child.withName(`${this.name}${NAME_LEVEL_SEPARATOR}${key}`) : child,
+          ])
+        )
+    );
+  }
+
+  /** List the names in the namespace as `fabr ls` shows them (see {@link Namespace.list}). Rejects, attributed to this reference, where they cannot be listed. */
+  public list(): Computable<string[]> {
+    return this.listedNames(this.namespace.list?.(""), () => this.children());
+  }
+
+  /** Get this reference named `name`. */
+  public withName(name: string): NamespaceRef {
+    return new NamespaceRef(this.namespace, name, this.fields, this.rootTarget);
   }
 
   public toString(): string {
@@ -148,12 +137,19 @@ export class NamespaceRef extends Reference {
     );
   }
 
-  /** Make the error for asking this reference for a package or files, attributed to where it was written. */
+  /**
+   * Make the error for asking this reference for a package or files,
+   * attributed to where it was written: its help suggests `fabr ls` where the
+   * namespace can have children, unless it is a package repository.
+   */
   public refused(): Error {
     const written = this.toString();
+    /* A package repository has no list of every package it holds. */
+    const listed =
+      this.namespace.children === undefined || isRepositoryReader(this.namespace) ? "" : `; 'fabr ls ${written}' lists what it holds`;
     return this.attributed(
       new FabrError(`'${written}' names a ${this.kind}, not a package or files`).withHelp(
-        `name what you want in it, as in '${written}:<name>:…'`
+        `name what you want in it, as in '${written}:<name>'${listed}`
       )
     );
   }
@@ -164,7 +160,7 @@ export class NamespaceRef extends Reference {
   }
 
   protected withFields(fields: ReferenceFields): this {
-    return new NamespaceRef(this.namespace, this.name, fields) as this;
+    return new NamespaceRef(this.namespace, this.name, fields, this.rootTarget) as this;
   }
 }
 
@@ -178,4 +174,17 @@ export function refuseNamespaces<T>(sources: ReadonlyArray<T | IncompleteRef | N
     throw refused.refused();
   }
   return sources as T[];
+}
+
+/** @return the path a namespace's child `name` is laid out at: each level of the name a directory (`pub:alpha:1.0.0` at `pub/alpha/1.0.0`), a trailing separator dropped. */
+export function childPath(name: string): string {
+  return name.replaceAll(NAME_LEVEL_SEPARATOR, NAME_COMPONENT_SEPARATOR).replace(/\/+$/, "");
+}
+
+/** Get `source`, something a name names whole, as the name takes it: a namespace with a root target ({@link NamespaceRef.rootTarget}) as that target, carrying the namespace's provenance; anything else as it is. */
+export function builtWhole(source: SourceRef): SourceRef {
+  if (!(source instanceof NamespaceRef) || source.rootTarget === undefined) {
+    return source;
+  }
+  return source.steps.reduce<TargetRef>((target, step) => target.withStep(step), source.rootTarget);
 }

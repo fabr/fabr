@@ -31,14 +31,14 @@ describe("e2e: list-targetdefs", () => {
     const result = runFabr({ "PROJECT.fabr": "# empty\n" }, ["list-targetdefs"]);
     expect(result.status).to.equal(0);
     /* Operations come from the type's OWN registered rules: script/serve are
-     * run-only, generate and sync are build-only, and flag carries a
-     * wildcard-operation rule. The generic files rule serves every type (it is
+     * run-only, generate is build-only, flag carries a wildcard-operation
+     * rule, and sync, a repository type, has none. The generic files rule serves every type (it is
      * type-less), so it contributes to none of these listings. */
     expect(result.stdout).to.match(/^script \[run\]$/m);
     expect(result.stdout).to.match(/^serve \[run\]$/m);
     expect(result.stdout).to.match(/^generate \[build\]$/m);
     expect(result.stdout).to.match(/^flag \[\*\]$/m);
-    expect(result.stdout).to.match(/^sync \[build\]$/m);
+    expect(result.stdout).to.match(/^sync$/m);
     /* A property line renders name + (REQUIRED) type as written in the def. */
     expect(result.stdout).to.match(/entry\s+REQUIRED FILES/);
     /* A pure repository type has no build rules, so no operations bracket. */

@@ -25,21 +25,21 @@ import type { ITaskReport } from "../support/Execute";
 
 /**
  * The write face of a repository, carried by every {@link RepositoryPublishRef}
- * it vends. A `sync` groups its members by destination, and each destination
- * packages its whole group at once ({@link package}), so the ecosystem's
+ * it vends. Each member of a `sync` is packaged by its destination
+ * ({@link package}), given every coordinate of the release, so the ecosystem's
  * packaging policy (rewriting a dependency on another member, refusing one
  * that cannot be resolved) is the destination's. The order of uploads
  * (dependencies first, skipping what depends on a failed upload) is not: the
- * sync rule orders them and the driver uploads them, by what each carrier
+ * sync orders them and the driver uploads them, by what each carrier
  * says it provides and depends on (`provides`/`dependsOn`). `package` is pure
  * and cached, so building or `cat`-ing its result is a dry run; `publish` is
  * the one upload, to this repository's `url`, and is never cached.
  */
 export interface RepositoryWriter {
   /**
-   * Package this destination's members, together, into its wire form (npm: a
-   * `package/`-rooted `.tgz` and the final manifest per member), returned
-   * parallel to `members`; each carrier's files are the artifact uploaded.
+   * Package `member` into this destination's wire form (npm: a
+   * `package/`-rooted `.tgz` and the final manifest); the carrier's files are
+   * the artifact uploaded.
    * `release` is every coordinate the whole sync assigns, across all
    * destinations: npm rewrites a member's manifest dependency on a release
    * member to its assigned version, reading the coordinates addressed to npm
@@ -49,13 +49,13 @@ export interface RepositoryWriter {
    * ecosystem's. Pure and cached.
    */
   package(
-    members: PublishMember[],
+    member: PublishMember,
     release: readonly RepositoryPublishRef[],
     /** The coordinates the whole release publishes each target of the project
      *  at, by the target's name, for a member whose dependency on a target is
      *  recorded as that target's coordinate. */
     targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
-  ): Computable<PublishableFileSet[]>;
+  ): Computable<PublishableFileSet>;
 
   /**
    * @return the members this repository publishes beside one published at
@@ -112,7 +112,7 @@ export type PublishStatus = "published" | "staged" | "already-synced";
 
 /**
  * A publish address: where a `sync` member's content goes, vended and so
- * validated by the destination ({@link Namespace.getRepositoryPublishRef}).
+ * validated by the destination ({@link Namespace.getPublishRef}).
  * The write counterpart of {@link ResolvableRef}, without projections or
  * provenance steps, and never resolved. A destination's address is its `name`
  * (a file destination's path); a package destination's coordinate adds the

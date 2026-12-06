@@ -22,18 +22,18 @@ import { AddressInfo } from "node:net";
 import { expect } from "chai";
 import {
   Computable,
+  FileSet,
+  holdsNodes,
   HttpStatusError,
+  INamespaceMatch,
   ISecretRecord,
   MemoryFile,
-  NamespaceRef,
   NoCredentialError,
   parseName,
-  TargetRef,
   SecretFile,
   SecureString,
   TargetContext,
-  FileSet,
-  holdsNodes,
+  TargetRef,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { RequestSigner } from "./Signing";
@@ -145,9 +145,11 @@ function accountAt(ssm: IFakeSsm, keys: string[] = [], endpoint = SecureString.o
   });
 }
 
-/** Vend the reference `name`, written after `@aws:ssm:`, makes. */
-function refOf(account: AwsAccount, name: string): Computable<TargetRef> {
-  return new NamespaceRef(account, "@aws").lookup(parseName(`ssm:${name}`), ":").then(ref => ref as TargetRef);
+/** Get what `account`'s service answers `name`, written after `@aws:ssm:`, with. */
+function matchOf(account: AwsAccount, name: string): Computable<INamespaceMatch> {
+  return account
+    .get("ssm")
+    .then(namespace => Computable.resolve(namespace.getPrefixMatches(parseName(name))).then(([match]) => match));
 }
 
 /** Read the files of the target `ref` names, before its projections select among them. */
@@ -157,7 +159,7 @@ function filesOf(ref: TargetRef): Computable<FileSet> {
 
 /** Read the parameter `name`, written after `@aws:ssm:`, names. */
 function read(account: AwsAccount, name: string): Computable<Map<string, unknown>> {
-  return refOf(account, name).then(ref => filesOf(ref).then(files => new Map([...files])));
+  return matchOf(account, name).then(match => filesOf(match.ref as TargetRef).then(files => new Map([...files])));
 }
 
 /** @return the error `outcome` rejects with, or undefined where it resolves. */
@@ -228,10 +230,11 @@ describe("the SSM parameters of an AWS account", () => {
   });
 
   it("selects a version's file through the reference's projection, renamed where it says so", async () => {
-    const ref = await refOf(accountAt(ssm), "/app/ssl/ca.key:7 -> ca.key");
+    const match = await matchOf(accountAt(ssm), "/app/ssl/ca.key:7 -> ca.key");
+    const ref = match.ref as TargetRef;
     expect(ref.name).to.equal("/app/ssl/ca.key:7");
     const files = await filesOf(ref);
-    const projected = await files.find(ref.projections[0].pattern);
+    const projected = await files.find(match.rest);
     expect([...projected].map(([name]) => name)).to.deep.equal(["ca.key"]);
   });
 
@@ -241,7 +244,7 @@ describe("the SSM parameters of an AWS account", () => {
   });
 
   it("refuses a version that is not a positive number", async () => {
-    const err = await failureOf(refOf(accountAt(ssm), "/app/ssl/ca.key:0"));
+    const err = await failureOf(matchOf(accountAt(ssm), "/app/ssl/ca.key:0"));
     expect(err?.message).to.equal("'@aws:ssm:/app/ssl/ca.key:0' does not name an SSM parameter");
   });
 
@@ -278,14 +281,15 @@ describe("the SSM parameters of an AWS account", () => {
   });
 
   it("refuses a name that is a pattern", async () => {
-    const err = await failureOf(refOf(accountAt(ssm), "/app/*"));
+    const err = await failureOf(matchOf(accountAt(ssm), "/app/*"));
     expect(err?.message).to.equal("'@aws:ssm:/app/*' does not name an SSM parameter");
   });
 
   it("selects the parameter's file through the reference's projection, renamed where it says so", async () => {
-    const ref = await refOf(accountAt(ssm), "/app/ssl/ca.key -> ca.key");
+    const match = await matchOf(accountAt(ssm), "/app/ssl/ca.key -> ca.key");
+    const ref = match.ref as TargetRef;
     const files = await filesOf(ref);
-    const projected = await files.find(ref.projections[0].pattern);
+    const projected = await files.find(match.rest);
     expect([...projected].map(([name]) => name)).to.deep.equal(["ca.key"]);
   });
 });

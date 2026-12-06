@@ -32,28 +32,22 @@
 import {
   COMPATIBILITY_OPERATION,
   Computable,
+  DefaultNamespace,
+  DefaultRepository,
   FabrError,
   FILES_OVERRIDE,
   FileSet,
-  lookupMember,
-  Name,
   Namespace,
   NamespaceRef,
   PackageFileSet,
   parseJson,
-  IncompleteRef,
-  Reference,
   RepositoryImplementation,
-  RepositoryReader,
-  ResolvableRef,
   Requirement,
   SecureString,
   TargetContext,
   toJsonObject,
   urlRoot,
-  vendPackageRef,
   VersionNotFoundError,
-  TargetRef,
 } from "@fabr-build/core";
 import * as path from "path";
 import { ChromeForTesting } from "./ChromeForTesting";
@@ -177,7 +171,7 @@ export function browserQueryOf(packages: ReadonlyArray<PackageFileSet>): string 
  * The repository a `browser_repository` declaration builds: a
  * {@link RepositoryReader} over its browser data document.
  */
-export class BrowserRepository implements Namespace, RepositoryReader<BrowserVersion, BrowserConstraint> {
+export class BrowserRepository extends DefaultRepository<BrowserVersion, BrowserConstraint> {
   public readonly format = BROWSER_FORMAT;
   /** Each package's versions, oldest first. */
   private readonly versions = new Map<string, BrowserVersion[]>();
@@ -193,6 +187,7 @@ export class BrowserRepository implements Namespace, RepositoryReader<BrowserVer
     private readonly data: IBrowserData,
     private readonly dataVersion: string
   ) {
+    super();
     for (const [browser, written] of data.browsers) {
       this.versions.set(
         browser,
@@ -215,10 +210,6 @@ export class BrowserRepository implements Namespace, RepositoryReader<BrowserVer
 
   public get operation(): string {
     return this.context.operation;
-  }
-
-  public lookup(name: Name): ResolvableRef | IncompleteRef {
-    return vendPackageRef(this, this.format, name);
   }
 
   /** @return the empty key: a browser is the same whatever the build's platform. */
@@ -285,14 +276,16 @@ function createRepository(context: TargetContext): Computable<Namespace> {
 }
 
 /** The browsers fabr can fetch, each a distribution made the first time it is asked for. */
-class FetchableBrowsers implements Namespace {
+class FetchableBrowsers extends DefaultNamespace {
   private chrome?: ChromeForTesting;
 
   constructor(
     private readonly context: TargetContext,
     /** Where Chrome for Testing publishes its version list. */
     private readonly chromeUrl: SecureString
-  ) {}
+  ) {
+    super();
+  }
 
   /** Get the distribution of the browser `name`, made the first time it is asked for. Rejects for a browser fabr cannot fetch. */
   public get(name: string): Computable<Namespace> {
@@ -307,18 +300,14 @@ class FetchableBrowsers implements Namespace {
     );
   }
 
-  /** List the browsers fabr can fetch, each as the namespace of its releases. */
-  public children(_name: string, written: string): Computable<Map<string, Reference>> {
-    return Computable.forAll(
-      FETCHABLE.map(browser =>
-        this.get(browser).then((made): [string, Reference] => [browser, new NamespaceRef(made, `${written}:${browser}`)])
-      ),
-      (...members: Array<[string, Reference]>) => new Map(members)
-    );
+  /** Get the browsers fabr can fetch. */
+  protected override getNames(): string[] {
+    return FETCHABLE;
   }
 
-  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return lookupMember(name, written, first => this.get(first));
+  /** Look up the browser `name`, as the namespace of its releases. Rejects for a browser fabr cannot fetch. */
+  protected lookup(name: string): Computable<NamespaceRef> {
+    return this.get(name).then(made => new NamespaceRef(made, name));
   }
 }
 

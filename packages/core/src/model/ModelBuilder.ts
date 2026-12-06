@@ -36,7 +36,7 @@ import {
   PropertyType,
   declName,
 } from "./AST";
-import { IPrefixMatch, IPropertyEntry, DeclaredNamespace } from "./DeclaredNamespace";
+import { IDeclaredMatch, IPropertyEntry, DeclaredNamespace } from "./DeclaredNamespace";
 import { BuildModel } from "./BuildModel";
 import { NamespaceBuilder } from "./NamespaceBuilder";
 import { BuildContext } from "../context/index";
@@ -642,10 +642,14 @@ export class ModelBuilder implements BuildModel {
     return this.root.getTargetDef(name);
   }
 
-  public getPrefixMatch(name: Name, file?: string): IPrefixMatch | undefined {
+  public getPrefixMatch(name: Name, file?: string): IDeclaredMatch | undefined {
     const own = file === undefined ? undefined : this.builder.getScope(file)?.getPrefixMatch(name);
     const outer = this.root.getPrefixMatch(name);
     return own !== undefined && (outer === undefined || own.name.length >= outer.name.length) ? own : outer;
+  }
+
+  public getDeclaredNamespace(path: string): DeclaredNamespace | undefined {
+    return path === "" ? undefined : this.root.getNamespace(path);
   }
 
   public getReferencedTarget(name: string): ITargetDecl | undefined {

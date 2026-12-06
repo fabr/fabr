@@ -25,7 +25,7 @@ import { Name } from "../core/Name";
 import { PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { IncompleteRef } from "../core/IncompleteRef";
 import { Reference } from "../core/Reference";
-import { Namespace } from "../core/Namespace";
+import { INamespaceMatch, matchAt, Namespace } from "../core/Namespace";
 import { TargetRef, TargetSource } from "../core/TargetRef";
 import { RunnableFileSet } from "../core/RunnableFileSet";
 import { SymlinkFile } from "../core/SymlinkFile";
@@ -107,10 +107,11 @@ export abstract class Distribution<V, C> implements Namespace, TargetSource {
     return new FabrError(`${this.title} releases are not available for '${target}'`).withHelp(this.unavailableHelp);
   }
 
-  /** Look `name` up: a release (`24.22.1`, `22`) as a target of this
-   *  repository, with any projection after it, or, for an empty name, an
-   *  {@link IncompleteRef} naming every release. Throws on an override marker. */
-  public lookup(name: Name): TargetRef | IncompleteRef {
+  /** Get the entry `name` names: a release (`24.22.1`, `22`) as a target of
+   *  this repository, the rest of the name projecting into it, or, for an
+   *  empty name, an {@link IncompleteRef} naming every release. Throws on an
+   *  override marker. */
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
     if (name.getMarker() !== undefined) {
       throw new FabrError(
         `'${name.toDisplayString()}' names a ${this.title} release, which is looked up, not resolved, so an override marker means nothing on it`
@@ -118,21 +119,19 @@ export abstract class Distribution<V, C> implements Namespace, TargetSource {
     }
     const written = name.toBaseString();
     if (written === "") {
-      return new IncompleteRef(this, "");
+      return [matchAt(name, 0, new IncompleteRef(this, ""))];
     }
     const colon = written.indexOf(":");
     const slash = written.indexOf("/");
     const boundary = colon === -1 ? slash : slash === -1 ? colon : Math.min(colon, slash);
     if (boundary === -1) {
-      const renameTo = name.getRenameTo()?.toUnmaskedString();
-      return renameTo === undefined ? this.releaseRef(written) : this.releaseRef(written).withRenameTo(renameTo);
+      return [matchAt(name, written.length, this.releaseRef(written))];
     }
     const version = written.substring(0, boundary);
     if (version.endsWith("?") || version.endsWith("!")) {
       throw markerOnProjection(name);
     }
-    const prefix = written[boundary] === "/" ? version + "/" : "";
-    return this.releaseRef(version).find(name.substring(boundary + 1), prefix);
+    return [matchAt(name, boundary, this.releaseRef(version))];
   }
 
   /** @return the reference to the release `version` names, an exact version or a range. */
@@ -140,22 +139,21 @@ export abstract class Distribution<V, C> implements Namespace, TargetSource {
     return new TargetRef(this, version);
   }
 
-  /** List the releases published for the target platform, newest first. */
+  /** Refuse to take children: its releases are named one at a time ({@link list} lists them). */
   public children(): Computable<Map<string, Reference>> {
+    return Computable.reject(
+      new FabrError(`'${this.context.name}' names no release`).withHelp(
+        `name one release, as in '${this.context.name}:<version>'; 'fabr ls ${this.context.name}' lists them`
+      )
+    );
+  }
+
+  /** List the releases published for the target platform, newest first. */
+  public list(): Computable<string[]> {
     return this.context
       .getGlobalString(TARGET)
       .then(target => this.publishedVersions(target.toUnmaskedString(), true))
-      .then(
-        versions =>
-          new Map(
-            [...versions]
-              .sort((a, b) => this.domain.compare(b, a))
-              .map((version): [string, Reference] => {
-                const text = this.domain.versionToString(version);
-                return [text, this.releaseRef(text)];
-              })
-          )
-      );
+      .then(versions => [...versions].sort((a, b) => this.domain.compare(b, a)).map(version => this.domain.versionToString(version)));
   }
 
   /**
@@ -225,6 +223,13 @@ export abstract class Distribution<V, C> implements Namespace, TargetSource {
     const exact = this.domain.exactVersion?.(written);
     if (exact !== undefined) {
       return Computable.resolve(exact);
+    }
+    if (this.domain.isFloorless(constraint)) {
+      return Computable.reject(
+        new FabrError(`'${written}' has no version lower bound, so it selects no ${this.title} release`).withHelp(
+          `name a version, or a range with a lower bound, as in '${this.name}:<version>'; \`fabr ls ${this.name}\` lists the releases published for the target platform`
+        )
+      );
     }
     const lowest = (versions: V[]): V | undefined => this.selectFrom(versions, constraint);
     return this.publishedVersions(target, false).then(held => {

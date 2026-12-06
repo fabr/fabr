@@ -24,27 +24,28 @@ import { Writable } from "node:stream";
 import { expect } from "chai";
 import {
   Computable,
+  DefaultNamespace,
   FetchOptions,
   FileSet,
   FileSource,
+  holdsNodes,
   IFetchContext,
   IFetchRequest,
   IFile,
+  INamespaceMatch,
+  IncompleteRef,
   ITaskReport,
   MemoryFile,
+  Name,
   NamespaceRef,
   openUrlStream,
   parseName,
-  IncompleteRef,
   PublishStatus,
   RepositoryPublishRef,
-  ResolvableRef,
   SecureString,
   TargetContext,
-  TaskProgress,
   TargetRef,
-  Name,
-  holdsNodes,
+  TaskProgress,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { S3PublishRef } from "./S3Publish";
@@ -239,16 +240,14 @@ function accountAt(store: IFakeStore, options: Array<FetchOptions | undefined> =
   });
 }
 
-/** Look up `name`, written after `@aws:`, in `account`. */
-function refOf(account: AwsAccount, name: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-  return new NamespaceRef(account, "@aws").lookup(parseName(name), ":");
+/** Get what `account`'s S3 service answers `name`, written after `@aws:s3:`, with. */
+function matchOf(account: AwsAccount, name: string): Computable<INamespaceMatch> {
+  return account.get("s3").then(s3 => Computable.resolve(s3.getPrefixMatches(parseName(name))).then(([match]) => match));
 }
 
 /** Vend the publish ref `coordinate`, written after `@aws:`, makes, as a `sync` member's does; a throw rejects. */
 function publishRefOf(account: AwsAccount, coordinate: string): Computable<RepositoryPublishRef> {
-  return Computable.resolve(undefined).then(() =>
-    new NamespaceRef(account, "@aws").getRepositoryPublishRef(parseName(coordinate), ":")
-  );
+  return Computable.resolve(undefined).then(() => new NamespaceRef(account, "@aws").getPublishRef(parseName(coordinate), ":"));
 }
 
 /** @return the error `outcome` rejects with, or undefined where it resolves. */
@@ -261,16 +260,15 @@ function failureOf(outcome: Computable<unknown>): Promise<Error | undefined> {
   );
 }
 
-/** Resolve `name`, written after `@aws:`, to the objects its projection selects from its bucket, as the reference's projection does directly. */
+/** Resolve `name`, written after `@aws:s3:`, to the objects the rest of the name selects from its bucket. */
 function objectsOf(account: AwsAccount, name: string): Computable<FileSet> {
-  return refOf(account, name).then(ref => {
+  return matchOf(account, name).then(({ ref, rest, retainedPrefix }) => {
     expect(ref).to.be.instanceOf(TargetRef);
     const target = ref as TargetRef;
-    const [{ pattern, prefix }] = target.projections;
     return (target.source as S3Repository)
       .resolvedTarget(target.name)
       .then(node =>
-        (node.content.files() as Computable<ReadonlyArray<FileSource>>).then(([objects]) => objects.find(pattern, prefix))
+        (node.content.files() as Computable<ReadonlyArray<FileSource>>).then(([objects]) => objects.find(rest, retainedPrefix))
       );
   });
 }
@@ -290,8 +288,8 @@ function publishTo(
   };
   return publishRefOf(account, coordinate).then(destination =>
     destination.source
-      .package([{ destination, content }], [destination], new Map())
-      .then(([carrier]) => destination.source.publish(carrier, report))
+      .package({ destination, content }, [destination], new Map())
+      .then(carrier => destination.source.publish(carrier, report))
   );
 }
 
@@ -333,7 +331,7 @@ describe("the S3 service of an AWS account", () => {
 
   it("fetches an object a literal key names, signed, and kept as HTTP caching says", async () => {
     const options: Array<FetchOptions | undefined> = [];
-    const files = await objectsOf(accountAt(store, options), "s3:acme:v3/model.bin");
+    const files = await objectsOf(accountAt(store, options), "acme:v3/model.bin");
     expect(namesOf(files)).to.deep.equal(["v3/model.bin"]);
     expect((await (await files.get("v3/model.bin"))!.getBuffer()).toString()).to.equal("model");
     expect(store.requests.map(({ path }) => path)).to.deep.equal(["/acme", "/acme/v3/model.bin"]);
@@ -341,67 +339,81 @@ describe("the S3 service of an AWS account", () => {
     expect(options).to.deep.equal([{ immutable: false }]);
   });
 
-  it("projects the key from a ':', keeping the bucket in the name after a '/'", async () => {
+  it("answers with the bucket, the key after it, keeping the bucket in the name after a '/'", async () => {
     const account = accountAt(store);
-    const colon = (await refOf(account, "s3:acme:v3/model.bin")) as TargetRef;
-    const slash = (await refOf(account, "s3:acme/v3/model.bin")) as TargetRef;
-    expect([colon.name, slash.name]).to.deep.equal(["acme", "acme"]);
-    expect(colon.repositoryName).to.equal("@aws:s3");
-    expect(colon.projections.map(({ pattern, prefix }) => [pattern.toUnmaskedString(), prefix])).to.deep.equal([["v3/model.bin", ""]]);
-    expect(slash.projections.map(({ pattern, prefix }) => [pattern.toUnmaskedString(), prefix])).to.deep.equal([
-      ["v3/model.bin", "acme/"],
-    ]);
+    const colon = await matchOf(account, "acme:v3/model.bin");
+    const slash = await matchOf(account, "acme/v3/model.bin");
+    expect([(colon.ref as TargetRef).name, (slash.ref as TargetRef).name]).to.deep.equal(["acme", "acme"]);
+    expect([colon.rest.toUnmaskedString(), colon.retainedPrefix]).to.deep.equal(["v3/model.bin", ""]);
+    expect([slash.rest.toUnmaskedString(), slash.retainedPrefix]).to.deep.equal(["v3/model.bin", "acme/"]);
   });
 
   it("lists the bucket from a pattern's literal head, a page at a time, leaving folder markers out", async () => {
-    const files = await objectsOf(accountAt(store), "s3:acme:assets/*.png");
+    const files = await objectsOf(accountAt(store), "acme:assets/*.png");
     expect(namesOf(files).sort()).to.deep.equal(["assets/a.png", "assets/b.png"]);
     expect(store.requests.filter(({ path }) => path.includes("list-type")).length).to.equal(4);
+    /* The literal bucket is looked up, not found among the account's buckets. */
+    expect(store.requests.filter(({ path }) => path.includes("max-buckets"))).to.deep.equal([]);
   });
 
   it("lists nothing for a literal name that is no object", async () => {
-    const files = await objectsOf(accountAt(store), "s3:acme:assets");
+    const files = await objectsOf(accountAt(store), "acme:assets");
     expect(namesOf(files)).to.deep.equal([]);
     expect(store.requests.map(({ path }) => path)).to.deep.equal(["/acme", "/acme/assets"]);
   });
 
   it("finds nothing for a key that does not exist", async () => {
-    const files = await objectsOf(accountAt(store), "s3:acme:missing.bin");
+    const files = await objectsOf(accountAt(store), "acme:missing.bin");
     expect(files.isEmpty()).to.equal(true);
   });
 
   it("says an object refused it may be missing or unreadable", async () => {
-    const err = await objectsOf(accountAt(store), "s3:acme:private/x").then(
+    const err = await objectsOf(accountAt(store), "acme:private/x").then(
       () => undefined,
       e => e as Error
     );
     expect(err?.message).to.match(/private\/x was not found, or is not readable with @aws's credentials/);
   });
 
-  it("names the service and the bucket as namespaces", async () => {
+  it("answers the service and a bucket alone as namespaces", async () => {
     const account = accountAt(store);
-    const service = await refOf(account, "s3");
-    const bucket = await refOf(account, "s3:acme");
-    expect(service).to.be.instanceOf(NamespaceRef);
-    expect((service as NamespaceRef).toString()).to.equal("@aws:s3");
-    expect(bucket).to.be.instanceOf(IncompleteRef);
-    expect((bucket as IncompleteRef).toString()).to.equal("@aws:s3:acme");
+    const [service] = await Computable.resolve(account.getPrefixMatches(parseName("s3")));
+    const bucket = await matchOf(account, "acme");
+    expect(service.ref).to.be.instanceOf(NamespaceRef);
+    expect(bucket.ref).to.be.instanceOf(IncompleteRef);
+    expect((bucket.ref as IncompleteRef).name).to.equal("acme");
   });
 
   it("lists a bucket one level at a time", async () => {
     const account = accountAt(store);
-    const bucket = (await refOf(account, "s3:acme")) as IncompleteRef;
+    const bucket = (await matchOf(account, "acme")).ref as IncompleteRef;
     const children = await bucket.children();
     expect([...children.keys()]).to.deep.equal(["assets", "v3"]);
     const assets = children.get("assets") as IncompleteRef;
     expect([...(await assets.children()).keys()]).to.deep.equal(["a.png", "b.png", "notes.txt"]);
   });
 
+  it("lays out an object a pattern reaches under a prefix where its bucket lies", async () => {
+    const account = accountAt(store);
+    const bucket = (await matchOf(account, "acme")).ref as IncompleteRef;
+    const pattern = parseName("**/a.png");
+    const [assets] = (await DefaultNamespace.matchNested(bucket, pattern, "s3/acme")).filter(({ name }) => name === "assets");
+    /* The pattern goes on into the prefix whole, matched again under its path, which the descender joins. */
+    expect(assets.rest.toUnmaskedString()).to.equal(pattern.toUnmaskedString());
+    const [object] = await DefaultNamespace.matchNested(assets.ref as IncompleteRef, pattern, "s3/acme/assets");
+    const projections = (object.ref as TargetRef).projections;
+    expect(projections.map(({ pattern }) => [pattern.toBaseString(), pattern.getRenameTo()?.toUnmaskedString()])).to.deep.equal([
+      ["assets/a.png", undefined],
+      ["**/*", "s3/acme/**/*"],
+    ]);
+  });
+
   it("lists the account's buckets, a page at a time", async () => {
     await store.close();
     store = await startStore({ ...OBJECTS }, [], ["zeta", "acme", "beta"]);
-    const service = (await refOf(accountAt(store), "s3")) as IncompleteRef;
-    const children = await service.children();
+    const children = await accountAt(store)
+      .get("s3")
+      .then(s3 => s3.children!(""));
     expect([...children.keys()]).to.deep.equal(["acme", "beta", "zeta"]);
     expect((children.get("acme") as IncompleteRef).name).to.equal("acme");
     expect(store.requests.map(({ path }) => path)).to.deep.equal([
@@ -414,16 +426,18 @@ describe("the S3 service of an AWS account", () => {
   it("says what listing the buckets needs where the credentials may not", async () => {
     await store.close();
     store = await startStore({ ...OBJECTS }, [], "refused");
-    const service = (await refOf(accountAt(store), "s3")) as IncompleteRef;
-    const err = await service.children().then(
-      () => undefined,
-      e => e as Error
-    );
+    const err = await accountAt(store)
+      .get("s3")
+      .then(s3 => s3.children!(""))
+      .then(
+        () => undefined,
+        e => e as Error
+      );
     expect(err?.message).to.match(/@aws's credentials may not list its buckets/);
   });
 
   it("refuses a bucket the store does not have", async () => {
-    const err = await objectsOf(accountAt(store), "s3:other:x").then(
+    const err = await objectsOf(accountAt(store), "other:x").then(
       () => undefined,
       e => e as Error
     );
@@ -431,11 +445,11 @@ describe("the S3 service of an AWS account", () => {
   });
 
   it("refuses a name that is not a bucket's", async () => {
-    expect((await failureOf(refOf(accountAt(store), "s3:Acme:x")))?.message).to.include("which is not an S3 bucket name");
+    expect((await failureOf(matchOf(accountAt(store), "Acme:x")))?.message).to.include("which is not an S3 bucket name");
   });
 
   it("refuses a service it does not have, naming the ones it does", async () => {
-    const err = await failureOf(refOf(accountAt(store), "ec2:x"));
+    const err = await failureOf(Computable.resolve(undefined).then(() => accountAt(store).getPrefixMatches(parseName("ec2:x"))));
     expect(err?.message).to.equal("@aws has no service 'ec2'");
   });
 

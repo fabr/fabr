@@ -591,8 +591,15 @@ export class Computable<T> extends ComputableSource<T> {
     return Computable.deriving(deps as unknown as ComputableSource<any>[], fn as (...args: any[]) => U | ComputableSource<U>, onError);
   }
 
-  /** Make a constant node holding `value`. */
-  public static resolve<T>(value: T): Computable<T> {
+  /** Make a constant node holding `value`; given a node, as `Promise.resolve`
+   *  is given a promise, the node itself (a source, a node following it). */
+  public static resolve<T>(value: T | ComputableSource<T>): Computable<T> {
+    if (value instanceof Computable) {
+      return value as Computable<T>;
+    }
+    if (value instanceof ComputableSource) {
+      return (value as ComputableSource<T>).then(settled => settled);
+    }
     const result = new Computable<T>();
     result.currentValue = value;
     result.currentState = ComputableState.Valid;
@@ -1257,6 +1264,15 @@ class Sink<T> extends ComputableSource<never> {
   protected override observesErrors(): boolean {
     return false;
   }
+}
+
+/**
+ * Apply `fn` to `value`: at once where it is a plain value, else, as
+ * {@link ComputableSource.then} does, once the node settles. Where `value`
+ * is plain, no node is made.
+ */
+export function andThen<T, U>(value: T | ComputableSource<T>, fn: (value: T) => U | Computable<U>): U | Computable<U> {
+  return value instanceof ComputableSource ? (value as ComputableSource<T>).then(fn) : fn(value);
 }
 
 /**

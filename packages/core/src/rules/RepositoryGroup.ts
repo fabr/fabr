@@ -22,17 +22,16 @@ import { FabrError } from "../core/Errors";
 import { Name } from "../core/Name";
 import { PackageFileSet, ResolvedNode, UsedFor } from "../core/PackageFileSet";
 import { isRepository, Namespace, SourceRef } from "../core/Namespace";
+import { DefaultRepository } from "../resolver/DefaultRepository";
 import { isRepositoryReader, RepositoryReader } from "../core/RepositoryReader";
 import { RepositoryPublishRef } from "../core/RepositoryWriter";
-import { ResolvableRef } from "../core/ResolvableRef";
 import { TargetContext } from "../context/index";
 import { Requirement, Selected } from "../resolver/Types";
 import { PackageFormat } from "../resolver/PackageFormat";
-import { vendPackageRef, versionChildren, getTargetRef, resolveSelection } from "../resolver/PackageResolver";
+import { versionNames, resolveSelection } from "../resolver/PackageResolver";
 import { contentPackageMember } from "./ContentPackage";
 import { IncompleteRef } from "../core/IncompleteRef";
 import { NamespaceRef } from "../core/NamespaceRef";
-import type { Reference } from "../core/Reference";
 import { TargetRef } from "../core/TargetRef";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 import type { SyntheticTarget } from "../context/TargetContext";
@@ -151,13 +150,15 @@ export function bestRoute<R extends { key: RouteKey }>(routes: readonly R[], nam
  * message. Keep the list in the message, not in help: a MetadataFetchError
  * wrapping it keeps only the cause's message.
  */
-export class RepositoryGroup<V, C> implements Namespace, RepositoryReader<V, C> {
+export class RepositoryGroup<V, C> extends DefaultRepository<V, C> {
   constructor(
     private readonly context: TargetContext,
     /** The format every member shares: one instance, checked when the group is made. */
     public readonly format: PackageFormat<V, C>,
     private readonly routes: Route<V, C>[]
-  ) {}
+  ) {
+    super();
+  }
 
   /** The group's declared name (`@deps`), which the packages it answers with are named under. */
   public get name(): string {
@@ -169,18 +170,11 @@ export class RepositoryGroup<V, C> implements Namespace, RepositoryReader<V, C> 
     return this.context.name;
   }
 
-  /** Look up `name`: a reference addressed to the group, so a consumer
-   * resolves every reference to the group together; under `run`, a reference
-   * to the target of the version it names ({@link getTarget}). */
-  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
-    const vended = vendPackageRef(this, this.format, name);
-    return this.operation === "run"
-      ? getTargetRef(vended, identity =>
-          this.context.getTargetRef(`${this.groupName}:${identity}`, () =>
-            Computable.resolve(identity).then(written => this.getTarget(written))
-          )
-        )
-      : vended;
+  /** Get the target the version `identity` is under `run`, named under the group ({@link getTarget}). */
+  protected versionTarget(identity: string): TargetRef {
+    return this.context.getTargetRef(`${this.groupName}:${identity}`, () =>
+      Computable.resolve(identity).then(written => this.getTarget(written))
+    );
   }
 
   /** Get the target the version `name` is, named under the group, as
@@ -194,38 +188,24 @@ export class RepositoryGroup<V, C> implements Namespace, RepositoryReader<V, C> 
     return { ...target, name: `${this.groupName}:${name}` };
   }
 
-  /** List a package's versions as the member it routes to lists them, each
-   *  version's reference addressed to the group. Rejects for the whole group,
-   *  and where no route serves the package. */
-  public children(namespace: string): Computable<Map<string, Reference>> {
-    if (namespace === "") {
+  /** List a package's versions as the member it routes to lists them.
+   *  Rejects for the whole group, and where no route serves the package. */
+  public list(within: string): Computable<string[]> {
+    if (within === "") {
       return Computable.reject(
         new FabrError(`${this.groupName} cannot list every package it serves`).withHelp(
           `name a package to list its versions, as in '${this.groupName}:<package>'`
         )
       );
     }
-    const member = this.routed(namespace);
+    const member = this.routed(within);
     if (member instanceof Error) {
       return Computable.reject(member);
     }
-    const listing = (member as Partial<Namespace>).children;
-    if (listing === undefined) {
-      return versionChildren(this, this.format, namespace, member.availableVersions?.(namespace) ?? Computable.resolve(undefined));
-    }
-    return listing
-      .call(member, namespace, `${this.groupName}:${namespace}`)
-      .then(
-        children =>
-          new Map(
-            [...children].map(([name, child]): [string, Reference] => [
-              name,
-              child instanceof ResolvableRef
-                ? new ResolvableRef(this, { name: child.name, versionConstraint: child.versionConstraint })
-                : child,
-            ])
-          )
-      );
+    const listing = (member as Partial<Namespace>).list;
+    return listing === undefined
+      ? versionNames(this.format, within, member.availableVersions?.(within) ?? Computable.resolve(undefined))
+      : listing.call(member, within);
   }
 
   /**
@@ -234,7 +214,7 @@ export class RepositoryGroup<V, C> implements Namespace, RepositoryReader<V, C> 
    * Throws where no route serves the coordinate, or it routes to a content
    * route.
    */
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef | Computable<RepositoryPublishRef> {
     const member = this.memberFor(name.getLiteralPathPrefix());
     if (!member) {
       throw new FabrError(`${this.groupName} has no route serving publish coordinate '${name.toDisplayString()}'`).withHelp(
@@ -242,12 +222,12 @@ export class RepositoryGroup<V, C> implements Namespace, RepositoryReader<V, C> 
       );
     }
     const destination = member as Partial<Namespace>;
-    if (destination.getRepositoryPublishRef === undefined) {
+    if (destination.getPublishRef === undefined) {
       throw new FabrError(
         `publish coordinate '${name.toDisplayString()}' routes to a member of ${this.groupName} that is not a publish destination`
       ).withHelp("a content route serves declared files and cannot be published to — route the name to a repository to publish it");
     }
-    return destination.getRepositoryPublishRef(name);
+    return destination.getPublishRef(name);
   }
 
   /** The route table as text, each key with its member's identity: the group's identity for a resolution memo. */

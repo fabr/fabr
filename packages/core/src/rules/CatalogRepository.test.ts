@@ -34,7 +34,7 @@ import { RunnableFileSet } from "../core/RunnableFileSet";
 import { HostLink } from "../core/SymlinkFile";
 import { CatalogRepository, catalogRepositoryRegistration } from "./CatalogRepository";
 import patched from "./BuildPatched";
-import { Namespace } from "../core/Namespace";
+import { INamespaceMatch, Namespace } from "../core/Namespace";
 import { ResolvableRef } from "../core/ResolvableRef";
 
 import { IncompleteRef } from "../core/IncompleteRef";
@@ -48,13 +48,14 @@ import { BuildCache } from "../core/BuildCache";
 import { Name } from "../core/Name";
 import { ResolvedRequirements, TargetContext } from "../context/index";
 import type { InternalBuildContext } from "../context/BuildContext";
-import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, RUN_OVERRIDE } from "../model/Constraints";
+import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, FILES_OPERATION, RUN_OVERRIDE } from "../model/Constraints";
 import { BuildModel } from "../model/BuildModel";
 import { ExecutionContext } from "../model/ExecutionContext";
 import { parseBuildString, parseName } from "../model/Parser";
 import { declName, INameValue, syntheticValue } from "../model/AST";
 import { StringReader } from "../support/StringReader";
 import { toBuildModel } from "../model/ModelBuilder";
+import { expandNamespaces } from "../Fabr";
 import { LogFormatter, LogLevel } from "../support/Log";
 import { defineRule, PluginContribution, RuleDefinition } from "./Types";
 import type { SyntheticTarget } from "../context/TargetContext";
@@ -96,14 +97,14 @@ function writtenOnCommandLine(name: string): INameValue {
   return syntheticValue(parseName(name), source, 0, name.length);
 }
 
-/* lookup is pure — an empty catalog suffices. */
+/* Looking a name up reads only the members' addresses. */
 const emptyCatalog = new CatalogRepository(
   { name: "@cat", operation: "build" } as unknown as TargetContext,
   new Map([
     [
       "build",
       {
-        entries: new Map(),
+        entries: new Map(["chai", "@types/node", "typescript"].map(address => [address, {} as never])),
         collection: {
           requests: new Map(),
           resolutions: new Map(),
@@ -119,42 +120,66 @@ const emptyCatalog = new CatalogRepository(
 );
 
 describe("CatalogRepository.lookup", () => {
-  it("claims a plain alias, no projection", () => {
-    const ref = emptyCatalog.lookup(Name.fromLiteral("chai"));
+  /** Look `name` up in the catalog, as written after `@cat:`: the member it answers with, what is left of the name projected over it. */
+  async function lookUp(name: Name): Promise<TargetRef> {
+    const [{ ref, rest, retainedPrefix }] = await Computable.resolve(emptyCatalog.getPrefixMatches(name));
+    return (rest.isEmpty() ? ref : ref.find(rest, retainedPrefix)) as TargetRef;
+  }
+
+  it("claims a plain alias, no projection", async () => {
+    const ref = await lookUp(Name.fromLiteral("chai"));
     expect(ref.name).to.equal("chai");
     expect(ref.projections).to.be.empty;
   });
 
-  it("keys a scoped package by its full name (the '/' is part of the alias)", () => {
-    const ref = emptyCatalog.lookup(Name.fromLiteral("@types/node"));
+  it("keys a scoped package by its full name (the '/' is part of the alias)", async () => {
+    const ref = await lookUp(Name.fromLiteral("@types/node"));
     expect(ref.name).to.equal("@types/node");
     expect(ref.projections).to.be.empty;
   });
 
-  it("packs a trailing ':tail' into the ref as a projection into the pinned package", () => {
-    const ref = emptyCatalog.lookup(Name.fromLiteral("typescript:bin/tsc"));
+  it("takes a path after a member's address, keeping it in the names it selects", async () => {
+    const ref = await lookUp(Name.fromLiteral("@types/node/index.d.ts"));
+    expect(ref.name).to.equal("@types/node");
+    expect(ref.projections.map(p => [p.pattern.toUnmaskedString(), p.prefix])).to.deep.equal([["index.d.ts", "@types/node/"]]);
+  });
+
+  it("packs a trailing ':tail' into the ref as a projection into the pinned package", async () => {
+    const ref = await lookUp(Name.fromLiteral("typescript:bin/tsc"));
     expect(ref.name).to.equal("typescript");
     expect(ref.projections).to.have.length(1);
     expect(ref.projections[0].pattern.toUnmaskedString()).to.equal("bin/tsc");
     expect(ref.projections[0].prefix).to.equal("");
   });
 
-  it("reads a `?` or `!` ending the alias as a marker, and one ending a projection as the pattern's", () => {
-    expect(emptyCatalog.lookup(parseName("chai?")).override).to.equal("alternate");
-    expect(emptyCatalog.lookup(parseName("chai!")).name).to.equal("chai");
-    const globbed = emptyCatalog.lookup(parseName("typescript:bin/ts?"));
+  it("reads a `?` or `!` ending the alias as a marker, and one ending a projection as the pattern's", async () => {
+    expect((await lookUp(parseName("chai?"))).override).to.equal("alternate");
+    expect((await lookUp(parseName("chai!"))).name).to.equal("chai");
+    const globbed = await lookUp(parseName("typescript:bin/ts?"));
     expect(globbed.override).to.equal(undefined);
     expect(globbed.name).to.equal("typescript");
     expect(globbed.projections.map(p => p.pattern.toUnmaskedString())).to.deep.equal(["bin/ts?"]);
-    expect(emptyCatalog.lookup(parseName("typescript:README!")).projections.map(p => p.pattern.toUnmaskedString())).to.deep.equal([
+    expect((await lookUp(parseName("typescript:README!"))).projections.map(p => p.pattern.toUnmaskedString())).to.deep.equal([
       "README!",
     ]);
   });
 
+  it("reads a `?` ending a name that is no member as a pattern, carrying no marker, and refuses one that matches nothing", async () => {
+    const matched = await lookUp(parseName("cha?"));
+    expect([matched.name, matched.override]).to.deep.equal(["chai", undefined]);
+    const err = await Computable.resolve(undefined)
+      .then(() => emptyCatalog.getPrefixMatches(parseName("nosuch?")))
+      .then(
+        () => undefined,
+        (failure: Error) => failure
+      );
+    expect(err?.message).to.equal("Catalog @cat has no member 'nosuch'");
+  });
+
   it("refuses to vend a write ref (a catalog is read-only)", () => {
-    expect(() =>
-      new IncompleteRef(emptyCatalog, "", undefined, "@dep").getRepositoryPublishRef(Name.fromLiteral("chai:1.0.0"), ":")
-    ).to.throw("'@dep' is not a publish destination (cannot sync to '@dep:chai:1.0.0')");
+    expect(() => new IncompleteRef(emptyCatalog, "", undefined, "@dep").getPublishRef(Name.fromLiteral("chai:1.0.0"), ":")).to.throw(
+      "'@dep' is not a publish destination (cannot sync to '@dep:chai:1.0.0')"
+    );
   });
 });
 
@@ -254,6 +279,11 @@ describe("CatalogRepository (through the model)", () => {
     /** The context of its declaration where a view of it is in another configuration (see {@link operationView}). */
     public readonly context?: TargetContext;
 
+    public getPrefixMatches(name: Name): INamespaceMatch[] {
+      /* The reference vended consumes the whole name. */
+      return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+    }
+
     public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
       const vended = vendPackageRef(this, CAT_FORMAT, name);
       return this.operation === "run"
@@ -268,7 +298,7 @@ describe("CatalogRepository (through the model)", () => {
       return { type: "test_formatted", name: `@backing:${name}`, properties: {} };
     }
 
-    public getRepositoryPublishRef(name: Name): never {
+    public getPublishRef(name: Name): never {
       throw new Error(`package_repo is not a publish destination ('${name.toDisplayString()}')`);
     }
 
@@ -319,11 +349,16 @@ describe("CatalogRepository (through the model)", () => {
 
     constructor(private readonly context: TargetContext) {}
 
+    public getPrefixMatches(name: Name): INamespaceMatch[] {
+      /* The reference vended consumes the whole name. */
+      return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+    }
+
     public lookup(name: Name): TargetRef | IncompleteRef {
       return new TargetRef(this, name.toBaseString());
     }
 
-    public getRepositoryPublishRef(name: Name): never {
+    public getPublishRef(name: Name): never {
       throw new Error(`lookup_repo is not a publish destination ('${name.toDisplayString()}')`);
     }
 
@@ -857,12 +892,69 @@ describe("CatalogRepository (through the model)", () => {
 
   it("lists its members by address, fetching none", async () => {
     const model = build("package_repo @backing { }\ncatalog @cat { deps = @backing:foo @backing:bar -> baz; }\n");
-    const [namespace] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@cat"));
+    const [namespace] = await model
+      .getConfig(Constraints.of({ [BUILD_OPERATION]: FILES_OPERATION }), execution)
+      .materialize(writtenOnCommandLine("@cat"));
     expect(namespace).to.be.instanceOf(NamespaceRef);
     const children = await (namespace as NamespaceRef).children();
     expect([...children.keys()]).to.deep.equal(["baz", "foo"]);
     expect((children.get("baz") as ResolvableRef).toString()).to.equal("baz");
     expect(backings.get("@backing")!.materialized).to.deep.equal([]);
+  });
+
+  it("is copied as its members, each under its address, and built as every member it pins", async () => {
+    const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo @backing:bar; }\n");
+    const built = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@cat"));
+    /* Its `deps`, as declared. */
+    expect(built.map(pkg => (pkg as PackageFileSet).packageName)).to.deep.equal(["foo", "bar"]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: FILES_OPERATION }), execution);
+    const [catalog] = await config.materialize(writtenOnCommandLine("@cat"));
+    const { children, failures } = await expandNamespaces(config, [catalog]);
+    expect(failures).to.deep.equal([]);
+    expect(
+      children.map(({ name, sources }) => [name, sources.flatMap(files => [...(files as FileSet)].map(([file]) => file))])
+    ).to.deep.equal([
+      ["bar", ["bar/data.txt"]],
+      ["foo", ["foo/data.txt"]],
+    ]);
+  });
+
+  it("matches a pattern across its members as one tree of their files, leaving a marker to the catalog", async () => {
+    const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo @backing:bar; }\n");
+    const config = model.getConfig(Constraints.of({}), execution);
+    const names = async (name: string): Promise<string[]> =>
+      (await config.materialize(writtenOnCommandLine(name))).flatMap(files => [...(files as FileSet)].map(([file]) => file)).sort();
+    /* A member the pattern matches whole is the member; one it reaches into is selected from where it is laid out. */
+    expect(await names("@cat:f*")).to.deep.equal(["foo/data.txt"]);
+    expect(await names("@cat:*:*/data.txt")).to.deep.equal(["bar/data.txt", "foo/data.txt"]);
+    expect(await names("@cat/*/foo/data.txt")).to.deep.equal(["@cat/foo/foo/data.txt"]);
+    /* A `:` of the pattern's own drops what comes before it, the written `@cat/` included. */
+    expect(await names("@cat/f*:foo/data.txt")).to.deep.equal(["foo/data.txt"]);
+    /* `**` descends into every member, as into directories. */
+    expect(await names("@cat:**")).to.deep.equal(["bar/bar/data.txt", "foo/foo/data.txt"]);
+    expect(backings.get("@backing")!.materialized.sort()).to.deep.equal(["bar", "foo"]);
+    /* A pattern may select nothing; a literal name must name a member. */
+    expect(await names("@cat:zz*")).to.deep.equal([]);
+    const unknown = await Promise.resolve(config.materialize(writtenOnCommandLine("@cat:zz"))).then(
+      () => undefined,
+      (err: unknown) => String(err)
+    );
+    expect(unknown).to.not.equal(undefined);
+    const missing = await Promise.resolve(config.materialize(writtenOnCommandLine("@cat:foo:nope.txt"))).then(
+      () => undefined,
+      (err: unknown) => String(err)
+    );
+    expect(missing).to.contain("Unable to resolve '@cat:foo:nope.txt'");
+    /* A `-> x` renames the one member it matches whole, as on any reference; two members renamed to one name conflict. */
+    const [renamed] = await config.materialize(writtenOnCommandLine("@cat:f* -> x"));
+    expect((renamed as PackageFileSet).packageName).to.equal("x");
+    const conflict = await Promise.resolve(config.materialize(writtenOnCommandLine("@cat:* -> x"))).then(
+      () => undefined,
+      (err: unknown) => String(err)
+    );
+    expect(conflict).to.contain("Conflicting names for x");
+    /* A `?` ending the address is the reference's marker, which the catalog reads. */
+    expect(await names("@cat:foo?")).to.deep.equal(["foo/data.txt"]);
   });
 
   it("fetches only the member a projection reads from, not its closure", async () => {
@@ -876,6 +968,28 @@ describe("CatalogRepository (through the model)", () => {
     /* The catalog pinned foo's whole closure; the projection fetched foo alone. */
     expect([...repo.requested].sort()).to.deep.equal(["bar", "foo"]);
     expect(repo.fetched).to.deep.equal(["foo@1.0.0"]);
+  });
+
+  it("fetches, built, every package it pins, with what each requires", async () => {
+    const model = build("package_repo @backing { }\ncatalog @cat { deps = @backing:foo; }\n");
+    requirementTable.set("foo@1.0.0", [{ name: "bar", versionConstraint: "1.0.0" }]);
+    await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@cat"));
+    expect([...backings.get("@backing")!.fetched].sort()).to.deep.equal(["bar@1.0.0", "foo@1.0.0"]);
+  });
+
+  it("is refused where packages are read, as any repository is", async () => {
+    const model = build("package_repo @backing { }\ncatalog @cat { deps = @backing:foo; }\ncatalog @outer { deps = @cat; }\n");
+    const err = await Promise.resolve(model.getConfig(Constraints.of({}), execution).resolve(writtenOnCommandLine("@outer"))).then(
+      () => "resolved",
+      (e: unknown) => {
+        const messages: string[] = [];
+        for (let at: unknown = e; at instanceof Error; at = (at as { cause?: unknown }).cause) {
+          messages.push(at.message);
+        }
+        return messages.join("\n");
+      }
+    );
+    expect(err).to.contain("'@cat' names a repository");
   });
 
   it("delivers a member alone under the files operation", async () => {
@@ -1774,6 +1888,17 @@ describe("CatalogRepository (through the model)", () => {
       expect(lib.packageName).to.equal("lib");
       expect(edges(lib)).to.deep.equal(["bar@1.0.0"]);
       expect(statedBuilt).to.deep.equal([]);
+    });
+
+    it("is read for its requirements however it is named: by its name, a global holding it, or a pattern", async () => {
+      const model = build("package_repo @backing { }\ncatalog cats/c { deps = @backing:bar; }\nCS = cats;\n");
+      for (const name of ["cats/c", "cats:c", "CS:c", "CS/c", "cats/*", "cats:*"]) {
+        const parts = requirementsOf(await model.getConfig(Constraints.of({}), execution).resolve(writtenOnCommandLine(name)));
+        /* `bar` on each side the catalog states it for. */
+        expect([...new Set([...parts.values()].flat().map(source => (source as PackageFileSet).packageName))], name).to.deep.equal([
+          "bar",
+        ]);
+      }
     });
 
     it("delivers a member that projects into another of the project's packages", async () => {

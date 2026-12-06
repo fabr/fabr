@@ -26,22 +26,23 @@ import {
   Computable,
   FabrError,
   FileSet,
+  INamespaceMatch,
   IProvenanceStep,
   ISecretRecord,
   isJsonObject,
   MemoryFile,
   Name,
+  Namespace,
   parseJson,
   registerProvenanceDescriber,
   registerProvenanceRenderer,
-  Namespace,
   ResolvedNode,
   SecretFile,
-  TargetRef,
-  TargetSource,
   secure,
   SecureString,
   shownUrl,
+  TargetRef,
+  TargetSource,
 } from "@fabr-build/core";
 import { describeServiceError, jsonRequest, postServiceRequest, serviceErrorOf } from "./JsonProtocol";
 import { getServiceUrl, IServiceRequest, requestUrl } from "./Signing";
@@ -101,13 +102,12 @@ export class SsmParameters implements Namespace, TargetSource {
   }
 
   /**
-   * Look up the parameter `name` names, which must be literal: the parameter
-   * (`/app/ssl/ca.key`), or one version of it (`/app/ssl/ca.key:7`). @return
-   * a reference to the target of that name, version included, selecting the
-   * parameter's file. Throws where the name carries a marker or names no
-   * parameter.
+   * Get the entry `name` names, which must be literal: the parameter
+   * (`/app/ssl/ca.key`), or one version of it (`/app/ssl/ca.key:7`), as the
+   * target of that name, version included, the parameter's name selecting its
+   * file. Throws where the name carries a marker or names no parameter.
    */
-  public lookup(name: Name): TargetRef {
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
     const written = `${this.written}:${name.toDisplayString()}`;
     if (name.getMarker() !== undefined) {
       throw new FabrError(`'${written}' is an SSM parameter, not resolved, so an override marker means nothing on it`).withHelp(
@@ -126,9 +126,15 @@ export class SsmParameters implements Namespace, TargetSource {
           `or one version of it, as in '${this.written}:/app/db/password:3'`
       );
     }
-    return new TargetRef(this, version === undefined ? parameter : `${parameter}:${version}`).find(
-      name.substring(parameter.startsWith("/") ? 1 : 0, version === undefined ? undefined : parameter.length)
-    );
+    /* The parameter's name selects its file in what the target builds. */
+    return [
+      {
+        name: "",
+        retainedPrefix: "",
+        rest: name.substring(parameter.startsWith("/") ? 1 : 0, version === undefined ? undefined : parameter.length),
+        ref: new TargetRef(this, version === undefined ? parameter : `${parameter}:${version}`),
+      },
+    ];
   }
 
   /**

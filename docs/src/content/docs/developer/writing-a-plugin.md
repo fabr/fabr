@@ -372,9 +372,9 @@ Build it first to see exactly what will be uploaded, then publish:
 
 ```sh
 $ fabr build release
-$ fabr ls release
-@npm/@example/text-lint/0.1.0/@example/text-lint-0.1.0.tgz
-@npm/@example/text-lint/0.1.0/package.json
+$ fabr ls release:@npm:@example/text-lint:0.1.0
+@example/text-lint-0.1.0.tgz
+package.json
 $ fabr sync release
 ```
 

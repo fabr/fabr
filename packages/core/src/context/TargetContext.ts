@@ -22,7 +22,7 @@ import { Computable } from "../core/Computable";
 import { ITaskReport } from "../support/Execute";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
 import { RepositoryPublishRef } from "../core/RepositoryWriter";
-import { Namespace, SourceRef } from "../core/Namespace";
+import { Namespace, SourceRef, writtenSeparator } from "../core/Namespace";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { TargetRef, Unbuilt } from "../core/TargetRef";
 import { parseName } from "../model/Parser";
@@ -64,7 +64,6 @@ import { FabrError } from "../core/Errors";
 import { Name } from "../core/Name";
 import { SecureString } from "../core/SecureString";
 import { Property } from "../model/Property";
-import { writtenSeparator } from "../model/DeclaredNamespace";
 import { IDependencyStack, requestingTargets, useSiteOf } from "./Stack";
 import { ReferenceLabel } from "../model/Errors";
 import {
@@ -413,7 +412,7 @@ export abstract class TargetContext {
    * names where content goes, and need not exist in the repository yet. The
    * repository's name is split off by the prefix match a read uses, through
    * any namespace's members, and the repository makes a reference for the rest
-   * ({@link Repository.getRepositoryPublishRef}), fetching nothing. Rejects
+   * ({@link Namespace.getPublishRef}), fetching nothing. Rejects
    * where `name` names no repository or only a namespace, the address is
    * malformed, or the repository is not a publish destination. `name` must
    * already be substituted, as {@link getWildcardProperties} gives a `sync`'s
@@ -424,7 +423,7 @@ export abstract class TargetContext {
     if (!match) {
       return Computable.reject(new FabrError(`'${name.toDisplayString()}' does not name a repository`));
     }
-    return match.target.then(sources => publishRefIn(sources, match.rest, writtenSeparator(match.retainedPrefix), match.name, name));
+    return match.target.then(sources => publishRefIn(sources, match.rest, writtenSeparator(match.retainedPrefix), name));
   }
 
   /** Get a STRING property's value, as {@link getProperty} does. Rejects where
@@ -1431,26 +1430,25 @@ export class MemberTargetContext extends SyntheticTargetContext {
 
 /**
  * Vend the publish ref `rest`, written after `separator`, names in the
- * repository among `sources`, written `written`; through the member of a
- * namespace among them its first part names, once made. `name` is the whole
- * coordinate, for messages.
+ * repository among `sources`; through the member of a namespace among them
+ * its first part names, once made. `name` is the whole coordinate, for
+ * messages.
  */
 function publishRefIn(
   sources: SourceRef[],
   rest: Name,
   separator: ":" | "/",
-  written: string,
   name: Name
 ): RepositoryPublishRef | Computable<RepositoryPublishRef> {
   const repository = sources.find((source): source is IncompleteRef => source instanceof IncompleteRef);
   if (repository !== undefined) {
-    return repository.getRepositoryPublishRef(rest, separator, written);
+    return repository.getPublishRef(rest, separator);
   }
   const namespace = sources.find((source): source is NamespaceRef => source instanceof NamespaceRef);
   if (namespace === undefined) {
     throw new FabrError(`'${name.toDisplayString()}' does not name a repository`);
   }
-  return namespace.getRepositoryPublishRef(rest, separator);
+  return namespace.getPublishRef(rest, separator);
 }
 
 /** @return `names`, with those of the properties `targetDef` gives a default added. */

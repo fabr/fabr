@@ -30,7 +30,7 @@ import type { Reference } from "./Reference";
 import { RequirementResolutionError } from "./Errors";
 import { dependenciesOn, renamedAs, ResolvableRef } from "./ResolvableRef";
 import { PackagePublishRef, RepositoryPublishRef, RepositoryWriter } from "./RepositoryWriter";
-import { Namespace } from "./Namespace";
+import { INamespaceMatch, Namespace } from "./Namespace";
 import { RefSource, RepositoryReader } from "./RepositoryReader";
 import { Requirement, ResolutionContext } from "../resolver/Types";
 import { PackageFormat } from "../resolver/PackageFormat";
@@ -131,6 +131,11 @@ class StubRepository implements Namespace, RepositoryReader<SemverVersion, Semve
   public readonly identity = "stub";
   public readonly operation = "build";
 
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
+    /* The reference vended consumes the whole name. */
+    return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+  }
+
   public lookup(name: Name): ResolvableRef {
     return new ResolvableRef(this, this.format.splitReference(name));
   }
@@ -154,39 +159,39 @@ describe("IncompleteRef", () => {
   /** A repository vending every reference and publish ref it is asked for, as
    *  asked. */
   class VendingRepository implements Namespace {
+    public getPrefixMatches(name: Name): INamespaceMatch[] {
+      /* The reference vended consumes the whole name. */
+      return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+    }
+
     public lookup(name: Name): ResolvableRef {
       return ResolvableRef.written(this as unknown as RefSource, name);
     }
 
-    public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+    public getPublishRef(name: Name): RepositoryPublishRef {
       const [coordinate, version] = name.toUnmaskedString().split(":");
       return new PackagePublishRef({} as RepositoryWriter, { name: coordinate, version });
     }
   }
   const vending = new VendingRepository();
 
-  it("vends a reference within its namespace, stamped with the repository's written name", async () => {
+  it("is completed by the rest of the name, after the separator it was written with, for its repository to answer", () => {
     const scope = new IncompleteRef(vending, "@acme", undefined, "@repo");
-    const ref = (await toPromise(scope.lookup(Name.fromLiteral("widget"), "/"))) as ResolvableRef;
-    expect(ref.name).to.equal("@acme/widget");
-    expect(ref.repositoryName).to.equal("@repo");
-    expect(((await toPromise(new IncompleteRef(vending).lookup(Name.fromLiteral("widget"), ":"))) as ResolvableRef).name).to.equal(
-      "widget"
-    );
-  });
-
-  it("is completed by the rest of the name, after the separator it was written with", async () => {
+    const completed = scope.complete(Name.fromLiteral("widget"), "/");
+    expect(completed.toUnmaskedString()).to.equal("@acme/widget");
+    expect(((vending.getPrefixMatches(completed) as INamespaceMatch[])[0].ref as ResolvableRef).name).to.equal("@acme/widget");
+    expect(new IncompleteRef(vending).complete(Name.fromLiteral("widget"), ":").toUnmaskedString()).to.equal("widget");
     const pkg = new IncompleteRef(vending, "widget");
-    expect(((await toPromise(pkg.lookup(Name.fromLiteral("1.0.0"), ":"))) as ResolvableRef).name).to.equal("widget:1.0.0");
-    expect(((await toPromise(pkg.lookup(Name.fromLiteral("core"), "/"))) as ResolvableRef).name).to.equal("widget/core");
+    expect(pkg.complete(Name.fromLiteral("1.0.0"), ":").toUnmaskedString()).to.equal("widget:1.0.0");
+    expect(pkg.complete(Name.fromLiteral("core"), "/").toUnmaskedString()).to.equal("widget/core");
     expect(pkg.refused().message).to.equal("'widget' is not a complete reference, so it names no package or files");
   });
 
-  it("lists its children as the repository lists them, handed its name and how it was written", async () => {
+  it("lists its children as the repository lists them, handed its name", async () => {
     const asked: string[] = [];
     class ListingRepository extends VendingRepository {
-      public children(name: string, written: string): Computable<Map<string, Reference>> {
-        asked.push(name, written);
+      public children(name: string): Computable<Map<string, Reference>> {
+        asked.push(name);
         return Computable.resolve(
           new Map<string, Reference>([
             ["widget", new ResolvableRef(this as unknown as RefSource, { name: `${name}/widget`, versionConstraint: undefined })],
@@ -197,9 +202,11 @@ describe("IncompleteRef", () => {
     }
     const scope = new IncompleteRef(new ListingRepository(), "@acme", undefined, "@repo");
     const children = await toPromise(scope.children());
-    expect(asked).to.deep.equal(["@acme", "@repo:@acme"]);
+    expect(asked).to.deep.equal(["@acme"]);
     expect([...children.keys()]).to.deep.equal(["widget", "@inner"]);
     expect((children.get("widget") as ResolvableRef).name).to.equal("@acme/widget");
+    /* With no listing of its own, it lists its children's names, a namespace's ending in `/`. */
+    expect(await toPromise(scope.list())).to.deep.equal(["widget", "@inner/"]);
   });
 
   it("refuses to list a repository that lists nothing, attributed to itself", async () => {
@@ -210,15 +217,12 @@ describe("IncompleteRef", () => {
     );
     expect(err).to.be.instanceOf(RequirementResolutionError);
     expect((err as RequirementResolutionError).refs).to.deep.equal([scope]);
-    expect(err?.message).to.equal("'@repo:@acme' cannot be listed");
+    expect(err?.message).to.equal("'@repo:@acme' is not enumerable: names in it can be looked up, but not listed");
   });
 
   it("vends a publish ref within its namespace, as it does a reference", () => {
     const scope = new IncompleteRef(vending, "@acme", undefined, "@repo");
-    expect(scope.getRepositoryPublishRef(Name.fromLiteral("widget:1.0.0"), "/", "@acme").toString()).to.equal(
-      "@acme:@acme/widget:1.0.0"
-    );
-    expect(scope.getRepositoryPublishRef(Name.fromLiteral("widget:1.0.0"), "/").toString()).to.equal("@repo:@acme/widget:1.0.0");
+    expect(scope.getPublishRef(Name.fromLiteral("widget:1.0.0"), "/").toString()).to.equal("@repo:@acme/widget:1.0.0");
   });
 });
 

@@ -73,14 +73,15 @@ function toPromise<T>(computable: Computable<T>): Promise<T> {
 }
 
 /** Make the context of a `fabr_home` declared as `@fabr-home`. */
-const declaration = (): TargetContext => ({ ...holdsNodes(), name: "@fabr-home" }) as unknown as TargetContext;
+const declaration = (): TargetContext => ({ ...holdsNodes(), name: "@fabr-home", operation: "build" }) as unknown as TargetContext;
 
 const repository = (): FabrHomeRepository =>
   new FabrHomeRepository(declaration(), new AbsolutePathSource(root => new FSFileSource(root)), host);
 
 /** @return the reference `repo` answers `name` with, where that names a package. */
-function packageRef(repo: FabrHomeRepository, name: Name): TargetRef {
-  const ref = repo.lookup(name);
+async function packageRef(repo: FabrHomeRepository, name: Name): Promise<TargetRef> {
+  const [{ ref: entry, rest, retainedPrefix }] = await Computable.resolve(repo.getPrefixMatches(name));
+  const ref = rest.isEmpty() ? entry : entry.find(rest, retainedPrefix);
   if (!(ref instanceof TargetRef)) {
     throw new Error(`'${name.toDisplayString()}' vended no reference to a package`);
   }
@@ -95,7 +96,7 @@ function installed(repo: FabrHomeRepository, ref: TargetRef): Computable<Package
 describe("FabrHomeRepository", () => {
   it("delivers the installed package, its nested node_modules left out, with its installed dependencies", async () => {
     const repo = repository();
-    const reference = packageRef(repo, Name.fromLiteral("@fabr-build/tool"));
+    const reference = await packageRef(repo, Name.fromLiteral("@fabr-build/tool"));
     const delivered = await toPromise(installed(repo, reference));
     expect(delivered.packageName).to.equal("@fabr-build/tool");
     expect(delivered.version).to.equal("1.2.3");
@@ -112,7 +113,7 @@ describe("FabrHomeRepository", () => {
       { "index.mjs": "helper" }
     );
     const repo = repository();
-    const delivered = await toPromise(installed(repo, packageRef(repo, Name.fromLiteral("@fabr-build/tool"))));
+    const delivered = await toPromise(installed(repo, await packageRef(repo, Name.fromLiteral("@fabr-build/tool"))));
     expect(delivered.packages.map(dep => `${dep.packageName}@${dep.version}`)).to.deep.equal(["helper@1.0.0"]);
   });
 
@@ -125,7 +126,7 @@ describe("FabrHomeRepository", () => {
       { "index.js": "helper" }
     );
     const repo = repository();
-    const reference = packageRef(repo, Name.fromLiteral("@fabr-build/tool"));
+    const reference = await packageRef(repo, Name.fromLiteral("@fabr-build/tool"));
     const delivered = await toPromise(installed(repo, reference));
     const tools = reachablePackages([delivered]).filter(pkg => pkg.packageName === "@fabr-build/tool");
     expect(tools).to.have.lengthOf(1);
@@ -141,7 +142,7 @@ describe("FabrHomeRepository", () => {
       ),
       host
     );
-    const delivered = await toPromise(installed(repo, packageRef(repo, Name.fromLiteral("@fabr-build/tool"))));
+    const delivered = await toPromise(installed(repo, await packageRef(repo, Name.fromLiteral("@fabr-build/tool"))));
     for (const [, file] of [...delivered, ...delivered.packages[0]]) {
       expect(file.getAbsPath()?.startsWith(cacheRoot + path.sep)).to.equal(true);
     }
@@ -154,20 +155,26 @@ describe("FabrHomeRepository", () => {
     const repo = repository();
     const step = { kind: "test-step" };
     const [delivered] = (await toPromise(
-      packageRef(repo, Name.fromLiteral("@fabr-build/tool")).withStep(step).materialize(declaration())
+      (await packageRef(repo, Name.fromLiteral("@fabr-build/tool"))).withStep(step).materialize(declaration())
     )) as [PackageFileSet];
     expect(delivered.origin?.kind).to.equal("test-step");
     expect(delivered.origin?.parent?.kind).to.equal("fabr-home");
   });
 
-  it("refuses an override marker: an installed package is not resolved", () => {
-    expect(() => repository().lookup(Name.fromLiteral("@fabr-build/tool!").withMarker())).to.throw(
+  it("refuses an override marker: an installed package is not resolved", async () => {
+    const err = await Computable.resolve(undefined)
+      .then(() => repository().getPrefixMatches(Name.fromLiteral("@fabr-build/tool!").withMarker()))
+      .then(
+        () => undefined,
+        (failure: Error) => failure
+      );
+    expect(err?.message).to.equal(
       "'@fabr-build/tool!' is installed with fabr, not resolved, so an override marker means nothing on it"
     );
   });
 
-  it("names a bare scope as the namespace of it, which a package name goes on from", () => {
-    const scope = repository().lookup(Name.fromLiteral("@fabr-build"));
+  it("names a bare scope as the namespace of it, which a package name goes on from", async () => {
+    const [{ ref: scope }] = await Computable.resolve(repository().getPrefixMatches(Name.fromLiteral("@fabr-build")));
     expect(scope).to.be.instanceOf(IncompleteRef);
     expect((scope as IncompleteRef).name).to.equal("@fabr-build");
   });
@@ -190,15 +197,15 @@ describe("FabrHomeRepository", () => {
     expect(whole).to.equal("fabr's whole installation cannot be listed");
   });
 
-  it("projects into the package after a ':'", () => {
-    const ref = packageRef(repository(), Name.fromLiteral("@fabr-build/tool:lib/x.js"));
+  it("projects into the package after a ':'", async () => {
+    const ref = await packageRef(repository(), Name.fromLiteral("@fabr-build/tool:lib/x.js"));
     expect(ref.name).to.equal("@fabr-build/tool");
     expect(ref.projections).to.have.lengthOf(1);
   });
 
   it("fails for a package not installed with fabr", async () => {
     const repo = repository();
-    const failure = await toPromise(installed(repo, packageRef(repo, Name.fromLiteral("@fabr-build/missing")))).then(
+    const failure = await toPromise(installed(repo, await packageRef(repo, Name.fromLiteral("@fabr-build/missing")))).then(
       () => undefined,
       (err: Error) => err.message
     );
@@ -217,14 +224,14 @@ describe("FabrHomeRepository", () => {
       { "index.js": "native" }
     );
     const repo = repository();
-    const delivered = await toPromise(installed(repo, packageRef(repo, Name.fromLiteral("@fabr-build/native"))));
+    const delivered = await toPromise(installed(repo, await packageRef(repo, Name.fromLiteral("@fabr-build/native"))));
     expect(delivered.dependencies).to.deep.equal([]);
   });
 
   it("names the installed manifest it cannot read", async () => {
     fs.writeFileSync(path.join(root, "node_modules", "helper", "package.json"), JSON.stringify({ version: 1 }));
     const repo = repository();
-    const failure = await toPromise<FileSet>(installed(repo, packageRef(repo, Name.fromLiteral("@fabr-build/tool")))).then(
+    const failure = await toPromise<FileSet>(installed(repo, await packageRef(repo, Name.fromLiteral("@fabr-build/tool")))).then(
       () => undefined,
       (err: Error) => err.message
     );
@@ -234,7 +241,7 @@ describe("FabrHomeRepository", () => {
   it("fails for a required dependency that is not installed", async () => {
     fs.rmSync(path.join(root, "node_modules", "helper"), { recursive: true });
     const repo = repository();
-    const failure = await toPromise<FileSet>(installed(repo, packageRef(repo, Name.fromLiteral("@fabr-build/tool")))).then(
+    const failure = await toPromise<FileSet>(installed(repo, await packageRef(repo, Name.fromLiteral("@fabr-build/tool")))).then(
       () => undefined,
       (err: Error) => err.message
     );

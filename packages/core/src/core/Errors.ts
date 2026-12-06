@@ -427,6 +427,18 @@ export class TargetNotPackageError extends FabrError {
 }
 
 /**
+ * A namespace has no entry of the literal name asked of it, which `reason`
+ * says in the namespace's own terms. A written name that reaches several
+ * sources is judged over all of them, so this one selecting nothing is no
+ * error where another selects something.
+ */
+export class NoEntryError extends FabrError {
+  constructor(public readonly reason: Error) {
+    super(reason.message, reason);
+  }
+}
+
+/**
  * A repository failure attributed to the written references it traces back
  * to: the underlying error (a 404 for a package version, say) wrapped with the references
  * whose requirement, or whose closure's root requirement, it arose from. Their

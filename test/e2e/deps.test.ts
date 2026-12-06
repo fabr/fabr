@@ -61,6 +61,19 @@ function deps(...names: string[]): { stdout: string; stderr: string; status: num
 }
 
 describe("e2e: fabr deps", () => {
+  it("shows each catalog a name names with what it pins, one or several", () => {
+    const catalogs = {
+      ...FILES,
+      "PROJECT.fabr": `${PROJECT}catalog cats/c { deps = deps_lib; }\ncatalog cats/d { deps = deps_helper; }\nCATS = cats/c cats/d;\n`,
+    };
+    for (const name of ["cats/*", "CATS"]) {
+      const result = runFabr(catalogs, ["deps", name]);
+      expect(result.status, result.stderr).to.equal(0);
+      expect(result.stdout, name).to.match(/cats\/c\n│ +└── deps_lib/);
+      expect(result.stdout, name).to.match(/cats\/d\n +└── deps_helper/);
+    }
+  });
+
   it("prints a target's dependency tree without building the target", () => {
     const result = deps("deps_app");
     expect(result.status, result.stderr).to.equal(0);
@@ -285,11 +298,14 @@ describe("e2e: fabr deps", () => {
     expect(result.stderr).to.contain("'deps_app:index.js' selects files of 'deps_app'");
   });
 
-  it("refuses a pattern or a path, which names files rather than a target", () => {
-    for (const name of ["deps_*", "./app"]) {
+  it("refuses a path, which names files rather than a target, and a pattern matching nothing", () => {
+    for (const [name, message] of [
+      ["./app", "'./app' names files, not a target or a package"],
+      ["deps_*", "'deps_*' matched nothing"],
+    ]) {
       const result = deps(name);
       expect(result.status).to.not.equal(0);
-      expect(result.stderr).to.contain(`'${name}' is not a name the project declares`);
+      expect(result.stderr).to.contain(message);
       expect(result.stdout).to.not.contain("No dependencies");
     }
   });

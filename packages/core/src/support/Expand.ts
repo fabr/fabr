@@ -44,16 +44,20 @@ import { toleratingFailure } from "../core/Errors";
 export type ExpandFn = (file: IFile) => Computable<FileSet>;
 
 /**
- * List the probes of a pattern: the prefixes that may name an archive file
- * with more of the pattern after it. For each separator with pattern after it,
- * the pattern up to the separator ({@link Name.componentPrefixes}), in slash
- * form, so a probe's matches are named by their paths.
+ * List the probes of a pattern: the prefixes that may name an archive file,
+ * or a namespace's child, with more of the pattern after it. For each
+ * separator with pattern after it, the pattern up to the separator
+ * ({@link Name.componentPrefixes}), in slash form, so a probe's matches are
+ * named by their paths.
  *
- * A prefix whose last component contains `**` is left out, so a recursive glob
- * never probes the files it sweeps. The list stops at a component holding an
- * unsubstituted `${var}`. A probe carries no rename or constraints.
+ * A prefix whose last component contains `**` is a probe only where
+ * `crossing`: an archive is opened only where the pattern names into it, so a
+ * recursive glob never probes the files it sweeps, while `**` crosses into a
+ * namespace's children as it crosses directories. The list stops at a
+ * component holding an unsubstituted `${var}`. A probe carries no rename or
+ * constraints.
  */
-export function descentPrefixes(pattern: Name): Name[] {
+export function descentPrefixes(pattern: Name, crossing = false): Name[] {
   const components = pattern.components();
   const prefixes = pattern.componentPrefixes();
   const probes: Name[] = [];
@@ -61,7 +65,7 @@ export function descentPrefixes(pattern: Name): Name[] {
     if (components[i].hasVarSubst()) {
       break;
     }
-    if (!prefixes[i].isEmpty() && !components[i].getGlobUnits().some(unit => unit.includes("**"))) {
+    if (!prefixes[i].isEmpty() && (crossing || !components[i].getGlobUnits().some(unit => unit.includes("**")))) {
       probes.push(prefixes[i]);
     }
   }

@@ -23,13 +23,14 @@ import { expect } from "chai";
 import {
   Computable,
   Credential,
+  holdsNodes,
+  INamespaceMatch,
   Name,
+  Namespace,
   NamespaceRef,
   parseName,
-  IncompleteRef,
   SecureString,
   TargetContext,
-  holdsNodes,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { codeArtifactToken, endpointUrl, formatCredential, tokenRequest, toCodeArtifactToken } from "./CodeArtifact";
@@ -49,8 +50,10 @@ function stubRef(
   return { name, repositoryName, withRepositoryName: (written: string) => stubRef(name, written) };
 }
 const STUB = {
-  lookup: (name: Name) => stubRef(name.toUnmaskedString()),
-  getRepositoryPublishRef: (name: Name) => stubRef(name.toUnmaskedString()),
+  getPrefixMatches: (name: Name) => [
+    { name: name.toUnmaskedString(), retainedPrefix: "", rest: Name.fromLiteral(""), ref: stubRef(name.toUnmaskedString()) },
+  ],
+  getPublishRef: (name: Name) => stubRef(name.toUnmaskedString()),
 };
 
 /** A context recording each repository the account makes: its type, name, url and credential. */
@@ -69,14 +72,20 @@ function makingContext(
   } as unknown as TargetContext;
 }
 
-/** Look `name`, written after `separator`, up in `source`, a {@link NamespaceRef}. */
-function refIn(source: unknown, name: Name, separator: ":" | "/"): Computable<unknown> {
-  return (source as NamespaceRef).lookup(name, separator);
+/** Get the namespace `path` names in `account`, one level at a time, each made as asking for it makes it. */
+function namespaceAt(account: AwsAccount, ...path: string[]): Computable<Namespace> {
+  return path.reduce(
+    (at, part) =>
+      at.then(namespace =>
+        Computable.resolve(namespace.getPrefixMatches(Name.fromLiteral(part))).then(([match]) => (match.ref as NamespaceRef).namespace)
+      ),
+    Computable.resolve<Namespace>(account)
+  );
 }
 
-/** Vend the reference `name`, written after `@aws:`, makes in `account`, as looking it up does. */
-function refOf(account: AwsAccount, name: string): Computable<unknown> {
-  return refIn(new NamespaceRef(account, "@aws"), parseName(name), ":");
+/** Get what `namespace` answers `name`, written after it, with. */
+function matchIn(namespace: Computable<Namespace>, name: string): Computable<INamespaceMatch> {
+  return namespace.then(found => Computable.resolve(found.getPrefixMatches(parseName(name))).then(([match]) => match));
 }
 
 const failureOf = (outcome: unknown): Promise<Error | undefined> =>
@@ -202,9 +211,8 @@ describe("an account's CodeArtifact repositories", () => {
       accountId: "123456789012",
       repositoryTypes: TYPES,
     });
-    const npm = (await refOf(account, "codeartifact:acme:shared:npm")) as IncompleteRef;
-    await refOf(account, "codeartifact:acme:shared:npm:lodash:4.17.21");
-    await refOf(account, "codeartifact:acme:shared:maven:org.slf4j:slf4j-api:2.0.13");
+    await namespaceAt(account, "codeartifact", "acme", "shared", "npm");
+    await namespaceAt(account, "codeartifact", "acme", "shared", "maven");
     expect(made.map(({ type, name, url }) => ({ type, name, url }))).to.deep.equal([
       {
         type: "npm_repository",
@@ -217,7 +225,22 @@ describe("an account's CodeArtifact repositories", () => {
         url: "https://acme-123456789012.d.codeartifact.eu-west-2.amazonaws.com/maven/shared/",
       },
     ]);
-    expect(npm.toString()).to.equal("@aws:codeartifact:acme:shared:npm");
+  });
+
+  it("are publish destinations through the account, the endpoint vending the publish ref", async () => {
+    const account = new AwsAccount({
+      name: "@aws",
+      context: makingContext([]),
+      signer: new RequestSigner(undefined),
+      credentials: "profile:default",
+      region: "eu-west-2",
+      accountId: "123456789012",
+      repositoryTypes: TYPES,
+    });
+    const ref = await Computable.resolve(
+      new NamespaceRef(account, "@aws").getPublishRef(parseName("codeartifact:acme:shared:npm:pkg:1.0.0"), ":")
+    );
+    expect([ref.name, ref.repositoryName]).to.deep.equal(["pkg:1.0.0", "@aws:codeartifact:acme:shared:npm"]);
   });
 
   it("are another account's domain's where the owner is named", async () => {
@@ -230,7 +253,7 @@ describe("an account's CodeArtifact repositories", () => {
       region: "eu-west-2",
       repositoryTypes: TYPES,
     });
-    await refOf(account, "111122223333:codeartifact:acme:shared:npm:lodash:4.17.21");
+    await namespaceAt(account, "111122223333", "codeartifact", "acme", "shared", "npm");
     expect(made.map(({ name, url }) => ({ name, url }))).to.deep.equal([
       {
         name: "111122223333:codeartifact:acme:shared:npm",
@@ -291,8 +314,8 @@ describe("an account's CodeArtifact repositories", () => {
         endpoint,
         repositoryTypes: TYPES,
       });
-      await refOf(account, "codeartifact:acme:shared:npm:lodash:4.17.21");
-      await refOf(account, "codeartifact:acme:shared:maven:org.slf4j:slf4j-api:2.0.13");
+      await namespaceAt(account, "codeartifact", "acme", "shared", "npm");
+      await namespaceAt(account, "codeartifact", "acme", "shared", "maven");
       expect(made.map(({ name }) => name)).to.deep.equal(["codeartifact:acme:shared:npm", "codeartifact:acme:shared:maven"]);
       expect(asked).to.have.lengthOf(1);
       expect(asked[0].body).to.equal("Action=GetCallerIdentity&Version=2011-06-15");
@@ -310,7 +333,7 @@ describe("an account's CodeArtifact repositories", () => {
         endpoint,
         repositoryTypes: TYPES,
       });
-      expect((await failureOf(refOf(account, "codeartifact:acme:shared:npm:x:1")))?.message).to.equal(
+      expect((await failureOf(namespaceAt(account, "codeartifact", "acme", "shared", "npm")))?.message).to.equal(
         "STS refused to say which account @aws's credentials sign in to (403)"
       );
     });
@@ -326,7 +349,7 @@ describe("an account's CodeArtifact repositories", () => {
       accountId: "123456789012",
       repositoryTypes: TYPES,
     });
-    expect((await failureOf(refOf(account, "codeartifact:acme:shared:pypi:requests:2")))?.message).to.equal(
+    expect((await failureOf(namespaceAt(account, "codeartifact", "acme", "shared", "pypi")))?.message).to.equal(
       "AWS_REPOSITORY_TYPES names no repository type for pypi, which '@aws:codeartifact:acme:shared:pypi' is"
     );
   });
@@ -341,10 +364,9 @@ describe("an account's CodeArtifact repositories", () => {
       region: "us-east-1",
       repositoryTypes: TYPES,
     });
-    const shared = (await refOf(account, "codeartifact:acme:shared")) as NamespaceRef;
+    const shared = (await matchIn(namespaceAt(account, "codeartifact", "acme"), "shared")).ref as NamespaceRef;
     expect(shared).to.be.instanceOf(NamespaceRef);
-    expect(shared.toString()).to.equal("@aws:codeartifact:acme:shared");
-    expect(shared.refused().message).to.include("'@aws:codeartifact:acme:shared' names a namespace, not a package or files");
+    expect(shared.refused().message).to.include("names a namespace, not a package or files");
     expect(made).to.deep.equal([]);
   });
 });

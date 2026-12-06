@@ -224,7 +224,7 @@ describe("repository paths and checksums", () => {
 describe("classified members", () => {
   /* A writer to vend refs from: these tests only package. */
   const writer: RepositoryWriter = {
-    package: () => Computable.resolve<PublishableFileSet[]>([]),
+    package: () => Computable.reject<PublishableFileSet>(new Error("not packaged here")),
     publish: () => Computable.resolve<PublishStatus>("published"),
   };
   const ref = (variant?: string): MavenPublishRef =>
@@ -366,7 +366,7 @@ describe("classified members", () => {
 
 describe("signed members", () => {
   const writer: RepositoryWriter = {
-    package: () => Computable.resolve<PublishableFileSet[]>([]),
+    package: () => Computable.reject<PublishableFileSet>(new Error("not packaged here")),
     publish: () => Computable.resolve<PublishStatus>("published"),
   };
   const ref = (variant?: string): MavenPublishRef =>

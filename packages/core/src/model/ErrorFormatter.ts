@@ -208,7 +208,8 @@ export class DiagnosticErrorFormatter implements ErrorFormatter {
       return this.describeNoRule(cause);
     }
     if (cause instanceof RequirementResolutionError) {
-      return this.describeRequirement(cause, owner);
+      /* A written name that failed to resolve is located where it was written. */
+      return cause.cause instanceof NameResolutionError ? this.describe(cause.cause, owner) : this.describeRequirement(cause, owner);
     }
     if (cause instanceof CircularDependencyError) {
       return this.describeCircular(cause);

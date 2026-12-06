@@ -19,7 +19,7 @@
 
 import type { SecureString } from "../core/SecureString";
 import { Computable } from "../core/Computable";
-import { FileSet } from "../core/FileSet";
+import { FileSet, FileSource } from "../core/FileSet";
 import {
   Dependency,
   dependencyName,
@@ -32,6 +32,7 @@ import {
 } from "../core/PackageFileSet";
 import { TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
 import { Namespace, SourceRef } from "../core/Namespace";
+import { DefaultNamespace } from "../core/DefaultNamespace";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { ResolvedCollection } from "../resolver/Types";
 import { describeProvenance } from "../core/Provenance";
@@ -40,8 +41,8 @@ import type { Credential } from "../core/Credential";
 import { Name } from "../core/Name";
 import { compareText } from "../support/Functional";
 import { Reference } from "../core/Reference";
-import { ResolutionSpec, ResolvedRequirements, TargetContext } from "../context/index";
-import { BUILD_OVERRIDE, isFilesOperation } from "../model/Constraints";
+import { RequiredSources, ResolutionSpec, ResolvedRequirements, TargetContext, Unmaterialized } from "../context/index";
+import { BUILD_OVERRIDE, isFilesOperation, isContentOperation } from "../model/Constraints";
 import { pinnedAlone, readForFiles } from "../context/CollectionPoint";
 import { resolveSelection } from "../resolver/PackageResolver";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
@@ -79,13 +80,15 @@ interface ResolvedCatalog {
  * under `run`, the target the entry names, see {@link memberTarget}). The
  * catalog fetches and builds nothing of its own.
  */
-export class CatalogRepository implements Namespace, TargetSource {
+export class CatalogRepository extends DefaultNamespace implements TargetSource {
   constructor(
     /** The catalog declaration's context, in the configuration this instance was made in. */
     private readonly context: TargetContext,
     /* The entries as each of a consumer's collections resolved them. */
     private readonly sides: ReadonlyMap<UsedFor, ResolvedCatalog>
-  ) {}
+  ) {
+    super();
+  }
 
   private get catalogName(): string {
     return this.context.name;
@@ -136,36 +139,28 @@ export class CatalogRepository implements Namespace, TargetSource {
     return entry;
   }
 
-  /**
-   * Look up a member ({@link memberRef}). The member's address is the literal up to
-   * the first `:`, so a `/` in a scoped name (`@types/node`) is part of it; a
-   * `:tail` after it projects into the member. A `?` or `!` ending the address
-   * is the reference's marker; after a projection it is part of the pattern.
-   */
-  public lookup(name: Name): TargetRef {
-    /* A projection: any `?` or `!` is the pattern's. */
-    const lit = name.getLiteralPrefix();
-    const colon = lit.indexOf(":");
-    if (colon !== -1) {
-      return this.memberRef(lit.substring(0, colon)).find(name.substring(colon + 1));
-    }
-    const override = name.getMarker();
-    const member = name.withoutMarker();
-    const renameTo = member.getRenameTo()?.toUnmaskedString();
-    const ref = this.memberRef(member.toBaseString());
-    const renamed = renameTo === undefined ? ref : ref.withRenameTo(renameTo);
-    return override === undefined ? renamed : renamed.marked(override);
+  /** Look up the member `address` ({@link memberRef}), or undefined where the catalog has none. */
+  protected lookup(address: string): TargetRef | undefined {
+    return this.sides.get("build")!.entries.has(address) ? this.memberRef(address) : undefined;
   }
 
-  /** List the catalog's members by address, in code-unit order, fetching and
-   *  building nothing. Rejects for any namespace but the whole catalog. */
-  public children(namespace: string): Computable<Map<string, Reference>> {
-    if (namespace !== "") {
-      return Computable.reject(new FabrError(`Catalog ${this.catalogName} has no namespace '${namespace}'`));
+  /** Get the catalog's members' addresses, in code-unit order; none under an
+   *  operation whose children are not content. */
+  protected override getNames(): string[] {
+    if (!isContentOperation(this.context.operation)) {
+      return [];
     }
-    return Computable.resolve(
-      new Map(
-        [...this.sides.get("build")!.entries.keys()].sort(compareText).map((name): [string, Reference] => [name, this.memberRef(name)])
+    return [...this.sides.get("build")!.entries.keys()].sort(compareText);
+  }
+
+  /** Make the error for a name that is no member, listing the members. */
+  protected override unknownName(name: Name): Error {
+    const address = name.withoutMarker().getLiteralPrefix().split(":")[0];
+    const { entries } = this.sides.get("build")!;
+    return new RequirementResolutionError(
+      [new TargetRef(this, address)],
+      new FabrError(`Catalog ${this.catalogName} has no member '${address}'`).withHelp(
+        entries.size > 0 ? `it pins: ${[...entries.keys()].sort().join(", ")}` : "the catalog pins nothing"
       )
     );
   }
@@ -347,22 +342,29 @@ function createCatalog(
   context: TargetContext,
   _url: SecureString | undefined,
   _credential: Credential | undefined,
-  requirements: ResolvedRequirements
+  requirements: Unmaterialized<Record<string, RequiredSources>>
 ): Computable<Namespace> {
   return Computable.resolve(undefined).then(
     () =>
       new CatalogRepository(
         context,
-        new Map([...SIDE_REQUIREMENTS].map(([side, requirement]) => [side, catalogOf(context.name, requirements, requirement)]))
+        new Map(
+          [...SIDE_REQUIREMENTS].map(([side, requirement]) => [side, catalogOf(context.name, requirements.resolved, requirement)])
+        )
       )
   );
 }
 
-export const catalogRepositoryRegistration: RepositoryRegistration = {
-  type: "catalog",
+/** The implementation STD.fabr's `repository` declaration names. */
+const catalogImplementation = {
   requirements: catalogRequirements,
   provider: createCatalog,
-};
+  /* Every package the catalog pins, with what each requires, fetched as its `deps` are collected. */
+  build(_repository: Namespace, requirements: Unmaterialized<Record<string, RequiredSources>>): Computable<FileSource[]> {
+    return requirements.materialize(SIDE_REQUIREMENTS.get("build")!) as Computable<FileSource[]>;
+  },
+} satisfies RepositoryImplementation;
 
-/** The implementation STD.fabr's `repository` declaration names. */
-export default { requirements: catalogRequirements, provider: createCatalog } satisfies RepositoryImplementation;
+export const catalogRepositoryRegistration: RepositoryRegistration = { type: "catalog", ...catalogImplementation };
+
+export default catalogImplementation;

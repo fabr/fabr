@@ -20,7 +20,6 @@
 import {
   Reference,
   ResolvedRequirements,
-  hasOwnRequirements,
   ownRequirements,
   Package,
   nodeNaming,
@@ -55,6 +54,8 @@ import {
   walkedEdges,
   WalkedEdge,
   isBuild,
+  nameEdges,
+  soleTarget,
 } from "@fabr-build/core";
 
 /** What a line of the tree may be marked with, and what each mark means. */
@@ -198,14 +199,14 @@ export function sectionsOf(
   if (!isDenoted(resolved)) {
     return { title, ...declaredAsWritten(resolved), readFiles };
   }
-  const denoted = resolved.denoted;
-  const [only] = denoted;
-  if (denoted.length === 1 && hasOwnRequirements(only)) {
+  /* One target is shown as what it requires, by the property each is read from; anything else as the walk of it starts. */
+  const only = soleTarget(resolved);
+  if (only !== undefined) {
     return { title, ...requiredAsWritten(only, readFiles), readFiles };
   }
   return {
     title,
-    parts: new Map([["", edgesOf(resolved.entries.get("") ?? []).map(edge => ({ edge, whole: false }))]]),
+    parts: new Map([["", nameEdges(resolved, target => readFiles.get(target) ?? [])]]),
     conflicts: resolved.conflicts,
     readFiles,
   };

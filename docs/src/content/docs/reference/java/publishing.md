@@ -56,12 +56,15 @@ uploaded last of all, after its checksums, so a version is visible only once eve
 there. An entry whose POM is already in the repository is reported as already synced, and nothing
 is uploaded.
 
-`fabr build release` produces all of these without uploading, under the release's name:
+`fabr build release` produces all of these without uploading. `fabr ls release` lists the
+entries, and `fabr ls` of an entry lists its files:
 
 ```sh
 fabr ls release
-# @corp/com.example/greeter/1.0.0/com/example/greeter/1.0.0/greeter-1.0.0.jar
-# @corp/com.example/greeter/1.0.0/com/example/greeter/1.0.0/greeter-1.0.0.pom
+# @corp:com.example/greeter:1.0.0
+fabr ls release:@corp:com.example/greeter:1.0.0
+# com/example/greeter/1.0.0/greeter-1.0.0.jar
+# com/example/greeter/1.0.0/greeter-1.0.0.pom
 # …
 ```
 

@@ -18,12 +18,13 @@
  */
 
 import crypto from "crypto";
+import { isContentOperation } from "../model/Constraints";
 import { Computable } from "../core/Computable";
 import { FabrError, IntegrityError } from "../core/Errors";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
 import { ResolvedNode } from "../core/PackageFileSet";
-import type { Miss, Reference } from "../core/Reference";
-import { Namespace } from "../core/Namespace";
+import type { Reference } from "../core/Reference";
+import { INamespaceMatch, Namespace } from "../core/Namespace";
 import { TargetRef, TargetSource } from "../core/TargetRef";
 import { HASH_ALGORITHM } from "../core/FSWrapper";
 import { Name } from "../core/Name";
@@ -66,30 +67,29 @@ class FetchSource implements Namespace, TargetSource {
   ) {}
 
   /**
-   * Vend a reference to the table, selecting from it by `name`. A slash-form
-   * reference (`@dl/sub/b.tgz`, `written` ending in `/`) keeps `written` in
-   * the names it selects. Where `name` is literal, selecting nothing is an
-   * error.
+   * Answer `name` with the table, the whole of `name` a projection selecting
+   * from it: written after a `/` (`@dl/sub/b.tgz`), the names it selects keep
+   * what was written before it.
    */
-  public lookup(name: Name, written: string): TargetRef {
-    const prefix = written.endsWith("/") ? written : "";
-    const miss: Miss | undefined = name.hasGlob()
-      ? undefined
-      : selected => (selected ? undefined : new FabrError(`Unable to resolve '${written}${name.toDisplayString()}'`));
-    return new TargetRef(this, TABLE).find(name, prefix, miss);
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
+    return [{ name: "", retainedPrefix: "", rest: name, ref: new TargetRef(this, TABLE) }];
   }
 
   /** List the table's members by path, in code-unit order, downloading
    *  nothing. Rejects for any namespace but the whole table. */
-  public children(namespace: string, written: string): Computable<Map<string, Reference>> {
-    if (namespace !== "") {
-      return Computable.reject(new FabrError(`${this.declaredName} has no namespace '${namespace}'`));
+  public children(within: string): Computable<Map<string, Reference>> {
+    /* Its children are content: under another operation it has none. */
+    if (!isContentOperation(this.context.operation)) {
+      return Computable.resolve(new Map<string, Reference>());
+    }
+    if (within !== "") {
+      return Computable.reject(new FabrError(`${this.declaredName} has no namespace '${within}'`));
     }
     return Computable.resolve(
       new Map(
         [...this.members.keys()]
           .sort(compareText)
-          .map((path): [string, Reference] => [path, this.lookup(Name.fromLiteral(path), written)])
+          .map((path): [string, Reference] => [path, new TargetRef(this, TABLE).find(Name.fromLiteral(path))])
       )
     );
   }

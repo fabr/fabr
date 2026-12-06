@@ -39,6 +39,8 @@ import {
   HttpStatusError,
   IFetchRequest,
   IFile,
+  INamespaceMatch,
+  IncompleteRef,
   IRequirementEdge,
   IResolutionOrigin,
   LogFormatter,
@@ -46,23 +48,22 @@ import {
   MemoryFile,
   MVSResolution,
   Name,
+  Namespace,
   PackageFileSet,
   PackageIdentity,
   parseName,
   parseRouteKey,
   parseVersion,
-  IncompleteRef,
+  Reference,
   RefSource,
-  Namespace,
   RepositoryGroup,
   RepositoryPublishRef,
-  ResolvableRef,
-  TargetRef,
   Requirement,
   RequirementResolutionError,
   ResolutionContext,
   ResolutionOptions,
   ResolutionWalkError,
+  ResolvableRef,
   ROOT_REQUIRER,
   SecureString,
   Selected,
@@ -88,8 +89,14 @@ import {
   unsupportedPlatformReason,
 } from "./NPMProtocol";
 
+/** Look `name` up in `repo` as a reference written after the repository's name is: its entry, the rest of the name projected over it. */
+function lookUp(repo: Namespace, name: Name): Reference {
+  const [{ ref, rest, retainedPrefix }] = repo.getPrefixMatches(name) as INamespaceMatch[];
+  return rest.isEmpty() ? ref : ref.find(rest, retainedPrefix);
+}
+
 /** `ref` as the package reference a test vends it as. */
-function refOf(ref: ResolvableRef | IncompleteRef | TargetRef): ResolvableRef {
+function refOf(ref: Reference): ResolvableRef {
   if (!(ref instanceof ResolvableRef)) {
     throw new Error(`'${ref.toString()}' names no requirement`);
   }
@@ -524,7 +531,7 @@ describe("cyclic dependency closures through resolve + materialize", () => {
       [`${REG}/tarball/pong.tgz`]: packageTarball("pong.marker"),
     };
     const repo = npmRepository(REG, fakeContext("build", served, []));
-    const ref = refOf(repo.lookup(Name.fromLiteral("ping:1.0.0")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("ping:1.0.0")));
 
     const [delivered] = await toPromise(drive(repo, [ref]));
     const ping = delivered as PackageFileSet;
@@ -570,7 +577,7 @@ describe("NPMRepository package extensions", () => {
 
   async function cssOf(extensions: PackageExtensions): Promise<PackageFileSet> {
     const repo = npmRepository(REG, fakeContext("build", served, []), extensions);
-    const refs = [refOf(repo.lookup(Name.fromLiteral("widget:1.0.0"))), refOf(repo.lookup(Name.fromLiteral("react:18.0.0")))];
+    const refs = [refOf(lookUp(repo, Name.fromLiteral("widget:1.0.0"))), refOf(lookUp(repo, Name.fromLiteral("react:18.0.0")))];
     const [widget] = await toPromise(drive(repo, refs));
     return (widget as PackageFileSet).packages[0];
   }
@@ -602,7 +609,7 @@ describe("NPMRepository resolveAll under files", () => {
       [`${REG}/tarball/2.4.1.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, served, fetched));
-    const ref = refOf(repo.lookup(Name.fromLiteral("@parcel/watcher:2.4.1")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("@parcel/watcher:2.4.1")));
 
     const [delivered] = await toPromise(drive(repo, [ref]));
 
@@ -641,7 +648,7 @@ describe("NPMRepository resolveAll under files", () => {
     const repo = new NPMRepository(SecureString.masked(REG, "${ENV.REGISTRY}"), context, null, NO_PACKAGE_EXTENSIONS);
     machineryContexts.set(repo, context);
     for (const name of ["near:1.0.0", "far:1.0.0"]) {
-      await toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral(name)))]));
+      await toPromise(drive(repo, [refOf(lookUp(repo, Name.fromLiteral(name)))]));
     }
     expect(fetched).to.include.members([`${REG}/tarball/near.tgz`, "https://cdn.example.net/far.tgz"]);
     expect(shown).to.include.members(["${ENV.REGISTRY}/tarball/near.tgz", "https://cdn.example.net/far.tgz"]);
@@ -684,7 +691,7 @@ describe("NPMRepository resolveAll under files", () => {
       [`${REG}/tarball/1.2.0.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, served, fetched));
-    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:^1.2.0")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("left-pad:^1.2.0")));
 
     await toPromise(drive(repo, [ref]));
 
@@ -693,7 +700,7 @@ describe("NPMRepository resolveAll under files", () => {
 
   it("rejects projecting into a floorless version", async () => {
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, {}, []));
-    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:*")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("left-pad:*")));
 
     const err = await rejection(() => drive(repo, [ref]));
     expect(err.message).to.match(/without a version lower bound/);
@@ -723,7 +730,7 @@ describe("NPMRepository file requests", () => {
     /* left-pad@1.2.0's dependency is not served: walking its closure would
      * reject with 'unexpected fetch'. */
     const repo = npmRepository(REG, fakeContext("build", served, fetched));
-    const [delivered] = await collect(repo, [refOf(repo.lookup(parseName("left-pad:1.2.0:index.js")))]);
+    const [delivered] = await collect(repo, [refOf(lookUp(repo, parseName("left-pad:1.2.0:index.js")))]);
 
     expect(delivered).to.be.instanceOf(FileSetRef);
     const base = (delivered as FileSetRef).source;
@@ -736,8 +743,8 @@ describe("NPMRepository file requests", () => {
     const fetched: string[] = [];
     const repo = npmRepository(REG, fakeContext("build", served, fetched));
     const [files, app] = await collect(repo, [
-      refOf(repo.lookup(parseName("left-pad:1.2.0:index.js"))),
-      refOf(repo.lookup(parseName("app:1.0.0"))),
+      refOf(lookUp(repo, parseName("left-pad:1.2.0:index.js"))),
+      refOf(lookUp(repo, parseName("app:1.0.0"))),
     ]);
 
     expect((files as FileSetRef).source).to.not.be.instanceOf(PackageFileSet);
@@ -747,7 +754,7 @@ describe("NPMRepository file requests", () => {
 
   it("stays a package request where its consumer keeps the package", async () => {
     const repo = npmRepository(REG, fakeContext("build", served, []));
-    const ref = refOf(repo.lookup(parseName("left-pad:1.3.0:index.js")));
+    const ref = refOf(lookUp(repo, parseName("left-pad:1.3.0:index.js")));
     const [delivered] = await collect(repo, [ref], false);
 
     expect((delivered as FileSetRef).source).to.be.instanceOf(PackageFileSet);
@@ -908,40 +915,39 @@ describe("NPMRepository lowestAvailable", () => {
 describe("NPMRepository children", () => {
   it("vends a name stating no version as an incomplete reference, for the rest of the name to complete", async () => {
     const repo = npmRepository(REG, fakeContext("build", {}, []));
-    const namespace = repo.lookup(parseName("left-pad"));
+    const namespace = lookUp(repo, parseName("left-pad"));
     expect(namespace).to.be.instanceOf(IncompleteRef);
     expect((namespace as IncompleteRef).name).to.equal("left-pad");
     /* The rest of the name completes it. */
-    const completed = await toPromise((namespace as IncompleteRef).lookup(parseName("1.6.0"), ":"));
-    expect(refOf(completed as ResolvableRef).toString()).to.equal("left-pad:1.6.0");
+    const completed = lookUp(repo, (namespace as IncompleteRef).complete(parseName("1.6.0"), ":"));
+    expect(refOf(completed).toString()).to.equal("left-pad:1.6.0");
     /* A marker or a rename still asks for a package, which needs a version. */
-    expect(repo.lookup(parseName("left-pad!"))).to.be.instanceOf(ResolvableRef);
-    expect(repo.lookup(parseName("left-pad -> pad"))).to.be.instanceOf(ResolvableRef);
+    expect(lookUp(repo, parseName("left-pad!"))).to.be.instanceOf(ResolvableRef);
+    expect(lookUp(repo, parseName("left-pad -> pad"))).to.be.instanceOf(ResolvableRef);
   });
 
-  it("lists a package's published versions newest first, each pinned exactly, from a fresh packument", async () => {
+  it("lists a package's published versions newest first, from a fresh packument, and takes none as children", async () => {
     const fetched: string[] = [];
     const served = { [`${REG}/left-pad`]: packumentOf("left-pad", ["1.0.0", "2.0.0", "1.6.0"]) };
     const repo = npmRepository(REG, fakeContext("build", served, fetched));
+    const pkg = new IncompleteRef(repo, "left-pad", undefined, "@npm");
 
-    const children = await toPromise(new IncompleteRef(repo, "left-pad", undefined, "@npm").children());
-
-    expect([...children.keys()]).to.deep.equal(["2.0.0", "1.6.0", "1.0.0"]);
-    const pinned = children.get("1.6.0") as ResolvableRef;
-    expect(pinned.toString()).to.equal("left-pad:1.6.0");
+    expect(await toPromise(pkg.list())).to.deep.equal(["2.0.0", "1.6.0", "1.0.0"]);
     expect(fetched).to.deep.equal([`${REG}/left-pad`]);
+    const refused = await rejection(() => toPromise(pkg.children()));
+    expect(refused.message).to.equal("'left-pad' names no version");
   });
 
   it("refuses to list a package the registry does not have, a scope, or the whole registry", async () => {
     const url = `${REG}/no-such-package-xyzzy`;
     const repo = npmRepository(REG, fakeContext("build", { [url]: new HttpStatusError(404, url) }, []));
 
-    const missing = await rejection(() => toPromise(new IncompleteRef(repo, "no-such-package-xyzzy").children()));
+    const missing = await rejection(() => toPromise(new IncompleteRef(repo, "no-such-package-xyzzy").list()));
     expect(missing).to.be.instanceOf(RequirementResolutionError);
     expect(missing.message).to.equal("no package 'no-such-package-xyzzy' is published");
-    const whole = await rejection(() => toPromise(new IncompleteRef(repo).children()));
+    const whole = await rejection(() => toPromise(new IncompleteRef(repo).list()));
     expect(whole.message).to.equal(`the registry at ${REG} cannot list every package it holds`);
-    const scope = await rejection(() => toPromise(new IncompleteRef(repo, "@types").children()));
+    const scope = await rejection(() => toPromise(new IncompleteRef(repo, "@types").list()));
     expect(scope.message).to.equal(`the registry at ${REG} cannot list every package in @types`);
   });
 });
@@ -1085,7 +1091,7 @@ function npmrcContext(npmrc?: string): TargetContext {
 
 /** A publish coordinate: an address (`name:version`) vended by its npm destination. */
 function coord(destination: NPMRepository, literal: string): RepositoryPublishRef {
-  return destination.getRepositoryPublishRef(Name.fromLiteral(literal));
+  return destination.getPublishRef(Name.fromLiteral(literal));
 }
 
 function publishFileSet(entries: Record<string, string>): FileSet {
@@ -1130,29 +1136,27 @@ function captureServer(
   });
 }
 
-describe("NPMRepository getRepositoryPublishRef", () => {
+describe("NPMRepository getPublishRef", () => {
   const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
 
   it("vends a publish ref for a scoped name:version with an exact version", () => {
-    const ref = repo.getRepositoryPublishRef(Name.fromLiteral("@fabr/core:1.2.3"));
+    const ref = repo.getPublishRef(Name.fromLiteral("@fabr/core:1.2.3"));
     expect(ref.source).to.equal(repo);
     expect(ref.toString()).to.equal("@fabr/core:1.2.3");
   });
 
   it("rejects a coordinate that names no version", () => {
-    expect(() => repo.getRepositoryPublishRef(Name.fromLiteral("@fabr/core"))).to.throw(/must name a version/);
+    expect(() => repo.getPublishRef(Name.fromLiteral("@fabr/core"))).to.throw(/must name a version/);
   });
 
   it("rejects a range where a coordinate must pin an exact version", () => {
-    expect(() => repo.getRepositoryPublishRef(Name.fromLiteral("@fabr/core:^1.0.0"))).to.throw(
-      /'\^1.0.0' is not an exact package version/
-    );
+    expect(() => repo.getPublishRef(Name.fromLiteral("@fabr/core:^1.0.0"))).to.throw(/'\^1.0.0' is not an exact package version/);
   });
 
   it("names a truncated version as not a version, not as a range", () => {
     /* `0.3` is a valid range (0.3.x) to semver, but the writer meant a version;
      * the message must say what to write, not that a range was found. */
-    expect(() => repo.getRepositoryPublishRef(Name.fromLiteral("@fabr/core:0.3"))).to.throw(/'0.3' is not an exact package version/);
+    expect(() => repo.getPublishRef(Name.fromLiteral("@fabr/core:0.3"))).to.throw(/'0.3' is not an exact package version/);
   });
 });
 
@@ -1164,17 +1168,15 @@ describe("NPMRepository publish", () => {
      * of generated `.d.ts` stubs did. */
     const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
     const demo = coord(repo, "demo:1.2.3");
-    const [carrier] = await repo.package(
-      [
-        {
-          destination: demo,
-          content: publishFileSet({
-            "package.json": JSON.stringify({ name: "demo", version: "0.0.0-dev" }),
-            "a/runner.d.ts": "export {};\n",
-            "b/runner.d.ts": "export {};\n",
-          }),
-        },
-      ],
+    const carrier = await repo.package(
+      {
+        destination: demo,
+        content: publishFileSet({
+          "package.json": JSON.stringify({ name: "demo", version: "0.0.0-dev" }),
+          "a/runner.d.ts": "export {};\n",
+          "b/runner.d.ts": "export {};\n",
+        }),
+      },
       [demo]
     );
 
@@ -1215,7 +1217,7 @@ describe("NPMRepository publish", () => {
       const other = new NPMRepository(SecureString.of(REG), npmrcContext());
       const demo = coord(repo, "demo:1.2.3");
       const release = [demo, coord(other, "@scope/dep:2.0.0")];
-      const [carrier] = await repo.package([{ destination: demo, content: src }], release);
+      const carrier = await repo.package({ destination: demo, content: src }, release);
 
       /* The carrier IS the wire artifact, with the manifest rewritten (versionless
        * content → coordinate version; a release member dep → its assigned version;
@@ -1255,7 +1257,7 @@ describe("NPMRepository publish", () => {
       const repo = new NPMRepository(SecureString.of(`http://127.0.0.1:${server.port}`), npmrcContext());
       const src = publishFileSet({ "package.json": JSON.stringify({ name: "@fabr/core", version: "0" }) });
       const destination = coord(repo, "@fabr/core:0.1.0");
-      const [carrier] = await repo.package([{ destination, content: src }], [destination]);
+      const carrier = await repo.package({ destination, content: src }, [destination]);
       await repo.publish(carrier, SILENT_REPORT);
       const put = server.captured()!;
       expect(put.url).to.equal("/@fabr%2fcore");
@@ -1273,7 +1275,7 @@ describe("NPMRepository publish", () => {
       const repo = new NPMRepository(SecureString.of(`http://127.0.0.1:${server.port}`), npmrcContext(), "public");
       const src = publishFileSet({ "package.json": JSON.stringify({ name: "@fabr/core", version: "0" }) });
       const destination = coord(repo, "@fabr/core:0.1.0");
-      const [carrier] = await repo.package([{ destination, content: src }], [destination]);
+      const carrier = await repo.package({ destination, content: src }, [destination]);
       await repo.publish(carrier, SILENT_REPORT);
       expect(JSON.parse(server.captured()!.body).access).to.equal("public");
     } finally {
@@ -1296,7 +1298,7 @@ describe("NPMRepository publish", () => {
       );
       const src = publishFileSet({ "package.json": JSON.stringify({ name: "demo", version: "0" }) });
       const destination = coord(repo, "demo:1.0.0");
-      const [carrier] = await repo.package([{ destination, content: src }], [destination]);
+      const carrier = await repo.package({ destination, content: src }, [destination]);
       const annotations: string[] = [];
       expect(await repo.publish(carrier, { ...SILENT_REPORT, annotate: text => annotations.push(text) })).to.equal("staged");
       const post = server.captured()!;
@@ -1313,7 +1315,7 @@ describe("NPMRepository publish", () => {
       const repo = new NPMRepository(SecureString.of(`http://127.0.0.1:${server.port}`), npmrcContext());
       const src = publishFileSet({ "package.json": JSON.stringify({ name: "demo", version: "0" }) });
       const destination = coord(repo, "demo:1.0.0");
-      const [carrier] = await repo.package([{ destination, content: src }], [destination]);
+      const carrier = await repo.package({ destination, content: src }, [destination]);
       expect(await repo.publish(carrier, SILENT_REPORT)).to.equal("already-synced");
     } finally {
       server.close();
@@ -1331,7 +1333,7 @@ describe("NPMRepository publish", () => {
       const repo = new NPMRepository(SecureString.of(`http://127.0.0.1:${server.port}`), npmrcContext());
       const src = publishFileSet({ "package.json": JSON.stringify({ name: "demo", version: "0" }) });
       const destination = coord(repo, "demo:1.0.0");
-      const [carrier] = await repo.package([{ destination, content: src }], [destination]);
+      const carrier = await repo.package({ destination, content: src }, [destination]);
       expect(await repo.publish(carrier, SILENT_REPORT)).to.equal("already-synced");
     } finally {
       server.close();
@@ -1346,7 +1348,7 @@ describe("NPMRepository publish", () => {
     const destination = coord(repo, "demo:1.0.0");
     /* `orphan` is a versionless built dep and the release doesn't publish it:
      * the published manifest would carry an unconstrained requirement. */
-    const err = await rejection(() => toPromise(repo.package([{ destination, content: src }], [destination])));
+    const err = await rejection(() => toPromise(repo.package({ destination, content: src }, [destination])));
     expect(err.message).to.match(/no version to record for 'orphan'/);
   });
 
@@ -1356,14 +1358,11 @@ describe("NPMRepository publish", () => {
     const app = coord(repo, "app:1.0.0");
     const base1 = coord(repo, "base:1.0.0");
     const base2 = coord(other, "base:2.0.0"); /* the other registry's line */
-    const [carrier] = await repo.package(
-      [
-        {
-          destination: app,
-          content: publishFileSet({ "package.json": JSON.stringify({ name: "app", dependencies: { base: "*" } }) }),
-        },
-        { destination: base1, content: publishFileSet({ "package.json": JSON.stringify({ name: "base" }) }) },
-      ],
+    const carrier = await repo.package(
+      {
+        destination: app,
+        content: publishFileSet({ "package.json": JSON.stringify({ name: "app", dependencies: { base: "*" } }) }),
+      },
       [app, base1, base2]
     );
     /* app publishes alongside base@1.0.0 here — its consumers resolve THIS
@@ -1381,7 +1380,7 @@ describe("NPMRepository publish", () => {
      * has no line of its own to prefer, and there is no single release-wide
      * version — which one app's consumers would resolve is unknowable. */
     const err = await rejection(() =>
-      toPromise(repo.package([{ destination: app, content }], [app, coord(other, "base:1.0.0"), coord(other, "base:2.0.0")]))
+      toPromise(repo.package({ destination: app, content }, [app, coord(other, "base:1.0.0"), coord(other, "base:2.0.0")]))
     );
     expect(err.message).to.match(/no version to record for 'base'/);
   });
@@ -1395,7 +1394,7 @@ describe("NPMRepository publish", () => {
     });
     /* The release publishes target `widgets` as @acme/widgets: app's code
      * imports `widgets`, so the dependency keeps that name and aliases it. */
-    const [carrier] = await repo.package([{ destination: app, content }], [app, widgets], new Map([["widgets", [widgets]]]));
+    const carrier = await repo.package({ destination: app, content }, [app, widgets], new Map([["widgets", [widgets]]]));
     const manifest = JSON.parse(await (await carrier.get("package.json"))!.readString());
     expect(manifest.dependencies.widgets).to.equal("npm:@acme/widgets@^1.2.0");
     expect(manifest.peerDependencies.widgets).to.equal("npm:@acme/widgets@1.2.0");
@@ -1410,7 +1409,7 @@ describe("NPMRepository publish", () => {
     const content = publishFileSet({
       "package.json": JSON.stringify({ name: "@acme/widgets", dependencies: { core: "npm:@acme/core@*" } }),
     });
-    const [carrier] = await repo.package([{ destination: widgets, content }], [widgets, core], new Map([["@acme/core", [core]]]));
+    const carrier = await repo.package({ destination: widgets, content }, [widgets, core], new Map([["@acme/core", [core]]]));
     const manifest = JSON.parse(await (await carrier.get("package.json"))!.readString());
     expect(manifest.dependencies.core).to.equal("npm:@acme/core@^1.4.0");
     expect(carrier.dependsOn).to.deep.equal(["@acme/core"]);
@@ -1422,7 +1421,7 @@ describe("NPMRepository publish", () => {
     const content = publishFileSet({
       "package.json": JSON.stringify({ name: "@acme/widgets", dependencies: { core: "npm:@acme/core@*" } }),
     });
-    const err = await rejection(() => toPromise(repo.package([{ destination: widgets, content }], [widgets], new Map())));
+    const err = await rejection(() => toPromise(repo.package({ destination: widgets, content }, [widgets], new Map())));
     expect(err.message).to.match(/no version to record for 'core'/);
   });
 
@@ -1433,10 +1432,7 @@ describe("NPMRepository publish", () => {
     const content = publishFileSet({ "package.json": JSON.stringify({ name: "app", dependencies: { base: "*" } }) });
     /* base is published to two registries at the SAME version (maintained in
      * sync): one distinct version, so the rewrite is well-defined. */
-    const [carrier] = await repo.package(
-      [{ destination: app, content }],
-      [app, coord(other, "base:1.5.0"), coord(other, "base:1.5.0")]
-    );
+    const carrier = await repo.package({ destination: app, content }, [app, coord(other, "base:1.5.0"), coord(other, "base:1.5.0")]);
     const manifest = JSON.parse(await (await carrier.get("package.json"))!.readString());
     expect(manifest.dependencies.base).to.equal("^1.5.0");
   });
@@ -1445,14 +1441,11 @@ describe("NPMRepository publish", () => {
     const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
     const app = coord(repo, "app:1.0.0");
     const base = coord(repo, "base:1.5.0");
-    const [carrier] = await repo.package(
-      [
-        {
-          destination: app,
-          content: publishFileSet({ "package.json": JSON.stringify({ name: "app", peerDependencies: { base: "*" } }) }),
-        },
-        { destination: base, content: publishFileSet({ "package.json": JSON.stringify({ name: "base" }) }) },
-      ],
+    const carrier = await repo.package(
+      {
+        destination: app,
+        content: publishFileSet({ "package.json": JSON.stringify({ name: "app", peerDependencies: { base: "*" } }) }),
+      },
       [app, base]
     );
     /* A peer is singleton-by-identity: the consumer must supply THIS exact
@@ -1502,7 +1495,7 @@ describe("NPMRepository trusted publishing", () => {
     const repo = new NPMRepository(SecureString.of(`http://127.0.0.1:${port}`), context);
     const destination = coord(repo, "@fabr/core:0.1.0");
     const src = publishFileSet({ "package.json": JSON.stringify({ name: "@fabr/core", version: "0" }) });
-    const [carrier] = await repo.package([{ destination, content: src }], [destination]);
+    const carrier = await repo.package({ destination, content: src }, [destination]);
     return toPromise(repo.publish(carrier, SILENT_REPORT));
   }
 
@@ -1651,10 +1644,9 @@ SZmsJo0cKcK3owM=
     if (options.repository === "") {
       delete (manifest as { repository?: string }).repository;
     }
-    const [carrier] = await repo.package(
-      [{ destination, content: publishFileSet({ "package.json": JSON.stringify(manifest) }) }],
-      [destination]
-    );
+    const carrier = await repo.package({ destination, content: publishFileSet({ "package.json": JSON.stringify(manifest) }) }, [
+      destination,
+    ]);
     const annotations: string[] = [];
     await toPromise(repo.publish(carrier, { ...SILENT_REPORT, annotate: text => annotations.push(text) }));
     return annotations;
@@ -1789,7 +1781,7 @@ describe("NPMRepository read authentication", () => {
       REG,
       authCapturingContext(FILES_OPERATION, served, captured, "//registry.example.org/:_authToken=secret-token")
     );
-    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:1.2.0")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("left-pad:1.2.0")));
 
     await toPromise(drive(repo, [ref]));
 
@@ -1808,7 +1800,7 @@ describe("NPMRepository read authentication", () => {
       [`${REG}/tarball/1.2.0.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, authCapturingContext(FILES_OPERATION, served, captured));
-    const ref = refOf(repo.lookup(Name.fromLiteral("left-pad:1.2.0")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("left-pad:1.2.0")));
 
     await toPromise(drive(repo, [ref]));
 
@@ -1840,7 +1832,7 @@ describe("override markers", () => {
   /* Refs stamped with the alias a build file would have written them under,
    * so suggestions render pasteably. */
   const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] =>
-    names.map(name => refOf(repo.lookup(parseName(name))).withRepositoryName("@npm"));
+    names.map(name => refOf(lookUp(repo, parseName(name))).withRepositoryName("@npm"));
 
   it("judges a collection whose every reference is a projection kept in its package", async () => {
     /* A needs C ~1.5 and B needs C ^2.5, so two versions of C ship. Each
@@ -2142,7 +2134,7 @@ describe("merged layout across a batch", () => {
   /* Refs stamped with the alias a build file would have written them under,
    * so suggestions render pasteably. */
   const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] =>
-    names.map(name => refOf(repo.lookup(parseName(name))).withRepositoryName("@npm"));
+    names.map(name => refOf(lookUp(repo, parseName(name))).withRepositoryName("@npm"));
 
   it("keeps a member on the version its edge binds across a merge with a sibling delivery", async () => {
     const repo = npmRepository(REG, fakeContext("build", served, []));
@@ -2177,7 +2169,7 @@ describe("package rename", () => {
   };
   /* Refs stamped with the alias a build file would have written them under,
    * so suggestions render pasteably. */
-  const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] => names.map(name => refOf(repo.lookup(parseName(name))));
+  const refsFor = (repo: NPMRepository, names: string[]): ResolvableRef[] => names.map(name => refOf(lookUp(repo, parseName(name))));
 
   it("delivers the package under the written name, and mounts it there", async () => {
     const repo = npmRepository(REG, fakeContext("build", served, []));
@@ -2359,7 +2351,7 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    const ref = refOf(repo.lookup(Name.fromLiteral("app:1.0.0")));
+    const ref = refOf(lookUp(repo, Name.fromLiteral("app:1.0.0")));
 
     const [delivered] = await toPromise(drive(repo, [ref]));
     const app = delivered as PackageFileSet;
@@ -2382,7 +2374,7 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    await toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral("app:1.0.0")))]));
+    await toPromise(drive(repo, [refOf(lookUp(repo, Name.fromLiteral("app:1.0.0")))]));
     expect(memoKeys).to.have.lengthOf(1);
     expect(memoKeys[0]).to.contain(NPM_FORMAT.resolutionTag);
     expect(memoKeys[0]).to.contain(`@scope/*=${PRIV}`);
@@ -2393,7 +2385,7 @@ describe("multi-route domains (repository groups)", () => {
     /* A closed domain (no catch-all): not an error class of its own — the
      * domain simply does not serve the package. */
     const repo = groupDomain(fakeContext("build", served, []), [["@scope/*", PRIV]]);
-    const err = await rejection(() => toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral("left-pad:1.0.0")))])));
+    const err = await rejection(() => toPromise(drive(repo, [refOf(lookUp(repo, Name.fromLiteral("left-pad:1.0.0")))])));
     expect(err.message).to.contain("has no route serving 'left-pad'");
     expect(err.message).to.contain("@scope/*");
   });
@@ -2418,13 +2410,13 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    const err = await rejection(() => toPromise(drive(repo, [refOf(repo.lookup(Name.fromLiteral("app:1.0.0")))])));
+    const err = await rejection(() => toPromise(drive(repo, [refOf(lookUp(repo, Name.fromLiteral("app:1.0.0")))])));
     expect(err.message).to.contain("@scope/native@1.0.0 is not supported for the target platform");
   });
 
   it("vends publish refs bound directly to the routed member registry", async () => {
     /* Publishing through a group is pure pass-through: the ref's source IS the
-     * destination registry the coordinate routes to, so BuildSync's ordinary
+     * destination registry the coordinate routes to, so the sync's ordinary
      * partition-by-destination handles a multi-registry release with no group
      * publish machinery at all. */
     const context = npmrcContext();
@@ -2432,15 +2424,15 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    const scoped = repo.getRepositoryPublishRef(Name.fromLiteral("@scope/x:1.0.0")) as RepositoryPublishRef;
-    const pub = repo.getRepositoryPublishRef(Name.fromLiteral("demo:1.2.3")) as RepositoryPublishRef;
+    const scoped = repo.getPublishRef(Name.fromLiteral("@scope/x:1.0.0")) as RepositoryPublishRef;
+    const pub = repo.getPublishRef(Name.fromLiteral("demo:1.2.3")) as RepositoryPublishRef;
     expect(scoped.source).to.be.instanceOf(NPMRepository);
     expect(pub.source).to.be.instanceOf(NPMRepository);
     expect(scoped.source).to.not.equal(pub.source);
     /* And the bound member packages its own batch end to end. */
     const content = publishFileSet({ "package.json": JSON.stringify({ name: "@scope/x", version: "0.0.0-dev" }) });
-    const carriers = await toPromise(scoped.source.package([{ destination: scoped, content }], [scoped, pub], new Map()));
-    expect(carriers.map(carrier => carrier.provides)).to.deep.equal(["@scope/x"]);
+    const carrier = await toPromise(scoped.source.package({ destination: scoped, content }, [scoped, pub], new Map()));
+    expect(carrier.provides).to.equal("@scope/x");
   });
 
   it("routes publish coordinates, refusing one no route serves", () => {
@@ -2449,9 +2441,9 @@ describe("multi-route domains (repository groups)", () => {
       ["@scope/*", PRIV],
       ["*", REG],
     ]);
-    expect(repo.getRepositoryPublishRef(Name.fromLiteral("@scope/x:1.0.0")).toString()).to.equal("@scope/x:1.0.0");
+    expect(repo.getPublishRef(Name.fromLiteral("@scope/x:1.0.0")).toString()).to.equal("@scope/x:1.0.0");
 
     const closed = groupDomain(context, [["@scope/*", PRIV]]);
-    expect(() => closed.getRepositoryPublishRef(Name.fromLiteral("left-pad:1.0.0"))).to.throw(/no route serving publish coordinate/);
+    expect(() => closed.getPublishRef(Name.fromLiteral("left-pad:1.0.0"))).to.throw(/no route serving publish coordinate/);
   });
 });

@@ -18,9 +18,10 @@
  */
 
 import { ActionContext, ICreateOptions } from "../core/BuildCache";
-import { Computable, ComputableSource } from "../core/Computable";
+import { andThen, Computable, ComputableSource } from "../core/Computable";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
-import { isNamespace, Materialized, Namespace, SourceRef } from "../core/Namespace";
+import { INamespaceMatch, isNamespace, Materialized, Namespace, SourceRef, writtenSeparator } from "../core/Namespace";
+import { DefaultNamespace } from "../core/DefaultNamespace";
 import { isRepositoryReader } from "../core/RepositoryReader";
 import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import { renamedAs, ResolvableRef } from "../core/ResolvableRef";
@@ -61,6 +62,7 @@ import {
 import { compatibilityReader } from "../resolver/Compatibility";
 import {
   BUILD_OPERATION,
+  isFilesOperation,
   COMPATIBILITY_OPERATION,
   Constraints,
   COVERAGE,
@@ -96,25 +98,34 @@ import {
 } from "../model/AST";
 import { EXPAND_TAG, expandOnce, findWithDescent } from "../support/Expand";
 import { DependencyFailedError, NameResolutionError, NoRuleFoundError, ReferenceFailedError } from "../model/Errors";
-import { cacheDamageIn, ConflictError, FabrError, IConflictSide, IConflictSource, toError } from "../core/Errors";
+import {
+  cacheDamageIn,
+  ConflictError,
+  NoEntryError,
+  FabrError,
+  IConflictSide,
+  IConflictSource,
+  RequirementResolutionError,
+  toError,
+} from "../core/Errors";
 import { hasTestFailures } from "../support/TestResult";
 import { createPipelineAction, stagePipeline } from "../core/PipelineAction";
 import { closestMatch } from "../support/Suggest";
 import { hostTriple } from "../support/Platform";
-import { mapKeyOf, Name, NAME_COMPONENT_SEPARATOR, NameConstraint, NamePart, NamePartKind } from "../core/Name";
+import { mapKeyOf, Name, NAME_COMPONENT_SEPARATOR, NAME_LEVEL_SEPARATOR, NameConstraint, NamePart, NamePartKind } from "../core/Name";
 import { SecureString } from "../core/SecureString";
 import { COMMAND_LINE_FILE } from "../core/Constants";
 import { globMatcher } from "../support/Glob";
 import { applyPatternEdit, isUnsetEdit, PatternEdit, UnsetEdit, unsetWord } from "../support/PatternEdit";
 import { parseName } from "../model/Parser";
-import { IPrefixMatch, IPropertyEntry, DeclaredNamespace, writtenSeparator } from "../model/DeclaredNamespace";
+import { IDeclaredMatch, IPropertyEntry, DeclaredNamespace } from "../model/DeclaredNamespace";
 import { Property } from "../model/Property";
 import { IModelStep, ISubstitution, MODEL_PROVENANCE } from "../model/ModelProvenance";
 import { BuildContext, InternalBuildContext, IRepositoryMember, ISplicedEntry } from "./BuildContext";
 import { isWords, mapEntryError, mapEntryOrigin, mergeMapInto, PropertyMap, PropertyMapValue, recordMapOrigin } from "./PropertyMap";
 import { IDependencyStack, IUseFrame, useFrameOf, useSiteOf } from "./Stack";
 import { NameLabel, ReferenceLabel } from "../model/Errors";
-import { NamespaceRef } from "../core/NamespaceRef";
+import { builtWhole, childPath, NamespaceRef } from "../core/NamespaceRef";
 import { IRuleSelection, selectRule } from "./RuleSelection";
 import { blockTargetNode, NodeContext, passedOn, getResolvedRequirements, targetNode } from "./ResolvedTarget";
 import {
@@ -154,7 +165,8 @@ interface IBuildModel {
   getPrivateScope(file: string): DeclaredNamespace | undefined;
   getPrivateFiles(name: string): string[];
   getTargetDef(name: string): ITargetDefDecl | undefined;
-  getPrefixMatch(name: Name, file?: string): IPrefixMatch | undefined;
+  getPrefixMatch(name: Name, file?: string): IDeclaredMatch | undefined;
+  getDeclaredNamespace(path: string): DeclaredNamespace | undefined;
   /** Get every declared target, for nearest-match suggestions. */
   getTargets(): { name: string; decl: ITargetDecl }[];
   /** Get every declared property, for nearest-match suggestions. */
@@ -176,19 +188,35 @@ function requirementsOf(
   implementation: Computable<RepositoryImplementation>,
   context: TargetContext
 ): Computable<ResolvedRequirements> {
-  return implementation.then(made => resolveRequirements(context, made.requirements?.(context) ?? {}));
+  return implementation.then(made => made.requirements?.(context) ?? {}).then(spec => resolveRequirements(context, spec));
 }
 
 /** Make the node of the repository `context` declares: its resolved
- * `requirements`, and no build, since a repository names no files of its own. */
-function repositoryNode(context: DeclaredTargetContext, requirements: ResolvedRequirements): ResolvedNode {
+ * `requirements`, and the build its type's `build` makes of `repository`
+ * where it has one, else none. */
+function repositoryNode(
+  config: InternalBuildContext,
+  context: DeclaredTargetContext,
+  requirements: ResolvedRequirements,
+  implementation: RepositoryImplementation,
+  repository: Computable<Namespace>
+): ResolvedNode {
+  const { build } = implementation;
+  /* A failure building it is the declaration's, as a target's is. */
   return targetNode(context, requirements, () =>
-    Computable.reject(new FabrError(`'${context.name}' is a repository, which names no files of its own`))
+    build === undefined
+      ? Computable.reject(new FabrError(`'${context.name}' is a repository, which names no files of its own`))
+      : repository
+          .then(made => build(made, unmaterialized(config, requirements)))
+          .catch((err: Error): never => {
+            throw context.failure(err);
+          })
   );
 }
 
 /** Make what the repository type `implementation` provides for the declaration `context` evaluates, given its `requirements`. */
 function provided(
+  config: InternalBuildContext,
   implementation: Computable<RepositoryImplementation>,
   context: TargetContext,
   requirements: Computable<ResolvedRequirements>,
@@ -198,7 +226,7 @@ function provided(
   return implementation.then(made =>
     requirements.then(resolved =>
       made
-        .provider(context, url, credential, resolved)
+        .provider(context, url, credential, unmaterialized(config, resolved))
         .then(repository =>
           context.operation === COMPATIBILITY_OPERATION && isRepositoryReader(repository)
             ? compatibilityReader(repository)
@@ -258,6 +286,10 @@ export class BuildContextImpl implements InternalBuildContext {
   private propCache: Map<string, Computable<Property | undefined>>;
   /** What each name resolves to here with no caller override ({@link resolveTarget}), by name. */
   private targetCache: Map<string, Computable<SourceRef[]>>;
+  /** What each global (and each name a constraint gives a value) resolves to
+   * here with no caller override, by value ({@link IValueGroup}), by name:
+   * what its entry in `targetCache` is made from. */
+  private readonly groupCache = new Map<string, Computable<IValueGroup[]>>();
   /** This configuration as each build file declaring private names sees it, by the file's name. */
   private readonly fileScopes = new Map<string, FileScopedContext>();
   /** The node of each target this configuration resolved, by name: a
@@ -281,6 +313,11 @@ export class BuildContextImpl implements InternalBuildContext {
     this.execution = execution;
     this.propCache = new Map();
     this.targetCache = new Map();
+  }
+
+  /** The operation this configuration is under (see {@link operationOf}). */
+  protected get operation(): string {
+    return operationOf(this.constraints);
   }
 
   /** @return true if this configuration's constraints give `name` a value,
@@ -326,7 +363,7 @@ export class BuildContextImpl implements InternalBuildContext {
       name,
       /* No rule states a usage here: under `build` the sources are read for
        * the `build` side, under any other operation for `run`. */
-      usage: operationOf(this.getConstraints()) === "build" ? "build" : "run",
+      usage: this.operation === "build" ? "build" : "run",
       memoize: (tag, key, create) =>
         this.getCachedOrBuild(`memo:${tag} ${key}`, ctx => create(ctx.workDir).then(result => ({ result }))),
       reshape: (tag, file, convert) => this.execution.buildCache.reshape(tag, file, convert),
@@ -402,9 +439,9 @@ export class BuildContextImpl implements InternalBuildContext {
    * - a package or a runnable becomes a `FileSetRef` with the projection
    *   pending, keeping the package's identity or the runnable's launch
    *   descriptor (a runnable's projection selects an entry, not files);
-   * - a {@link NamespaceRef} or {@link IncompleteRef} looks the pattern up in
-   *   its namespace, which returns the reference it names, stamped with
-   *   `repositoryName` where an `IncompleteRef` is given one;
+   * - a {@link NamespaceRef} looks the pattern up in its namespace, and an
+   *   {@link IncompleteRef} is completed by it, answering with the references
+   *   it names;
    * - any other source (a container) is projected now, descending into
    *   archives. A container that selects nothing is dropped, and where none
    *   selects anything one empty set is kept in their place.
@@ -412,51 +449,55 @@ export class BuildContextImpl implements InternalBuildContext {
    * `miss` makes the error for a literal name that selects nothing. Each
    * target and node answers it with its own share ({@link jointMiss}), the
    * containers with one between them, and the error is raised once every
-   * share has answered and none selected anything; a namespace's lookup takes
-   * no share. The result is a Computable where a container is projected or a
+   * share has answered and none selected anything; a target a namespace's
+   * lookup answers with takes a share in place of the namespace's own miss. The result is a Computable where a container is projected or a
    * namespace looked up.
    */
   public project(
     sources: Array<SourceRef | Unbuilt | FileSetRef>,
     projection: IProjection,
-    miss: Miss | undefined,
-    repositoryName?: string
+    miss: Miss | undefined
   ): Array<SourceRef | Unbuilt | FileSetRef> | Computable<Array<SourceRef | Unbuilt | FileSetRef>> {
     const { pattern, prefix } = projection;
     /* Each projected source, or a Computable of them where a namespace's member must be made first. */
     const references: Array<SourceRef | Unbuilt | FileSetRef | Computable<Array<SourceRef | Unbuilt | FileSetRef>>> = [];
     const containers: FileSource[] = [];
     const participant: () => Miss | undefined = miss === undefined ? () => undefined : jointMiss(miss);
-    for (const source of sources) {
+    /* Every share is made before any source is looked up, since a lookup may answer its share at once. */
+    const isContainer = (source: SourceRef | Unbuilt | FileSetRef): boolean =>
+      !(
+        source instanceof Reference ||
+        source instanceof FileSetRef ||
+        source instanceof ResolvedNode ||
+        source instanceof ProjectedPackage ||
+        source instanceof PackageFileSet ||
+        source instanceof RunnableFileSet
+      );
+    const shares = sources.map(source =>
+      source instanceof ResolvableRef || source instanceof FileSetRef || isContainer(source) ? undefined : participant()
+    );
+    const answer = sources.some(isContainer) ? participant() : undefined;
+    sources.forEach((source, at) => {
+      const share = shares[at];
       if (source instanceof TargetRef) {
         /* Projected over what the target builds, which answers its share of the miss. */
-        references.push(source.find(pattern, prefix, participant()));
+        references.push(source.find(pattern, prefix, share));
       } else if (source instanceof ResolvedNode) {
-        references.push(new ProjectedPackage(source, [projection], participant()));
+        references.push(new ProjectedPackage(source, [projection], share));
       } else if (source instanceof ProjectedPackage) {
-        references.push(new ProjectedPackage(source.base, [...source.projections, projection], participant()));
+        references.push(new ProjectedPackage(source.base, [...source.projections, projection], share));
       } else if (source instanceof ResolvableRef || source instanceof FileSetRef) {
         references.push(source.find(pattern, prefix));
       } else if (source instanceof NamespaceRef || source instanceof IncompleteRef) {
-        /* The pattern, after the separator it was written with, is looked up in the namespace: a
-         * repository vends the reference for the whole name, its requirement (`esbuild:0.28.1`)
-         * and any projection into the package after it (`:package.json`, a rename riding on it),
-         * and a namespace of members hands the rest to the member its first part names. Result
-         * names follow the projection, not the requirement. */
-        const separator = writtenSeparator(prefix);
-        references.push(
-          (source instanceof NamespaceRef
-            ? source.lookup(pattern, separator)
-            : source.lookup(pattern, separator, repositoryName)
-          ).then((ref): Array<SourceRef | Unbuilt> => [ref])
-        );
+        /* The pattern is looked up in the namespace, each candidate it answers with expanded here. */
+        references.push(this.lookUpIn(source, pattern, prefix, share));
       } else if (source instanceof PackageFileSet || source instanceof RunnableFileSet) {
-        references.push(new FileSetRef(source, [projection], participant()));
+        references.push(new FileSetRef(source, [projection], share));
       } else {
         /* A container projects by its own `find`, which also applies a rename. */
         containers.push(source);
       }
-    }
+    });
     if (containers.length === 0) {
       return references.some(reference => reference instanceof Computable)
         ? had(references)
@@ -465,7 +506,6 @@ export class BuildContextImpl implements InternalBuildContext {
     /* Each container is projected now and stays a separate source. They answer one share of the
      * miss together, below. The empty set kept where none selects anything is what the driver
      * reports as "matched no files". */
-    const answer = participant();
     return Computable.forAll(
       containers.map(container => this.applyProjection(container, [projection])),
       (...projected: FileSet[]) => projected
@@ -480,6 +520,124 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   /**
+   * Look `pattern`, written after `prefix`, up in the namespace `source`
+   * names: ask the namespace which of its entries the name starts with
+   * ({@link Namespace.getPrefixMatches}; an incomplete reference's name
+   * completed first, the repository asked for the whole of it) and expand
+   * each ({@link expandMatches}). A reference the namespace answers with
+   * carries the namespace's written name as its repository's, where nothing
+   * nearer named it. A name it has no entry of ({@link NoEntryError}) selects
+   * nothing here, judged by `miss` with the other sources the written name
+   * reached. Rejects, attributed to `source`, where the namespace refuses the
+   * name, or has no entry of it and nothing else the name reached selected
+   * anything.
+   */
+  private lookUpIn(
+    source: NamespaceRef | IncompleteRef,
+    pattern: Name,
+    prefix: string,
+    miss: Miss | undefined
+  ): Computable<Array<SourceRef | Unbuilt | FileSetRef>> {
+    const separator = writtenSeparator(prefix);
+    const incomplete = source instanceof IncompleteRef;
+    const namespace = incomplete ? source.repository : source.namespace;
+    const repositoryName = incomplete ? source.repositoryName : source.name;
+    const name = incomplete ? source.complete(pattern, separator) : pattern;
+    const written = incomplete
+      ? repositoryName === undefined
+        ? ""
+        : `${repositoryName}${NAME_LEVEL_SEPARATOR}`
+      : `${source.name}${separator}`;
+    /* What the incomplete reference held of the name, which the path written before it stands for. */
+    const held = incomplete && source.name !== "" ? `${source.name}${separator}` : "";
+    return Computable.resolve(undefined)
+      .then(() => andThen(namespace.getPrefixMatches(name), matches => this.expandMatches(matches, written, prefix, held, miss, name)))
+      .then(
+        found =>
+          repositoryName === undefined
+            ? found
+            : found.map(each => (each instanceof Reference ? each.withRepositoryName(repositoryName, false) : each)),
+        (err): Array<SourceRef | Unbuilt | FileSetRef> => {
+          /* No entry of the name is this source selecting nothing, an error only where every source the name reached selected nothing. */
+          if (err instanceof NoEntryError && miss !== undefined && miss(false) === undefined) {
+            return [];
+          }
+          const reason = err instanceof NoEntryError ? err.reason : toError(err);
+          throw reason instanceof RequirementResolutionError ? reason : new RequirementResolutionError([source], reason);
+        }
+      );
+  }
+
+  /**
+   * Expand `matches`, the entries a namespace written as `written` (`@aws:`,
+   * `release/`) answered a name with: an entry with nothing of the name left
+   * as itself; one a pattern was matched into across levels by matching the
+   * pattern across its names in turn, laid out under its path
+   * ({@link DefaultNamespace.matchNested}); any other with what is left of the
+   * name projected over it ({@link project}), keeping in result names
+   * `kept`, the path written since the last `:` before the namespace, and
+   * what was written of the entry after it: `held`, the part of the name an
+   * incomplete reference held (`@fabr-build/`), is written there as `kept`.
+   * Two entries renamed to one name are a {@link ConflictError}. `asked` is
+   * the name the namespace was asked.
+   */
+  private expandMatches(
+    matches: readonly INamespaceMatch[],
+    written: string,
+    kept: string,
+    held: string,
+    miss: Miss | undefined,
+    asked: Name
+  ): Computable<Array<SourceRef | Unbuilt | FileSetRef>> {
+    const pattern = asked.hasGlob();
+    return Computable.resolve(placeMatches(matches, written, kept, held, asked, "")).then(placed => {
+      const participant: () => Miss | undefined = miss === undefined ? () => undefined : jointMiss(miss);
+      /* Every share is made before any match is expanded, since an expansion may answer its share at once. */
+      const shares = placed.map(() => participant());
+      return had(placed.map((each, at) => this.expandMatch(each, shares[at], pattern))).then(refuseSharedNames);
+    });
+  }
+
+  /** Expand `placed`, one entry a namespace answered with, as {@link expandMatches} describes. */
+  private expandMatch(
+    placed: IPlacedMatch,
+    miss: Miss | undefined,
+    pattern: boolean
+  ): SourceRef | Computable<Array<SourceRef | Unbuilt | FileSetRef>> {
+    const { match, written, kept } = placed;
+    const { name, rest } = match;
+    const retainedPrefix = pastHeld(placed, match.retainedPrefix);
+    const consumed = pastHeld(placed, name);
+    /* A namespace answered for a name is named as written. */
+    const ref = (name !== "" && match.ref instanceof NamespaceRef ? match.ref.withName(`${written}${name}`) : match.ref) as SourceRef;
+    if (rest.isEmpty()) {
+      /* A namespace a pattern matched whole is taken as it would be named
+       * alone where it has a root target, and by listing and copying; any
+       * other names nothing. */
+      const nothing =
+        pattern &&
+        match.ref.namesNamespace() &&
+        !isFilesOperation(this.operation) &&
+        !(match.ref instanceof NamespaceRef && match.ref.rootTarget !== undefined);
+      if (nothing) {
+        return Computable.resolve([]);
+      }
+      const renameTo = rest.getRenameTo();
+      return renameTo === undefined ? ref : ((ref as Reference).withRenameTo(renameTo.toUnmaskedString()) as SourceRef);
+    }
+    /* Nothing written consumed: the rest is the whole of it, written where `written` ends. */
+    const after =
+      consumed === ""
+        ? ref instanceof NamespaceRef || ref instanceof IncompleteRef || !rest.hasLevelSeparator()
+          ? `${kept}${retainedPrefix}`
+          : ""
+        : retainedPrefix === `${consumed}${NAME_COMPONENT_SEPARATOR}`
+          ? `${kept}${retainedPrefix}`
+          : retainedPrefix;
+    return Computable.resolve(this.project([ref], { pattern: rest, prefix: after }, miss));
+  }
+
+  /**
    * File a node for `name` in the target cache that runs `compute` when first
    * depended on, so that a request for `name` made while it is computed,
    * however indirectly, depends on that node (and a cycle through it is
@@ -489,6 +647,34 @@ export class BuildContextImpl implements InternalBuildContext {
     const result = Computable.detached(compute).labelled(new NameLabel(name, target));
     this.targetCache.set(name, result);
     return result;
+  }
+
+  /** File a node for `name` as {@link answer} does, whose value is what `compute` gives by value ({@link groupCache}), and its entry in the target cache those values' sources. */
+  private answerGroups(name: string, compute: () => Computable<IValueGroup[]>): Computable<SourceRef[]> {
+    /* Both filed before either runs, so a request for `name` while it is computed finds them. */
+    const groups = Computable.detached(compute).labelled(new NameLabel(name));
+    const result = Computable.detached(() => groups.then(sourcesOfGroups)).labelled(new NameLabel(name));
+    this.groupCache.set(name, groups);
+    this.targetCache.set(name, result);
+    return result;
+  }
+
+  /** Get what `name` resolves to here by value: a global's (or a name a constraint gives a value) as its values, anything else as one value written as `name`. */
+  private resolveGroups(name: string, stack?: IDependencyStack): Computable<IValueGroup[]> {
+    const resolved = this.resolveTarget(name, stack);
+    const groups = this.valueGroups(name);
+    /* Reached through `resolved`, which the target cache holds, so a global reading itself is a cycle the graph finds. */
+    return resolved.then(sources => groups ?? [{ written: Name.fromLiteral(name), sources }]);
+  }
+
+  /** Get what the global `name` has resolved to here by value ({@link groupCache}), or undefined where it is no global or has not been resolved. */
+  protected valueGroups(name: string): Computable<IValueGroup[]> | undefined {
+    return this.groupCache.get(name);
+  }
+
+  /** Get {@link valueGroups} of `name` in this configuration, for a configuration scoped over it. */
+  public valueGroupsOf(name: string): Computable<IValueGroup[]> | undefined {
+    return this.valueGroups(name);
   }
 
   /** @return true if this is the configuration of exactly `constraints`, otherwise false. */
@@ -885,7 +1071,7 @@ export class BuildContextImpl implements InternalBuildContext {
           stack,
           () => this.getContextWithOverrides(callerOverrides).resolveTarget(name, stack),
           callerOverrides
-        );
+        ).then(sourcesOfGroups);
       }
       return this.getContextWithOverrides(callerOverrides).resolveTarget(name, stack);
     }
@@ -898,19 +1084,17 @@ export class BuildContextImpl implements InternalBuildContext {
        * whole reference and looked up, so `-Dchai=@npm:chai:5.0.0` replaces a
        * dependency written as `chai`, and a `:` projection or `<k=v>` in the
        * value applies. */
-      return this.answer(name, undefined, () => this.lookupFileValue(parseName(this.constraints.get(name)!), stack));
+      return this.answerGroups(name, () => this.lookupFileValueGroups(parseName(this.constraints.get(name)!), stack));
     } else {
       const def = this.lookupDecl(name);
       if (def?.kind === DeclKind.Target) {
         return this.answer(name, def, () => this.resolveTargetDecl(def, stack));
       } else if (def?.kind === DeclKind.Property) {
-        return this.answer(name, undefined, () =>
-          this.resolveProperty(name, def, stack, target => this.resolveTargetDecl(target, stack))
-        );
+        return this.answerGroups(name, () => this.resolveProperty(name, def, stack, target => this.resolveTargetDecl(target, stack)));
       } else if (this.isWithinRepository(name)) {
         /* A name within a declared repository (`@npm:foo:1.0`): what the
          * repository answers it with here. */
-        return this.answer(name, undefined, () => this.lookupFileValue(parseName(name), stack));
+        return this.answer(name, undefined, () => this.lookupFileValueGroups(parseName(name), stack).then(sourcesOfGroups));
       } else {
         const hints: string[] = [];
         hints.push(...this.unknownNameHints(Name.fromLiteral(name), !useFrameOf(stack)));
@@ -921,9 +1105,9 @@ export class BuildContextImpl implements InternalBuildContext {
 
   /**
    * Resolve the property `name` (the entry `def`) to the sources its
-   * applicable declarations name, read under `callerOverrides`; where none
-   * applies and it has a `default` target, to what `fallback` resolves that
-   * target to.
+   * applicable declarations name, by value, read under `callerOverrides`;
+   * where none applies and it has a `default` target, to what `fallback`
+   * resolves that target to, as one value written as `name`.
    */
   private resolveProperty(
     name: string,
@@ -931,38 +1115,156 @@ export class BuildContextImpl implements InternalBuildContext {
     stack: IDependencyStack | undefined,
     fallback: (target: ITargetDecl) => Computable<SourceRef[]>,
     callerOverrides?: Constraints
-  ): Computable<SourceRef[]> {
+  ): Computable<IValueGroup[]> {
     return this.getContextWithOverrides(callerOverrides)
       .getAvailableDecls(def, stack)
       .then(applicable => {
         const merged = mergedDecls(applicable);
         if (merged === undefined && def.fallbackTarget !== undefined) {
-          return fallback(def.fallbackTarget);
+          return fallback(def.fallbackTarget).then(sources => [{ written: Name.fromLiteral(name), sources }]);
         }
-        return this.lookupFileProperty(unmatchedIfAbsent(merged, name, def), undefined, stack, callerOverrides);
+        const decl = unmatchedIfAbsent(merged, name, def);
+        return this.lookupValues(decl, undefined, stack, "files", (value, info) =>
+          this.lookupFileValueGroups(value.value, info, { callerOverrides, provenance: { value, property: decl } })
+        ).then(lists => lists.flat());
       });
   }
 
-  public getPrefixTargetIfExists(
-    name: Name,
-    stack?: IDependencyStack
-  ): { target: Computable<SourceRef[]>; rest: Name; name: string; retainedPrefix: string } | undefined {
+  public getPrefixTargetIfExists(name: Name, stack?: IDependencyStack): IPrefixTarget | undefined {
     const result = this.model.getPrefixMatch(name);
     if (result) {
-      return {
-        target: this.resolveTarget(result.name, stack),
-        rest: result.rest,
-        name: result.name,
-        retainedPrefix: result.retainedPrefix,
-      };
+      return prefixTarget(this.resolvePrefixGroups(result, stack), result);
     }
     /* A name nothing declares, which this configuration was given a value
      * for: it names what the value names. */
     const written = name.toUnmaskedString();
     if (this.constrains(written)) {
-      return { target: this.resolveTarget(written, stack), rest: Name.fromLiteral(""), name: written, retainedPrefix: "" };
+      return prefixTarget(this.resolveGroups(written, stack), { rest: Name.fromLiteral(""), name: written, retainedPrefix: "" });
     }
-    return undefined;
+    return this.matchDeclaredNamespace(name, stack);
+  }
+
+  /**
+   * Match `name` to a namespace the project declares with no property of its
+   * name: the longest whose levels lead the name, where the name is the
+   * namespace or a pattern over its children (its next level has a pattern).
+   * @return the match, as {@link getPrefixTargetIfExists} gives one, or
+   * undefined where no such namespace leads the name, or the name goes on
+   * under it with a literal, which names a path.
+   */
+  private matchDeclaredNamespace(name: Name, stack?: IDependencyStack): IPrefixTarget | undefined {
+    const components = name.components();
+    const levels: string[] = [];
+    let declared: { path: string; ns: DeclaredNamespace; next?: Name } | undefined;
+    for (const [index, component] of components.entries()) {
+      if (component.hasGlob() || component.hasVarSubst()) {
+        break;
+      }
+      levels.push(component.toUnmaskedString());
+      const path = levels.join(NAME_COMPONENT_SEPARATOR);
+      const ns = this.model.getDeclaredNamespace(path);
+      if (ns !== undefined) {
+        declared = { path, ns, next: components[index + 1] };
+      }
+    }
+    if (declared === undefined || (declared.next !== undefined && !declared.next.hasGlob() && !declared.next.isEmpty())) {
+      return undefined;
+    }
+    const groups = Computable.resolve<IValueGroup[]>([
+      { written: Name.fromLiteral(declared.path), sources: [this.makeNamespaceRef(declared.path, declared.ns, undefined, stack)] },
+    ]);
+    /* What follows the namespace's levels, and what of them a projection after it keeps, as a prefix match gives them. */
+    const literal = name.getLiteralPrefix();
+    const matched = literal.substring(0, declared.path.length + 1);
+    const colon = matched.lastIndexOf(NAME_LEVEL_SEPARATOR);
+    return prefixTarget(groups, {
+      rest: name.substring(declared.path.length + 1),
+      name: declared.path,
+      retainedPrefix: colon === -1 ? matched : matched.substring(colon + 1),
+    });
+  }
+
+  /**
+   * Resolve what the prefix `match` names, by value ({@link resolveGroups}):
+   * what its declaration resolves to, except where the name is a declared namespace whose fallback (the property
+   * of its name) is itself a namespace: then the declared namespace, its
+   * fallback answering for the names it does not declare.
+   */
+  protected resolvePrefixGroups(
+    match: Pick<IDeclaredMatch, "name" | "namespace">,
+    stack?: IDependencyStack
+  ): Computable<IValueGroup[]> {
+    const { namespace } = match;
+    if (namespace === undefined) {
+      return this.resolveGroups(match.name, stack);
+    }
+    return this.resolveGroups(match.name, stack).then(groups => {
+      const sources = sourcesOfGroups(groups);
+      const [only] = sources;
+      return sources.length === 1 && only instanceof Reference && only.namesNamespace()
+        ? [
+            {
+              written: Name.fromLiteral(match.name),
+              sources: [this.makeNamespaceRef(match.name, namespace, only as IncompleteRef | NamespaceRef, stack)],
+            },
+          ]
+        : groups;
+    });
+  }
+
+  /**
+   * Make the reference to the declared namespace `ns`, named `name`, as a
+   * namespace of this configuration ({@link DeclaredNamespaceView}): its
+   * entries are what looking up each name declared in it answers in this
+   * configuration ({@link lookUpChild}), then those of `fallback`, the
+   * namespace its own name's property names, that it does not declare.
+   */
+  private makeNamespaceRef(
+    name: string,
+    ns: DeclaredNamespace,
+    fallback: IncompleteRef | NamespaceRef | undefined,
+    stack?: IDependencyStack
+  ): NamespaceRef {
+    const declared = new Map(ns.getChildren());
+    const view = new DeclaredNamespaceView(
+      name,
+      declared,
+      fallback,
+      key => this.lookUpChild(`${name}${NAME_COMPONENT_SEPARATOR}${key}`, declared.get(key)!, stack),
+      this.operation
+    );
+    return new NamespaceRef(view, name);
+  }
+
+  /**
+   * Look up the child `name` of a declared namespace, declared as `item`, as
+   * looking up the name answers in this configuration. A target whose type has
+   * no rule for this configuration's operation, and one whose rule is a value
+   * (a flag), is no child: resolves to undefined. A target that fails to
+   * resolve for another reason is still a child, the reference to it failing
+   * where it is materialized, as the name would.
+   */
+  private lookUpChild(
+    name: string,
+    item: ITargetDecl | DeclaredNamespace,
+    stack?: IDependencyStack
+  ): Computable<Reference | undefined> {
+    const found =
+      item instanceof DeclaredNamespace
+        ? (this.getPrefixTargetIfExists(Name.fromLiteral(name), stack)?.target ?? Computable.resolve<SourceRef[]>([]))
+        : this.resolveTarget(name, stack);
+    return found.then(
+      (sources): Reference | undefined => {
+        const [reference] = sources.flatMap(source => (source instanceof Reference ? [source] : []));
+        return reference;
+      },
+      (err: unknown) => {
+        if (item instanceof DeclaredNamespace) {
+          throw err;
+        }
+        return err instanceof NoRuleFoundError && err.target === item ? undefined : new TargetRef(this, name);
+      }
+    );
   }
 
   public getCachedOrBuild(
@@ -1272,6 +1574,29 @@ export class BuildContextImpl implements InternalBuildContext {
       provenance?: { value: INameValue; property: IPropertyDecl; target?: ITargetDecl };
     }
   ): Computable<SourceRef[]> {
+    return this.lookupFileValueGroups(name, stack, options).then(sourcesOfGroups);
+  }
+
+  /** Look up `ref`, a name a verb was given, as {@link lookupFileValue} does, a namespace it names whole with a root target taken as that target ({@link builtWhole}). */
+  private lookupNamed(ref: INameValue, stack?: IDependencyStack): Computable<SourceRef[]> {
+    return this.lookupFileValue(ref.value, stack, { relativeTo: ref }).then(sources => sources.map(builtWhole));
+  }
+
+  /**
+   * Look up `name` as {@link lookupFileValue} does, by value: where it is
+   * exactly a global, each value it holds (in turn, where that is a global
+   * too) with what it names; otherwise one value, written as `name` is once
+   * substituted.
+   */
+  protected lookupFileValueGroups(
+    name: Name,
+    stack: IDependencyStack | undefined,
+    options?: {
+      callerOverrides?: Constraints;
+      relativeTo?: IDecl;
+      provenance?: { value: INameValue; property: IPropertyDecl; target?: ITargetDecl };
+    }
+  ): Computable<IValueGroup[]> {
     const provenance = options?.provenance;
     /* A bare path is rooted at the property's declaration, unless `relativeTo`
      * says otherwise (a stdin redirect). */
@@ -1295,7 +1620,9 @@ export class BuildContextImpl implements InternalBuildContext {
          * step stamped on it. */
         const step = context.modelStep(value, property, target, substitutions);
         return resolved
-          .then(sources => sources.map(source => context.withModelStep(source, step)))
+          .then(groups =>
+            groups.map(group => ({ ...group, sources: group.sources.map(source => context.withModelStep(source, step)) }))
+          )
           .catch((err: Error): never => {
             throw failureOfReference(step, err);
           });
@@ -1361,6 +1688,32 @@ export class BuildContextImpl implements InternalBuildContext {
     return this.materializeWith(ref, undefined, materializeShallowEach);
   }
 
+  public materializeChildren(
+    namespace: IncompleteRef | NamespaceRef
+  ): Computable<Array<{ name: string; whole: boolean; sources: FileSource[]; failures: Error[] }>> {
+    type Child = { name: string; whole: boolean; sources: FileSource[]; failures: Error[] };
+    return namespace.children().then(children =>
+      Computable.forAll(
+        [...children].map(([name, child]): Computable<Child[]> => {
+          if (child instanceof NamespaceRef || child instanceof IncompleteRef) {
+            /* A namespace it holds is taken as its own children in turn, named under its name. */
+            return this.materializeChildren(child).then(
+              inner => inner.map(each => ({ ...each, name: `${name}${NAME_COMPONENT_SEPARATOR}${each.name}` })),
+              (err: unknown) => [{ name, whole: true, sources: [], failures: [toError(err)] }]
+            );
+          }
+          const { whole } = child;
+          return materializeShallowEach(this.resolutionContext(), [child as SourceRef])
+            .then(({ materialized, failures }) =>
+              this.applyProjections(materialized).then(sources => [{ name, whole, sources, failures }])
+            )
+            .catch(err => [{ name, whole, sources: [] as FileSource[], failures: [toError(err)] }]);
+        }),
+        (...found: Child[][]) => found.flat()
+      )
+    );
+  }
+
   /** Materialize what `ref` names with `shallow`, for {@link materialize} and
    * {@link materializeEach}. */
   private materializeWith(
@@ -1368,63 +1721,95 @@ export class BuildContextImpl implements InternalBuildContext {
     stack: IDependencyStack | undefined,
     shallow: typeof materializeShallowEach
   ): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }> {
+    return this.lookupNamed(ref, stack).then(found => this.materializeFound(found.map(versionsOf), shallow));
+  }
+
+  /** Materialize `sources`, what a name was looked up to, with `shallow`: each namespace among them as it stands, the rest as their content. */
+  private materializeFound(
+    sources: SourceRef[],
+    shallow: typeof materializeShallowEach
+  ): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }> {
     /* Under `run` the name is a program, whose closure is collected permissively. */
-    const options = this.constraints.get(BUILD_OPERATION) === "run" ? PERMISSIVE_RESOLUTION : undefined;
-    return this.lookupFileValue(ref.value, stack, { relativeTo: ref }).then(found => {
-      const sources = found.map(versionsOf);
-      const incomplete = sources.filter(
-        (source): source is IncompleteRef | NamespaceRef => source instanceof Reference && source.namesNamespace()
-      );
-      return shallow(
-        this.resolutionContext(),
-        sources.filter(source => !(source instanceof Reference && source.namesNamespace())),
-        options
-      ).then(({ materialized, failures }) =>
-        this.applyProjections(materialized).then(content => ({
-          sources: [...content, ...incomplete] as Array<FileSource | IncompleteRef | NamespaceRef>,
-          failures,
-        }))
+    const options = this.operation === "run" ? PERMISSIVE_RESOLUTION : undefined;
+    const incomplete = sources.filter(
+      (source): source is IncompleteRef | NamespaceRef => source instanceof Reference && source.namesNamespace()
+    );
+    return shallow(
+      this.resolutionContext(),
+      sources.filter(source => !(source instanceof Reference && source.namesNamespace())),
+      options
+    ).then(({ materialized, failures }) =>
+      this.applyProjections(materialized).then(content => ({
+        sources: [...content, ...incomplete] as Array<FileSource | IncompleteRef | NamespaceRef>,
+        failures,
+      }))
+    );
+  }
+
+  public materializeElements(
+    ref: INameValue
+  ): Computable<Array<{ written: Name; sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }>> {
+    return this.lookupFileValueGroups(ref.value, undefined, { relativeTo: ref }).then(groups => {
+      /* Each whole reference a value names on its own, written as its name; the rest of the value together, written as the value. */
+      const elements = groups.flatMap(({ written, sources }) => {
+        const taken = sources.map(versionsOf);
+        const isElement = (source: SourceRef): boolean => source instanceof Reference && source.whole;
+        const rest = taken.filter(source => !isElement(source));
+        return [
+          ...taken.filter(isElement).map(element => ({ written: writtenAs(element as Reference), sources: [element] })),
+          ...(rest.length === 0 ? [] : [{ written, sources: rest }]),
+        ];
+      });
+      return Computable.forAll(
+        elements.map(({ written, sources }) =>
+          this.materializeFound(sources, materializeShallowEach).then(materialized => ({ written, ...materialized }))
+        ),
+        (...each: Array<{ written: Name; sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }>) => each
       );
     });
   }
 
-  /** Look up the sources `name` names, after substituting it. A name ending
-   * in `?` or `!` whose rest is a declared target's name is a reference to the
-   * target with that marker, unless `substituted` says the written name made
-   * substitutions. */
+  /** Look up the sources `name` names, after substituting it, by value: a
+   * name that is exactly a global (or a name a constraint gives a value), as
+   * the values it holds ({@link resolveGroups}); anything else as one value,
+   * written as `name` once substituted. A name ending in `?` or `!` whose rest
+   * is a declared target's name is a reference to the target with that
+   * marker, unless `substituted` says the written name made substitutions. */
   private lookupFileSource(
     name: Name,
     relativeTo: IDecl | undefined,
     stack?: IDependencyStack,
     substituted = false
-  ): Computable<SourceRef[]> {
-    return this.substituteNameVars(name, stack).then((substName): SourceRef[] | Computable<SourceRef[]> => {
+  ): Computable<IValueGroup[]> {
+    return this.substituteNameVars(name, stack).then((substName): IValueGroup[] | Computable<IValueGroup[]> => {
       /* `foo?` / `foo!`, `foo` a declared target: a marker on the reference
        * to it, for the collection it is written in. Where `foo` resolves to
        * anything but references to targets (a flag), the name is looked up as
        * written. */
       const marked = substituted ? undefined : this.markedTarget(substName);
       if (marked !== undefined) {
-        const found = this.lookupSubstituted(marked.unmarked, relativeTo, stack);
-        return (found instanceof Computable ? found : Computable.resolve(found)).then(
-          (sources): SourceRef[] | Computable<SourceRef[]> =>
-            sources.length > 0 && sources.every(source => source instanceof TargetRef)
-              ? sources.map(source => (source as TargetRef).marked(marked.override))
-              : this.lookupSubstituted(substName, relativeTo, stack)
-        );
+        return Computable.resolve(this.lookupSubstituted(marked.unmarked, relativeTo, stack)).then(groups => {
+          const sources = sourcesOfGroups(groups);
+          return sources.length > 0 && sources.every(source => source instanceof TargetRef)
+            ? [{ written: substName, sources: sources.map(source => (source as TargetRef).marked(marked.override)) }]
+            : this.lookupSubstituted(substName, relativeTo, stack);
+        });
       }
       return this.lookupSubstituted(substName, relativeTo, stack);
     });
   }
 
   /**
-   * Look up the sources `substName` names, its substitutions already made:
-   * - where a declared name, or a name the constraints give a value, is a
-   *   prefix of it ({@link getPrefixTargetIfExists}), what that name resolves
-   *   to, renamed by a `-> name` written on the whole reference, or with the
-   *   rest of the name projected over it ({@link project});
+   * Look up the sources `substName` names, its substitutions already made, by
+   * value ({@link IValueGroup}):
+   * - where a declared name, or a name the constraints give a value, is the
+   *   whole of it, what that name resolves to by value, or, with a `-> name`
+   *   written on it, renamed, as one value;
+   * - where one is a prefix of it ({@link getPrefixTargetIfExists}), the rest
+   *   of the name projected over what it resolves to ({@link project}), as one
+   *   value;
    * - otherwise, where it is written in a build file (`relativeTo`), the files
-   *   it selects relative to that file's directory, as one set;
+   *   it selects relative to that file's directory, as one set, one value;
    * - otherwise (a constraint's value, which has nothing to root a path at),
    *   it throws `Unknown name`.
    *
@@ -1437,46 +1822,57 @@ export class BuildContextImpl implements InternalBuildContext {
     substName: Name,
     relativeTo: IDecl | undefined,
     stack?: IDependencyStack
-  ): SourceRef[] | Computable<SourceRef[]> {
+  ): IValueGroup[] | Computable<IValueGroup[]> {
     if (substName.isEmpty()) {
       return [];
     }
     const targetDep = this.getPrefixTargetIfExists(substName, stack);
+    const renameTo = substName.getRenameTo()?.toUnmaskedString();
+    if (targetDep !== undefined && targetDep.rest.isEmpty()) {
+      /* The whole name: what it resolves to, by value; with a `-> name`, what
+       * that renames ({@link renamedAs}), as it renames a reader's package. */
+      return renameTo === undefined
+        ? targetDep.groups
+        : targetDep.target.then(sources => [
+            { written: substName, sources: sources.map(source => renamedAs(source, renameTo, substName.toDisplayString())) },
+          ]);
+    }
+    return andThen(this.lookupPart(substName, relativeTo, stack, targetDep), sources => [{ written: substName, sources }]);
+  }
+
+  /** Look up `substName` where it is no whole prefix target, as {@link lookupSubstituted} describes, `targetDep` the prefix of it that is one, if any. */
+  private lookupPart(
+    substName: Name,
+    relativeTo: IDecl | undefined,
+    stack: IDependencyStack | undefined,
+    targetDep: IPrefixTarget | undefined
+  ): SourceRef[] | Computable<SourceRef[]> {
     if (targetDep) {
-      const { target, rest, name: matchedName, retainedPrefix } = targetDep;
-      if (rest.isEmpty()) {
-        /* With nothing to project, a `-> name` renames what the name resolves
-         * to, as it renames a reader's package ({@link renamedAs}). */
-        const renameTo = substName.getRenameTo()?.toUnmaskedString();
-        return target.then(sources =>
-          renameTo === undefined ? sources : sources.map(source => renamedAs(source, renameTo, substName.toDisplayString()))
-        );
-      } else {
-        /* `rest`, the name after the declared prefix, is projected over what
-         * the prefix resolves to. A rename (`sel -> tmpl`) rides on `rest`
-         * (Name.substring keeps it) and is applied by `find`, its names taking
-         * the place of `retainedPrefix`. A slash-form reference keeps the
-         * written prefix in result names, a colon-form one does not. */
-        const project = (
-          t: Array<SourceRef | Unbuilt>,
-          miss: Miss | undefined
-        ): Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>> =>
-          this.project(t, { pattern: rest, prefix: retainedPrefix }, miss, matchedName) as
-            Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>>;
-        /* Selecting nothing is an error only for a name with a declaration
-         * to report at (`relativeTo`; otherwise the driver reports "matched
-         * no files"), and only where the whole of `substName` is literal, not
-         * just `rest`: after a glob, the projection applies to whatever the
-         * glob matched, and finding nothing there is no error. */
-        const miss: Miss | undefined =
-          relativeTo && !substName.hasGlob()
-            ? selected =>
-                selected
-                  ? undefined
-                  : new NameResolutionError(substName, declPosn(useFrameOf(stack)?.value ?? relativeTo), useSiteOf(stack))
-            : undefined;
-        return target.then(reached => project(reached, miss) as SourceRef[] | Computable<SourceRef[]>);
-      }
+      const { target, rest, retainedPrefix } = targetDep;
+      /* `rest`, the name after the declared prefix, is projected over what
+       * the prefix resolves to. A rename (`sel -> tmpl`) rides on `rest`
+       * (Name.substring keeps it) and is applied by `find`, its names taking
+       * the place of `retainedPrefix`. A slash-form reference keeps the
+       * written prefix in result names, a colon-form one does not. */
+      const project = (
+        t: Array<SourceRef | Unbuilt>,
+        miss: Miss | undefined
+      ): Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>> =>
+        this.project(t, { pattern: rest, prefix: retainedPrefix }, miss) as
+          Array<SourceRef | Unbuilt> | Computable<Array<SourceRef | Unbuilt>>;
+      /* Selecting nothing is an error only for a name with a declaration
+       * to report at (`relativeTo`; otherwise the driver reports "matched
+       * no files"), and only where the whole of `substName` is literal, not
+       * just `rest`: after a glob, the projection applies to whatever the
+       * glob matched, and finding nothing there is no error. */
+      const miss: Miss | undefined =
+        relativeTo && !substName.hasGlob()
+          ? selected =>
+              selected
+                ? undefined
+                : new NameResolutionError(substName, declPosn(useFrameOf(stack)?.value ?? relativeTo), useSiteOf(stack))
+          : undefined;
+      return target.then(reached => project(reached, miss) as SourceRef[] | Computable<SourceRef[]>);
     } else if (relativeTo) {
       /* A path relative to the build file's directory, projected now over the
        * source the file was read through: the project's tree, or for a
@@ -2051,16 +2447,24 @@ export class BuildContextImpl implements InternalBuildContext {
     if (implementation) {
       const context = this.targetContextFor(target, stack);
       const requirements = requirementsOf(implementation, context);
+      const repository = provided(this, implementation, context, requirements);
       this.resolvedTargets.set(
         declName(target),
-        requirements.then(resolved => repositoryNode(context, resolved))
+        Computable.forAll([requirements, implementation] as const, (resolved, made) =>
+          repositoryNode(this, context, resolved, made, repository)
+        )
       );
-      return provided(implementation, context, requirements).then(
-        (provided): SourceRef[] => [new NamespaceRef(provided, context.name)],
-        err => {
-          throw new DependencyFailedError(target, err);
-        }
-      );
+      /* Under `build`, a repository whose type builds something is, named whole, its declaration's node. */
+      return Computable.forAll([repository, implementation] as const, (made, type): SourceRef[] => [
+        new NamespaceRef(
+          made,
+          context.name,
+          undefined,
+          type.build !== undefined && this.operation === "build" ? new TargetRef(this, declName(target)) : undefined
+        ),
+      ]).catch(err => {
+        throw new DependencyFailedError(target, err);
+      });
     }
     return this.declaredRule(target, stack).then(({ context, rule }): Computable<SourceRef[]> => {
       if (rule.value) {
@@ -2134,6 +2538,16 @@ export class BuildContextImpl implements InternalBuildContext {
     }
     let resolved = this.resolvedTargets.get(name);
     if (resolved === undefined) {
+      if (make === undefined && this.lookupDecl(name)?.kind === DeclKind.Target) {
+        /* A declared target named before anything resolved it here: resolve it now. */
+        return this.resolveTarget(name).then(() => {
+          const held = this.resolvedTargets.get(name);
+          if (held === undefined) {
+            throw new FabrError(`'${name}' names no target`);
+          }
+          return held;
+        });
+      }
       if (make === undefined) {
         throw new FabrError(`internal: '${name}' is referred to before it is resolved`);
       }
@@ -2148,20 +2562,8 @@ export class BuildContextImpl implements InternalBuildContext {
     return this.resolvedTargets.get(name)?.then(getResolvedRequirements);
   }
 
-  public isDeclared(ref: INameValue, prefix = false): Computable<boolean> {
-    /* A marker counts only on a name written literally, as in lookupFileSource. */
-    const substituted = ref.value.getSubstitutions().length > 0;
-    return this.inFile(ref.source.file)
-      .lookupContextFor(ref.value)
-      .then(({ context, reference }) => {
-        const name = reference.toUnmaskedString();
-        return (
-          context.constraints.has(name) ||
-          this.lookupDecl(name) !== undefined ||
-          (!substituted && this.markedTarget(reference) !== undefined) ||
-          (prefix && this.model.getPrefixMatch(reference, ref.source.file) !== undefined)
-        );
-      });
+  public lookUp(ref: INameValue): Computable<SourceRef[]> {
+    return this.lookupNamed(ref);
   }
 
   /**
@@ -2273,35 +2675,14 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   public resolve(ref: INameValue, stack?: IDependencyStack): Computable<ResolvedRequirements> {
-    return this.inFile(ref.source.file)
-      .lookupContextFor(ref.value, undefined, stack)
-      .then(
-        ({ context, reference }) =>
-          context.repositoryRequirements(reference.toUnmaskedString(), stack) ?? this.resolveDenoted(ref, stack)
-      );
+    return this.lookupNamed(ref, stack).then(sources => this.resolveSources(sources));
   }
 
-  /**
-   * Resolve the requirements of the repository `name` declares, as its
-   * declaration resolves them, if it declares one.
-   */
-  private repositoryRequirements(name: string, stack?: IDependencyStack): Computable<ResolvedRequirements> | undefined {
-    const decl = this.lookupDecl(name);
-    if (decl?.kind !== DeclKind.Target || !this.model.hasRepositoryType(decl.type)) {
-      return undefined;
-    }
-    return this.resolveTarget(name, stack).then(() => this.heldRequirements(declName(decl))!);
-  }
-
-  /** Resolve what `ref` denotes, as one unnamed requirement. */
-  private resolveDenoted(ref: INameValue, stack?: IDependencyStack): Computable<ResolvedRequirements> {
-    return this.lookupFileValue(ref.value, stack, { relativeTo: ref }).then(sources =>
-      /* The lot is one requirement, unnamed, resolved as one collection: a
-       * target among it as its node, with each entry the reference it was
-       * resolved for. */
-      resolveLists(this.resolutionContext(), [sources]).then(({ lists: [resolved], conflicts, collection }) =>
-        ResolvedRequirements.of(resolved, conflicts, collection)
-      )
+  /** Resolve `sources` as one unnamed requirement, one collection: a target
+   * among them as its node, with each entry the reference it was resolved for. */
+  private resolveSources(sources: SourceRef[]): Computable<ResolvedRequirements> {
+    return resolveLists(this.resolutionContext(), [sources]).then(({ lists: [resolved], conflicts, collection }) =>
+      ResolvedRequirements.of(resolved, conflicts, collection)
     );
   }
 
@@ -2406,7 +2787,7 @@ export class BuildContextImpl implements InternalBuildContext {
       return Computable.reject(new FabrError(`'${written}' is a ${type}, which no plugin in use defines`));
     }
     const context = new MemberTargetContext(this, targetDef, properties, owner.getDeclaredContext(), name, owner.stack, owner);
-    return provided(implementation, context, requirementsOf(implementation, context), url, credential);
+    return provided(this, implementation, context, requirementsOf(implementation, context), url, credential);
   }
 
   public describeSubTarget(
@@ -2550,7 +2931,7 @@ function versionsOf(source: SourceRef): SourceRef {
     source.projections.length === 0 &&
     isRepositoryReader(source.source) &&
     isNamespace(source.source) &&
-    source.source.children !== undefined
+    source.source.list !== undefined
     ? new IncompleteRef(source.source, source.name, undefined, source.repositoryName)
     : source;
 }
@@ -3116,8 +3497,8 @@ class RuleScope {
   }
 }
 
-/** A prefix of a name matched by a declaration a scope holds: see {@link IPrefixMatch}. */
-type ScopedMatch = Pick<IPrefixMatch, "name" | "rest" | "retainedPrefix">;
+/** A prefix of a name matched by a declaration a scope holds: see {@link IDeclaredMatch}. */
+type ScopedMatch = Pick<IDeclaredMatch, "name" | "rest" | "retainedPrefix" | "namespace">;
 
 /**
  * A configuration in which a scope's own names are looked up first. A name the
@@ -3184,15 +3565,16 @@ abstract class ScopedConfiguration extends BuildContextImpl {
     return this.owns(name) ? super.getOptionalProperty(name, stack) : this.parent.getOptionalProperty(name, stack);
   }
 
-  public getPrefixTargetIfExists(
-    name: Name,
-    stack?: IDependencyStack
-  ): { target: Computable<SourceRef[]>; rest: Name; name: string; retainedPrefix: string } | undefined {
+  public getPrefixTargetIfExists(name: Name, stack?: IDependencyStack): IPrefixTarget | undefined {
     const match = this.ownPrefixMatch(name);
     if (match === undefined) {
       return this.parent.getPrefixTargetIfExists(name, stack);
     }
-    return { target: this.resolveTarget(match.name, stack), rest: match.rest, name: match.name, retainedPrefix: match.retainedPrefix };
+    return prefixTarget(this.resolvePrefixGroups(match, stack), match);
+  }
+
+  protected valueGroups(name: string): Computable<IValueGroup[]> | undefined {
+    return this.ownsTarget(name) ? super.valueGroups(name) : this.parent.valueGroupsOf(name);
   }
 }
 
@@ -3346,7 +3728,7 @@ class ScopedBuildContext extends ScopedConfiguration {
     return super.getOptionalProperty(name, stack);
   }
 
-  public lookupFileValue(
+  protected lookupFileValueGroups(
     name: Name,
     stack: IDependencyStack | undefined,
     options?: {
@@ -3354,13 +3736,23 @@ class ScopedBuildContext extends ScopedConfiguration {
       relativeTo?: IDecl;
       provenance?: { value: INameValue; property: IPropertyDecl; target?: ITargetDecl };
     }
-  ): Computable<SourceRef[]> {
+  ): Computable<IValueGroup[]> {
     const property = parameterProperty(name, this.scope.param);
     if (property === undefined) {
-      return super.lookupFileValue(name, stack, options);
+      return super.lookupFileValueGroups(name, stack, options);
     }
+    return this.aliasedValue(name, property, stack, options?.callerOverrides).then(sources => [{ written: name, sources }]);
+  }
+
+  /** Look up `name`, `<param>.<property>` with any projection after it, as what the matched target's `property` names. */
+  private aliasedValue(
+    name: Name,
+    property: string,
+    stack: IDependencyStack | undefined,
+    callerOverrides?: Constraints
+  ): Computable<SourceRef[]> {
     /* `<param>.<property>`, then any projection into what it names. */
-    const read = this.scope.aliasedFiles(property, this.constraints.with(options?.callerOverrides), requirementOf(name), stack);
+    const read = this.scope.aliasedFiles(property, this.constraints.with(callerOverrides), requirementOf(name), stack);
     const written = `${this.scope.param}.${property}`;
     const rest = name.withConstraints([]).substring(written.length + 1);
     if (rest.isEmpty()) {
@@ -3493,4 +3885,197 @@ type Base = ITargetDecl | SyntheticTarget | TargetRef;
 /** @return true if `base` is a target's declaration, otherwise false. */
 function isTargetDecl(base: ITargetDecl | SyntheticTarget): base is ITargetDecl {
   return (base as ITargetDecl).kind === DeclKind.Target;
+}
+
+/**
+ * A namespace of the project's targets (`@acme` holding `@acme/core`), as a
+ * configuration has it: each name declared in it, as looking it up answers
+ * (`entryOf`; a target with no rule for the operation is no entry), then
+ * those of `fallback`, the namespace its own name's property names, that it
+ * does not declare. A name whose first part it does not declare is the
+ * fallback's, read by the fallback's own syntax.
+ */
+class DeclaredNamespaceView extends DefaultNamespace {
+  /** The fallback's entries, once listed. */
+  private inherited?: Computable<Map<string, Reference>>;
+
+  constructor(
+    /** The namespace's name. */
+    private readonly name: string,
+    /** What is declared in it, by name. */
+    private readonly declared: ReadonlyMap<string, ITargetDecl | DeclaredNamespace>,
+    private readonly fallback: IncompleteRef | NamespaceRef | undefined,
+    private readonly entryOf: (key: string) => Computable<Reference | undefined>,
+    /** The operation of the configuration, for messages. */
+    private readonly operation: string
+  ) {
+    super();
+  }
+
+  public override getPrefixMatches(name: Name): INamespaceMatch[] | Computable<INamespaceMatch[]> {
+    const [first] = name.withoutMarker().components();
+    if (this.fallback !== undefined && !first.hasGlob() && !this.declared.has(first.toUnmaskedString())) {
+      return [{ name: "", retainedPrefix: "", rest: name, ref: this.fallback }];
+    }
+    return super.getPrefixMatches(name);
+  }
+
+  /** Get the children, rejecting where it declares names but none is an entry under this configuration's operation. */
+  public override children(within: string): Computable<Map<string, Reference>> {
+    return super.children(within).then(all => {
+      if (all.size === 0 && this.declared.size > 0) {
+        throw new FabrError(`'${this.name}' holds nothing with a rule for '${this.operation}'`);
+      }
+      return all;
+    });
+  }
+
+  protected lookup(key: string): Computable<Reference | undefined> | undefined {
+    if (this.declared.has(key)) {
+      return this.entryOf(key);
+    }
+    return this.inherited?.then(entries => entries.get(key));
+  }
+
+  protected override getNames(): Computable<string[]> {
+    const own = [...this.declared.keys()];
+    if (this.fallback === undefined) {
+      return Computable.resolve(own);
+    }
+    this.inherited ??= this.fallback.children();
+    return this.inherited.then(entries => [...own, ...[...entries.keys()].filter(key => !this.declared.has(key))]);
+  }
+
+  protected override unknownName(name: Name): Error {
+    const key = name.components()[0].toUnmaskedString();
+    const decl = this.declared.get(key);
+    if (decl !== undefined && !(decl instanceof DeclaredNamespace)) {
+      return new FabrError(`'${this.name}/${key}' has no rule for '${this.operation}'`);
+    }
+    return new FabrError(`'${this.name}' declares nothing named '${name.components()[0].toDisplayString()}'`);
+  }
+}
+
+/** An entry a namespace answered a name with, and how what it answers is named. */
+interface IPlacedMatch {
+  match: INamespaceMatch;
+  /** How the namespace that answered was written, with the separator after it. */
+  written: string;
+  /** The path written since the last `:` before that namespace. */
+  kept: string;
+  /** What of the name an incomplete reference held, written there as `kept`. */
+  held: string;
+}
+
+/** @return what of `text`, a match's name or retained prefix, was written after `placed`'s held part. */
+function pastHeld({ held }: IPlacedMatch, text: string): string {
+  if (held === "") {
+    return text;
+  }
+  return `${text}${held.slice(-1)}` === held ? "" : text.startsWith(held) ? text.substring(held.length) : text;
+}
+
+/** A declared name that is a prefix of a name, as {@link BuildContextImpl.getPrefixTargetIfExists} finds it: what it resolves to, also by value (`groups`). */
+interface IPrefixTarget {
+  readonly target: Computable<SourceRef[]>;
+  readonly groups: Computable<IValueGroup[]>;
+  readonly rest: Name;
+  readonly name: string;
+  readonly retainedPrefix: string;
+}
+
+/** What a name names, by the value it was written as: a global's values each with what it names, or one value, written as the name. */
+interface IValueGroup {
+  /** The value, substituted, as it was written. */
+  readonly written: Name;
+  readonly sources: SourceRef[];
+}
+
+/** @return the sources of `groups`, in order. */
+function sourcesOfGroups(groups: readonly IValueGroup[]): SourceRef[] {
+  return groups.flatMap(group => group.sources);
+}
+
+/** Make the prefix target `match` names, given what its name resolves to by value. */
+function prefixTarget(
+  groups: Computable<IValueGroup[]>,
+  match: Pick<IPrefixTarget, "rest" | "name" | "retainedPrefix">
+): IPrefixTarget {
+  /* `target` made only when read: a node nothing depends on would keep `groups` attached for good. */
+  return {
+    ...match,
+    groups,
+    get target(): Computable<SourceRef[]> {
+      return groups.then(sourcesOfGroups);
+    },
+  };
+}
+
+/** @return the name `element`, a whole reference, is written as: its own, with its rename. */
+function writtenAs(element: Reference): Name {
+  const written = Name.fromLiteral(element.withoutRename().toString());
+  return element.renameTo === undefined ? written : written.withRenameTo(Name.fromLiteral(element.renameTo));
+}
+
+/**
+ * Place `matches`, the entries a namespace written as `written` answered the
+ * name `asked` with: each where it stands, except a namespace an entry
+ * consumed none of a pattern for (its `rest` is `asked` itself: a `**` goes on
+ * into it), which is replaced by the entries the pattern matches across its
+ * names, laid out under its path (`path`, the names gone through so far,
+ * joined), named as written under it.
+ */
+function placeMatches(
+  matches: readonly INamespaceMatch[],
+  written: string,
+  kept: string,
+  held: string,
+  asked: Name,
+  path: string
+): IPlacedMatch[] | Computable<IPlacedMatch[]> {
+  const placed = matches.map((match): IPlacedMatch[] | Computable<IPlacedMatch[]> => {
+    const here: IPlacedMatch = { match, written, kept, held };
+    const { ref, rest } = match;
+    /* The entry consumed none of the pattern: its rest is the pattern asked (less what an incomplete reference held). */
+    const unconsumed = rest.toUnmaskedString() === pastHeld(here, asked.toUnmaskedString());
+    if (rest.isEmpty() || !unconsumed || !(ref instanceof NamespaceRef || ref instanceof IncompleteRef)) {
+      return [here];
+    }
+    const level = childPath(pastHeld(here, match.name));
+    const under = path === "" ? level : `${path}${NAME_COMPONENT_SEPARATOR}${level}`;
+    return Computable.resolve(DefaultNamespace.matchNested(ref, rest, under)).then(nested =>
+      placeMatches(
+        nested,
+        `${written}${match.name}${NAME_COMPONENT_SEPARATOR}`,
+        `${kept}${pastHeld(here, match.retainedPrefix)}`,
+        "",
+        rest,
+        under
+      )
+    );
+  });
+  return placed.some(each => each instanceof Computable)
+    ? Computable.forAll(
+        placed.map(each => Computable.resolve(each)),
+        (...all: IPlacedMatch[][]) => all.flat()
+      )
+    : (placed as IPlacedMatch[][]).flat();
+}
+
+/** @return `found`, what a name was matched to, throwing where two different references among them are renamed to one name. */
+function refuseSharedNames<T>(found: T[]): T[] {
+  const renamedBy = new Map<string, string>();
+  for (const each of found) {
+    const renamed = each instanceof Reference ? each.renameTo : undefined;
+    if (renamed === undefined) {
+      continue;
+    }
+    const at = (each as Reference).withoutRename().toString();
+    const other = renamedBy.get(renamed);
+    if (other !== undefined && other !== at) {
+      throw new ConflictError("names", renamed, { detail: other }, { detail: at });
+    }
+    renamedBy.set(renamed, at);
+  }
+  return found;
 }

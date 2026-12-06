@@ -22,16 +22,16 @@ import { AddressInfo } from "node:net";
 import { expect } from "chai";
 import {
   Computable,
+  FileSet,
+  holdsNodes,
   HttpStatusError,
+  INamespaceMatch,
   ISecretRecord,
-  NamespaceRef,
   parseName,
-  TargetRef,
   SecretFile,
   SecureString,
   TargetContext,
-  FileSet,
-  holdsNodes,
+  TargetRef,
 } from "@fabr-build/core";
 import { AwsAccount } from "./AwsAccount";
 import { SecretsManagerSecrets, secretValueRequest, toSecretValue } from "./SecretsManager";
@@ -129,9 +129,11 @@ function accountAt(service: IFakeSecretsManager, keys: string[] = []): AwsAccoun
   });
 }
 
-/** Look up the reference `name`, written after `@aws:secretsmanager:`, names. */
-function refOf(account: AwsAccount, name: string): Computable<TargetRef> {
-  return new NamespaceRef(account, "@aws").lookup(parseName(`secretsmanager:${name}`), ":").then(ref => ref as TargetRef);
+/** Get what `account`'s service answers `name`, written after `@aws:secretsmanager:`, with. */
+function matchOf(account: AwsAccount, name: string): Computable<INamespaceMatch> {
+  return account
+    .get("secretsmanager")
+    .then(namespace => Computable.resolve(namespace.getPrefixMatches(parseName(name))).then(([match]) => match));
 }
 
 /** Read the files of the target `ref` names, before its projections select among them. */
@@ -141,7 +143,7 @@ function filesOf(ref: TargetRef): Computable<FileSet> {
 
 /** Read the secret `name`, written after `@aws:secretsmanager:`, names. */
 function read(account: AwsAccount, name: string): Computable<Map<string, unknown>> {
-  return refOf(account, name).then(ref => filesOf(ref).then(files => new Map([...files])));
+  return matchOf(account, name).then(match => filesOf(match.ref as TargetRef).then(files => new Map([...files])));
 }
 
 /** @return the error `outcome` rejects with, or undefined where it resolves. */
@@ -217,10 +219,11 @@ describe("the Secrets Manager secrets of an AWS account", () => {
   });
 
   it("selects a version's file through the reference's projection, renamed where it says so", async () => {
-    const ref = await refOf(accountAt(service), "prod/db/password:11111111-aaaa-bbbb-cccc-222222222222 -> password");
+    const match = await matchOf(accountAt(service), "prod/db/password:11111111-aaaa-bbbb-cccc-222222222222 -> password");
+    const ref = match.ref as TargetRef;
     expect(ref.name).to.equal("prod/db/password:11111111-aaaa-bbbb-cccc-222222222222");
     const files = await filesOf(ref);
-    const projected = await files.find(ref.projections[0].pattern);
+    const projected = await files.find(match.rest);
     expect([...projected].map(([name]) => name)).to.deep.equal(["password"]);
   });
 
@@ -232,7 +235,7 @@ describe("the Secrets Manager secrets of an AWS account", () => {
   });
 
   it("refuses a staging label in place of a version ID", async () => {
-    const err = await failureOf(refOf(accountAt(service), "prod/db/password:AWSCURRENT"));
+    const err = await failureOf(matchOf(accountAt(service), "prod/db/password:AWSCURRENT"));
     expect(err?.message).to.equal("'@aws:secretsmanager:prod/db/password:AWSCURRENT' does not name a Secrets Manager secret");
   });
 
@@ -254,7 +257,7 @@ describe("the Secrets Manager secrets of an AWS account", () => {
   });
 
   it("refuses a name that is a pattern", async () => {
-    const err = await failureOf(refOf(accountAt(service), "prod/*"));
+    const err = await failureOf(matchOf(accountAt(service), "prod/*"));
     expect(err?.message).to.equal("'@aws:secretsmanager:prod/*' does not name a Secrets Manager secret");
   });
 });

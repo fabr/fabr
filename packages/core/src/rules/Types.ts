@@ -31,7 +31,6 @@ import {
   NoRequirements,
   ResolutionSpec,
   RequiredSources,
-  ResolvedRequirements,
   TargetContext,
   Unmaterialized,
 } from "../context/index";
@@ -79,7 +78,9 @@ export type RepositoryProvider = (
   context: TargetContext,
   url: SecureString | undefined,
   credential: Credential | undefined,
-  requirements: ResolvedRequirements
+  /** What {@link RepositoryImplementation.requirements} states, resolved, as a
+   *  rule's `evaluate` receives its own: each given its content when asked. */
+  requirements: Unmaterialized<Record<string, RequiredSources>>
 ) => Computable<Namespace>;
 
 /**
@@ -320,9 +321,18 @@ export interface RepositoryImplementation {
    * one collection per side, and handed to {@link provider}. Optional: a type
    * without it requires nothing.
    */
-  requirements?(context: TargetContext): ResolutionSpec;
+  requirements?(context: TargetContext): ResolutionSpec | Computable<ResolutionSpec>;
   /** Make the repository a declaration names. */
   provider: RepositoryProvider;
+  /**
+   * Build what a declaration of the type builds, named on its own, from
+   * `repository`, the namespace its {@link provider} made, and its
+   * `requirements` as the provider is given them: a `sync` release's members
+   * packaged for publishing, a `catalog`'s pinned packages fetched. Optional:
+   * a type without it builds nothing, and its declaration named on its own is
+   * a namespace.
+   */
+  build?(repository: Namespace, requirements: Unmaterialized<Record<string, RequiredSources>>): Computable<FileSource[]>;
 }
 
 /** A repository type contributed to a build. */

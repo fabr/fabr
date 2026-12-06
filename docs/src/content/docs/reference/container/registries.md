@@ -205,9 +205,9 @@ whose `index.json` names the image's manifest by its digest, with the image's pl
 
 ```sh
 fabr build release
-fabr cat release/@ghcr/acme/app/1.4.2/index.json | jq -r '.manifests[0].digest'
+fabr cat release:@ghcr:acme/app:1.4.2:index.json | jq -r '.manifests[0].digest'
 #   sha256:3f1c…
-fabr cat release/@ghcr/acme/app/1.4.2/index.json \
+fabr cat release:@ghcr:acme/app:1.4.2:index.json \
   | jq -r '.manifests[0].annotations["org.opencontainers.image.ref.name"]'
 #   ghcr.io/acme/app:1.4.2@sha256:3f1c…
 ```

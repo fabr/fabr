@@ -190,9 +190,9 @@ export function latestPublished(root: string, cacheRoot: string, packages: Reado
         config.materialize(reference(`${repository}:${name}`)).then(
           ([found]) =>
             found instanceof Reference && found.namesNamespace()
-              ? found.children().then(
-                  children => {
-                    const version = [...children.keys()].find(each => !each.includes("-"));
+              ? found.list().then(
+                  versions => {
+                    const version = versions.find(each => !each.includes("-"));
                     if (version !== undefined) {
                       latest.set(name, version);
                     }

@@ -30,7 +30,7 @@ import { IncompleteRef } from "../core/IncompleteRef";
 import { PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { PublishableFileSet } from "../core/PublishableFileSet";
 import { PublishMember, PublishStatus, RepositoryPublishRef } from "../core/RepositoryWriter";
-import { Namespace } from "../core/Namespace";
+import { INamespaceMatch, Namespace } from "../core/Namespace";
 import { RepositoryReader } from "../core/RepositoryReader";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { VersionNotFoundError } from "../core/Errors";
@@ -238,13 +238,18 @@ class FakeReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     private readonly context: TargetContext
   ) {}
 
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
+    /* The reference vended consumes the whole name. */
+    return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
+  }
+
   /** A bare scope names the namespace of it, as npm's naming allows. */
   public lookup(name: Name): ResolvableRef | IncompleteRef {
     const literal = name.toUnmaskedString();
     return /^@[^/:]+$/.test(literal) ? new IncompleteRef(this, literal) : vendPackageRef(this, this.format, name);
   }
 
-  public getRepositoryPublishRef(name: Name): never {
+  public getPublishRef(name: Name): never {
     throw new Error(`test_reader is not a publish destination ('${name.toDisplayString()}')`);
   }
 
@@ -292,7 +297,7 @@ class FakeReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
 
   public validateCoordinate(): void {}
 
-  public package(_members: PublishMember[], _release: readonly RepositoryPublishRef[]): Computable<PublishableFileSet[]> {
+  public package(_member: PublishMember, _release: readonly RepositoryPublishRef[]): Computable<PublishableFileSet> {
     return Computable.reject(new Error("not a publish destination"));
   }
 

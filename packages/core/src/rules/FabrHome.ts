@@ -31,6 +31,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isContentOperation } from "../model/Constraints";
 import { Computable } from "../core/Computable";
 import { FabrError, toError } from "../core/Errors";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
@@ -39,8 +40,7 @@ import { IncompleteRef } from "../core/IncompleteRef";
 import { PackageFileSet, PackageGraphBuilder, ResolvedNode } from "../core/PackageFileSet";
 import { TargetRef, TargetSource } from "../core/TargetRef";
 import { FABR_HOME_PROVENANCE, IFabrHomeOrigin } from "../model/Plugin";
-import { Namespace } from "../core/Namespace";
-import type { Reference } from "../core/Reference";
+import { DefaultNamespace } from "../core/DefaultNamespace";
 import { compareText } from "../support/Functional";
 import { isJsonObject, readJsonFile, toJsonObject } from "../support/Json";
 import type { TargetContext } from "../context/index";
@@ -220,7 +220,7 @@ function installedPackage(
  * the package as installed, the same under every operation, with the
  * installed packages node would load for it as its dependencies.
  */
-export class FabrHomeRepository implements Namespace, TargetSource {
+export class FabrHomeRepository extends DefaultNamespace implements TargetSource {
   /** `files` is a source over absolute paths whose files are copied into the
    *  blob pool (the run's `installedFileSource`); packages are looked up as
    *  node looks them up from `resolveFrom`. */
@@ -228,39 +228,41 @@ export class FabrHomeRepository implements Namespace, TargetSource {
     private readonly context: TargetContext,
     private readonly files: FileSource,
     private readonly resolveFrom: string = INSTALLED_FROM
-  ) {}
+  ) {
+    super();
+  }
 
   /** @return the reference to the installed package `name`. */
   public targetRef(name: string): TargetRef {
     return new TargetRef(this, name);
   }
 
-  /** Vend the reference to the installed package `name` names, or the
-   *  namespace of a bare scope. */
-  public lookup(name: Name): TargetRef | IncompleteRef {
-    if (name.getMarker() !== undefined) {
-      throw new FabrError(
-        `'${name.toDisplayString()}' is installed with fabr, not resolved, so an override marker means nothing on it`
-      ).withHelp("write the reference without the marker");
+  /** An installed package is not resolved, so a marker on it is refused. */
+  protected override readonly unmarked = "installed with fabr";
+
+  /** Look up the installed package `name` names (`@fabr-build/js`, a scope
+   *  and the package written after a `/` or `:`, or an unscoped package), or
+   *  the namespace of a bare scope (`@fabr-build`). */
+  protected lookup(name: string): TargetRef | IncompleteRef | undefined {
+    if (/^@[^/:]+$/.test(name)) {
+      return new IncompleteRef(this, name);
     }
-    const literal = name.getLiteralPrefix();
-    const colon = literal.indexOf(":");
-    if (colon === -1 && !name.hasGlob() && /^@[^/]+$/.test(literal)) {
-      return new IncompleteRef(this, literal);
+    const scoped = /^(@[^/:]+)[/:]([^/:]+)$/.exec(name);
+    if (scoped !== null) {
+      return this.targetRef(`${scoped[1]}/${scoped[2]}`);
     }
-    if (colon !== -1) {
-      return this.targetRef(literal.substring(0, colon)).find(name.substring(colon + 1));
-    }
-    const ref = this.targetRef(name.toBaseString());
-    const renameTo = name.getRenameTo()?.toUnmaskedString();
-    return renameTo === undefined ? ref : ref.withRenameTo(renameTo);
+    return name.startsWith("@") || name.includes(":") ? undefined : this.targetRef(name);
   }
 
-  /** List the packages installed in a scope, found as {@link locate} finds
-   *  each: by name, in code-unit order. Fabr's whole installation cannot be
+  /** Get the names of the packages installed in the scope `within`, found as
+   *  {@link locate} finds each, in code-unit order; none under an operation
+   *  whose children are not content. Fabr's whole installation cannot be
    *  listed. */
-  public children(namespace: string): Computable<Map<string, Reference>> {
-    if (namespace === "") {
+  protected override getNames(within: string): string[] | Computable<string[]> {
+    if (!isContentOperation(this.context.operation)) {
+      return [];
+    }
+    if (within === "") {
       return Computable.reject(
         new FabrError("fabr's whole installation cannot be listed").withHelp(
           "name a scope to list its packages, as in '@fabr-home:@fabr-build'"
@@ -268,13 +270,7 @@ export class FabrHomeRepository implements Namespace, TargetSource {
       );
     }
     try {
-      return Computable.resolve(
-        new Map(
-          installedIn(namespace, this.resolveFrom)
-            .sort(compareText)
-            .map((name): [string, Reference] => [name, this.targetRef(`${namespace}/${name}`)])
-        )
-      );
+      return installedIn(within, this.resolveFrom).sort(compareText);
     } catch (err) {
       return Computable.reject(toError(err));
     }

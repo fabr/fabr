@@ -21,6 +21,8 @@ import {
   Computable,
   constraintOf,
   Credential,
+  DefaultRepository,
+  DOC_OPERATION,
   FabrError,
   fetchArchive,
   fetchDocument,
@@ -35,6 +37,7 @@ import {
   MemoryCache,
   MemoryFile,
   Name,
+  Namespace,
   NpmPlatform,
   packageCoordinateOf,
   packageCoordinates,
@@ -43,21 +46,18 @@ import {
   packToTarball,
   parseJson,
   parseVersion,
-  IncompleteRef,
   provenanceStatement,
   PUBLIC_SIGSTORE,
   PublishableFileSet,
+  publishesNothingFor,
   PublishMember,
   PublishStatus,
   readJsonFile,
-  Reference,
-  Namespace,
   RepositoryImplementation,
   RepositoryPublishRef,
-  RepositoryReader,
-  ResolvableRef,
   RepositoryWriter,
   Requirement,
+  ResolvedNode,
   SecureString,
   select,
   Selected,
@@ -68,26 +68,21 @@ import {
   shownUrl,
   signDsse,
   SIGSTORE_AUDIENCE,
+  SOURCES_OPERATION,
   stripArchiveRoot,
+  SyntheticTarget,
   TARGET,
   TargetContext,
+  TargetRef,
   toJsonObject,
   toleratingFailure,
   tripleToNpm,
   urlJoin,
   urlResolved,
   urlRoot,
-  vendPackageRef,
-  versionChildren,
+  versionNames,
   VersionNotFoundError,
   versionToString,
-  ResolvedNode,
-  publishesNothingFor,
-  getTargetRef,
-  SyntheticTarget,
-  TargetRef,
-  DOC_OPERATION,
-  SOURCES_OPERATION,
 } from "@fabr-build/core";
 import {
   expectedTarballDigest,
@@ -168,7 +163,7 @@ function packagePath(pkg: string): string {
  * Its requests are signed with the credential it is made with, else with
  * `.npmrc`'s for each request's URL.
  */
-export class NPMRepository implements Namespace, RepositoryWriter, RepositoryReader<SemverVersion, SemverConstraint> {
+export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstraint> implements RepositoryWriter {
   public readonly format = NPM_FORMAT;
   private readonly url: SecureString;
   private readonly context: TargetContext;
@@ -207,6 +202,7 @@ export class NPMRepository implements Namespace, RepositoryWriter, RepositoryRea
     sigstore: ISigstoreInstance = PUBLIC_SIGSTORE,
     staging = false
   ) {
+    super();
     this.url = urlRoot(url);
     this.context = context;
     this.access = access;
@@ -226,15 +222,9 @@ export class NPMRepository implements Namespace, RepositoryWriter, RepositoryRea
     return this.context.name;
   }
 
-  /** Vend the reference `name` makes; under `run`, a reference to the
-   * target of the version it names ({@link getTarget}). */
-  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
-    const vended = vendPackageRef(this, this.format, name);
-    return this.operation === "run"
-      ? getTargetRef(vended, identity =>
-          this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)))
-        )
-      : vended;
+  /** Get the target the version `identity` is under `run`: the synthetic `npm_package` {@link getTarget} states. */
+  protected versionTarget(identity: string): TargetRef {
+    return this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)));
   }
 
   /** Get the target the version `name` is: an `npm_package` of the type's
@@ -245,18 +235,18 @@ export class NPMRepository implements Namespace, RepositoryWriter, RepositoryRea
 
   /** List a package's published versions, from its packument read again.
    *  Rejects for the whole registry or a scope, which cannot be listed. */
-  public children(namespace: string): Computable<Map<string, Reference>> {
-    if (namespace === "" || /^@[^/]*$/.test(namespace)) {
+  public list(within: string): Computable<string[]> {
+    if (within === "" || /^@[^/]*$/.test(within)) {
       return Computable.reject(
         new FabrError(
-          `the registry at ${shownUrl(this.url)} cannot list every package ${namespace === "" ? "it holds" : `in ${namespace}`}`
-        ).withHelp(`name a package to list its versions, as in '${this.name}:${namespace === "" ? "" : `${namespace}/`}<package>'`)
+          `the registry at ${shownUrl(this.url)} cannot list every package ${within === "" ? "it holds" : `in ${within}`}`
+        ).withHelp(`name a package to list its versions, as in '${this.name}:${within === "" ? "" : `${within}/`}<package>'`)
       );
     }
-    return versionChildren(this, this.format, namespace, this.publishedVersions(namespace, true));
+    return versionNames(this.format, within, this.publishedVersions(within, true));
   }
 
-  public getRepositoryPublishRef(name: Name): RepositoryPublishRef {
+  public getPublishRef(name: Name): RepositoryPublishRef {
     return new PackagePublishRef(this, this.format.parsePublishCoordinate(name));
   }
 
@@ -267,41 +257,41 @@ export class NPMRepository implements Namespace, RepositoryWriter, RepositoryRea
   }
 
   /**
-   * Package the members this registry publishes, without uploading anything.
-   * Each member's built `package.json` is rewritten with the name and version
+   * Package a member this registry publishes, without uploading anything.
+   * The member's built `package.json` is rewritten with the name and version
    * its coordinate assigns, and each dependency on a package the release
    * publishes is given that package's version. A dependency's version comes
-   * from, in order of preference: this batch's members, then the whole
-   * release's npm coordinates (at any npm registry), then a target of the
+   * from, in order of preference: the release's coordinates at this registry,
+   * then the whole release's npm coordinates (at any npm registry), then a target of the
    * project the release publishes under another name (`targets`), written in
    * npm's alias form. A name is used only where it is assigned one distinct
    * version at that level.
    *
    * Rejects for a member with no `package.json`, or one with a dependency
    * still lacking a version after the rewrite (a package built here that the
-   * release does not publish at one version). Each result holds the
+   * release does not publish at one version). The result holds the
    * `<name>-<version>.tgz` of the member's files under `package/`, the
    * rewritten manifest beside it, and the dependencies naming other packages of
    * the release, which order the uploads.
    */
   public package(
-    members: PublishMember[],
+    member: PublishMember,
     release: readonly RepositoryPublishRef[],
     targets: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map()
-  ): Computable<PublishableFileSet[]> {
+  ): Computable<PublishableFileSet> {
     /* The release's coordinates at any repository whose format is
      * NPM_FORMAT, this one or another, each with the name and version it
      * assigns. */
     const npmRelease = packageCoordinates(release).filter(
       coordinate => isRepositoryReader(coordinate.source) && coordinate.source.format === NPM_FORMAT
     );
-    /* Later entries win: the release's names over targets', and this batch's
-     * over the release's. */
+    /* Later entries win: the release's names over targets', and this
+     * registry's over the release's. */
     const published = uniqueTargets(targets);
     const coMembers = new Map([
       ...published,
       ...uniqueAssignments(npmRelease),
-      ...uniqueAssignments(members.map(member => packageCoordinateOf(member.destination))),
+      ...uniqueAssignments(npmRelease.filter(coordinate => coordinate.source === this)),
     ]);
     /* For upload order, every name a dependency may name a package of the
      * release by: the release's names, at whatever versions, and its targets'. */
@@ -309,10 +299,7 @@ export class NPMRepository implements Namespace, RepositoryWriter, RepositoryRea
       ...[...published].map(([target, { name }]): [string, string] => [target, name]),
       ...npmRelease.map(({ name }): [string, string] => [name, name]),
     ]);
-    return Computable.forAll(
-      members.map(member => this.packageMember(member, coMembers, memberNames)),
-      (...carriers: PublishableFileSet[]) => carriers
-    );
+    return this.packageMember(member, coMembers, memberNames);
   }
 
   private packageMember(

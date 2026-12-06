@@ -8,7 +8,9 @@ together and share a version number.
 
 @fabr-build/core
 
-- Internal plumbing changes to namespace/repository management.
+- Internal plumbing changes to unify namespaces/repositories/sync targets
+- Enumerable namespaces are now fully globbable.
+- BREAKING: fabr cp of a property now expands the property before copying.
 
 ## Fabr 0.4.5
 

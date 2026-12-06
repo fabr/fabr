@@ -25,21 +25,22 @@ import {
   Computable,
   FabrError,
   FileSet,
+  INamespaceMatch,
   IProvenanceStep,
   ISecretRecord,
   isJsonObject,
   Name,
+  Namespace,
   parseJson,
   registerProvenanceDescriber,
   registerProvenanceRenderer,
-  Namespace,
   ResolvedNode,
   SecretFile,
-  TargetRef,
-  TargetSource,
   secure,
   SecureString,
   shownUrl,
+  TargetRef,
+  TargetSource,
 } from "@fabr-build/core";
 import { describeServiceError, jsonRequest, postServiceRequest, serviceErrorOf } from "./JsonProtocol";
 import { getServiceUrl, IServiceRequest, requestUrl } from "./Signing";
@@ -95,12 +96,12 @@ export class SecretsManagerSecrets implements Namespace, TargetSource {
   }
 
   /**
-   * Vend the reference to the secret `name` names, which must be literal: a
+   * Get the entry `name` names, which must be literal: a
    * target named as the secret, or for one version of it, as the secret, `:`
    * and the version ID. Throws where `name` carries a marker or names no
    * secret.
    */
-  public lookup(name: Name): TargetRef {
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
     const written = `${this.written}:${name.toDisplayString()}`;
     if (name.getMarker() !== undefined) {
       throw new FabrError(`'${written}' is a secret, not resolved, so an override marker means nothing on it`).withHelp(
@@ -114,9 +115,15 @@ export class SecretsManagerSecrets implements Namespace, TargetSource {
           `or one version of it by its version ID, as in '${this.written}:prod/db/password:a1b2c3d4-5678-90ab-cdef-EXAMPLE11111'`
       );
     }
-    return new TargetRef(this, version === undefined ? secret : `${secret}:${version}`).find(
-      name.substring(secret.startsWith("/") ? 1 : 0, version === undefined ? undefined : secret.length)
-    );
+    /* The secret's name selects its file in what the target builds. */
+    return [
+      {
+        name: "",
+        retainedPrefix: "",
+        rest: name.substring(secret.startsWith("/") ? 1 : 0, version === undefined ? undefined : secret.length),
+        ref: new TargetRef(this, version === undefined ? secret : `${secret}:${version}`),
+      },
+    ];
   }
 
   /**

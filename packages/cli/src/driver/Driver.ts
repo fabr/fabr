@@ -37,6 +37,9 @@ import {
   ExecutionContext,
   Fabr,
   FabrError,
+  FileSource,
+  IncompleteRef,
+  NamespaceRef,
   FILES_OPERATION,
   FileSet,
   forceTargets,
@@ -48,6 +51,7 @@ import {
   getTestReport,
   globMatcher,
   hashString,
+  helpOf,
   ICoverageTotal,
   IFile,
   IPropertyDecl,
@@ -92,7 +96,8 @@ import {
   signalInteractiveChild,
   sourcePathOf,
   SourceRef,
-  SyncSource,
+  childPath,
+  expandNamespaces,
   targetsReadWithin,
   TEST_FILE_PATTERN,
   TEST_NAME_PATTERN,
@@ -251,15 +256,19 @@ export function runFabr(options: Options): Promise<void> {
   switch (options.command) {
     case "ls":
       return runWith(options, (model, execution, site) =>
-        Computable.forAll(listedNames(model, options, execution, site), (...results) => listTargets(options, results))
+        Computable.forAll(elementsOf(model, options, execution, site), (...results) => listTargets(options, results))
       );
     case "cat":
       return runWith(options, (model, execution, site) =>
-        Computable.forAll(resolveNames(model, options, execution, site), (...results) => catTarget(options, results))
+        Computable.forAll(elementsOf(model, options, execution, site), (...results) => catTarget(options, results))
       );
     case "cp":
       return runWith(options, (model, execution, site) =>
-        Computable.forAll(resolveNames(model, options, execution, site), (...results) => copyTarget(options, execution, results))
+        Computable.forAll(elementsOf(model, options, execution, site), (...results) =>
+          laidOutElements(configFor(model, options, execution, FILES_OPERATION), results).then(laidOut =>
+            copyTarget(options, execution, laidOut)
+          )
+        )
       );
     case "deps":
       return runWith(options, (model, execution, site) => printDependencies(model, options, execution, site));
@@ -745,7 +754,7 @@ function runProgram(
   /* The name is the program (`fabr run @npm:http-server:14.1.1`), so under
    * `run` materialize resolves its closure permissively, as a rule's `tool` is. */
   return config.materialize(options.commandLine.refFor(target, site)).then<void | Takeover>(materialized => {
-    const sources = refuseNamespaces(materialized);
+    const sources = refuseNamespacesHere(materialized);
     /* A projected runnable (`fabr run pkg:tsc`) arrives with its projection
      * pending: collapse it to its launcher. */
     const runnable = sources.map(toRunnable).find(Boolean);
@@ -800,39 +809,30 @@ function shellTarget(
 }
 
 /**
- * Run `fabr sync <name>…`: materialize each whole name under `build` and
- * publish its members, each through its destination's own publish
- * ({@link publishSync}). A name may be a release, all of whose members are
- * published in publish order, or a member within one
- * (`release/@npm/x/1.0.0`), published alone; a name that is neither is an
- * error.
+ * Run `fabr sync <name>…`: build each name under `build`, as `fabr build`
+ * does ({@link buildOperation}), and publish what it built, each member
+ * through its destination's own publish ({@link publishSync}). A name may be
+ * a release, all of whose members are published in publish order, or a
+ * member within one (`release:@npm:x:1.0.0`), published alone; a name that
+ * builds anything else is an error.
  */
 function syncTargets(model: BuildModel, options: Options, execution: ExecutionContext, site: IInvocationSite): Computable<void> {
   const config = configFor(model, options, execution, "build");
-  const resolved = options.targets.map(name =>
-    config.materialize(options.commandLine.refFor(name, site)).then(sources => refuseNamespaces(sources))
-  );
-  return Computable.forAll(resolved, (...results: SourceRef[][]) =>
-    Computable.forAll(
-      results.map((sources, i) => membersOf(sources, options.targets[i])),
-      (...members: PublishableFileSet[][]) => publishSync(execution, members.flat())
+  const refs = options.targets.map(name => options.commandLine.refFor(name, site));
+  return buildOperation(config, refs).then(built =>
+    publishSync(
+      execution,
+      built.flatMap((sources, i) => getPublishedMembers(sources, options.targets[i]))
     )
   );
 }
 
-/** @return the members to publish of one materialized name: those of each
- *  release among `sources`, dependencies first, then the members it names
- *  directly. Throws where it holds neither. */
-function membersOf(sources: SourceRef[], name: string): Computable<PublishableFileSet[]> {
-  const releases = sources.filter((source): source is SyncSource => source instanceof SyncSource);
-  const carriers = sources.filter((source): source is PublishableFileSet => source instanceof PublishableFileSet);
-  if (releases.length === 0 && carriers.length === 0) {
+/** @return the members to publish among `sources`, what `name` built. Throws where any of them is no member. */
+function getPublishedMembers(sources: ReadonlyArray<SourceRef>, name: string): PublishableFileSet[] {
+  if (!sources.every(source => source instanceof PublishableFileSet)) {
     throw new FabrError(`'${name}' is not a sync target`);
   }
-  return Computable.forAll(
-    releases.map(release => release.members()),
-    (...packaged: PublishableFileSet[][]) => [...packaged.flat(), ...carriers]
-  );
+  return sources as PublishableFileSet[];
 }
 
 /** What a verb adds around its run: what it observes of the run's log, and of its execution once made. */
@@ -1091,21 +1091,119 @@ function markForced(model: BuildModel, options: Options, execution: ExecutionCon
   }
 }
 
-/** Materialize each whole name given (a target and its projection) under the
- * `files` operation, each source opened out to its files ({@link openedOut}):
- * an `@npm:` reference gives the package's own files, without its
- * dependencies, and a declared target is built. Each is read as written on the
- * command line ({@link CommandLineSource}), so a bare path names files as it
- * would in a build file there. A namespace is refused. */
-function resolveNames(
+/** One element of a name ({@link BuildContext.materializeElements}) as `ls`, `cat` and `cp` take it: the text it was written as, its files opened out ({@link openedOut}), the namespace it is, where it is one, and the errors of what failed in it. */
+interface IElement {
+  readonly written: Name;
+  readonly files: FileSet[];
+  readonly namespace?: IncompleteRef | NamespaceRef;
+  readonly failures: Error[];
+}
+
+/** Materialize each name given under the `files` operation, an element at a
+ * time ({@link BuildContext.materializeElements}): an `@npm:` reference gives
+ * the package's own files, without its dependencies, and a declared target is
+ * built. Each is read as written on the command line
+ * ({@link CommandLineSource}), so a bare path names files as it would in a
+ * build file there. */
+function elementsOf(
   model: BuildModel,
   options: Options,
   execution: ExecutionContext,
   site: IInvocationSite
-): Computable<SourceRef[]>[] {
+): Computable<IElement[]>[] {
   const config = configFor(model, options, execution, FILES_OPERATION);
   return options.targets.map(name =>
-    config.materialize(options.commandLine.refFor(name, site)).then(sources => openedAll(refuseNamespaces(sources)))
+    config.materializeElements(options.commandLine.refFor(name, site)).then(elements =>
+      Computable.forAll(
+        elements.map(({ written, sources, failures }) => {
+          const namespace = sources.find((source): source is IncompleteRef | NamespaceRef => source instanceof Reference);
+          const content = sources.filter((source): source is FileSource => !(source instanceof Reference));
+          return openedAll(content).then((opened): IElement => ({
+            written,
+            files: opened.filter((source): source is FileSet => source instanceof FileSet),
+            namespace,
+            failures,
+          }));
+        }),
+        (...each: IElement[]) => each
+      )
+    )
+  );
+}
+
+/**
+ * Make the error refusing `namespace` where files are wanted, as
+ * {@link NamespaceRef.refused} does, its help saying how to name the files at
+ * the namespace's path where the working directory holds a directory of its
+ * name.
+ */
+function namespaceRefusal(namespace: IncompleteRef | NamespaceRef): Error {
+  const err = namespace.refused();
+  return namespace instanceof NamespaceRef && isDirectory(path.resolve(namespace.name)) && err instanceof FabrError
+    ? err.withHelp([
+        ...helpOf(err),
+        `a name declared in the project is read before a path: './${namespace.name}' names the files at that path`,
+      ])
+    : err;
+}
+
+/** Get `sources` as content, throwing {@link namespaceRefusal} for the first namespace among them. */
+function refuseNamespacesHere<T>(sources: ReadonlyArray<T | IncompleteRef | NamespaceRef>): T[] {
+  const refused = sources.find(
+    (source): source is IncompleteRef | NamespaceRef => source instanceof Reference && source.namesNamespace()
+  );
+  if (refused !== undefined) {
+    throw namespaceRefusal(refused);
+  }
+  return sources as T[];
+}
+
+/** @return true if `location` is a directory, otherwise false. */
+function isDirectory(location: string): boolean {
+  try {
+    return fs.statSync(location).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lay each namespace among `names`' elements out as `cp` copies it: its
+ * children ({@link expandNamespaces}) in turn, a whole child's files under the
+ * child's name, one directory per level of it ({@link childPath}), with the
+ * errors of the children that failed, or of the namespace where it cannot be
+ * expanded.
+ */
+function laidOutElements(config: BuildContext, names: IElement[][]): Computable<IElement[][]> {
+  return Computable.forAll(
+    names.map(elements =>
+      Computable.forAll(
+        elements.map((element): Computable<IElement> => {
+          const { namespace } = element;
+          if (namespace === undefined) {
+            return Computable.resolve(element);
+          }
+          return expandNamespaces(config, [namespace]).then(
+            expanded =>
+              Computable.forAll(
+                expanded.children.flatMap(({ name, whole, sources }) =>
+                  sources.map(source =>
+                    openedOut(source).then(files => (whole && files instanceof FileSet ? files.mountedAt(childPath(name)) : files))
+                  )
+                ),
+                (...laidOut: SourceRef[]): IElement => ({
+                  ...element,
+                  files: [...element.files, ...laidOut.filter((source): source is FileSet => source instanceof FileSet)],
+                  failures: [...element.failures, ...expanded.failures],
+                })
+              ),
+            (err: unknown): IElement => ({ ...element, failures: [...element.failures, toError(err)] })
+          );
+        }),
+        (...each: IElement[]) => each
+      )
+    ),
+    (...each: IElement[][]) => each
   );
 }
 
@@ -1114,24 +1212,23 @@ function openedAll(sources: SourceRef[]): Computable<SourceRef[]> {
   return Computable.forAll(sources.map(openedOut), (...opened: SourceRef[]) => opened);
 }
 
-/** Materialize what `ls` lists of each name, as {@link resolveNames} does: its
- * files, or the children of the one namespace it names (`@npm:glob`'s
- * versions). */
-function listedNames(
-  model: BuildModel,
-  options: Options,
-  execution: ExecutionContext,
-  site: IInvocationSite
-): Computable<Map<string, Reference> | SourceRef[]>[] {
-  const config = configFor(model, options, execution, FILES_OPERATION);
-  return options.targets.map(name =>
-    config.materialize(options.commandLine.refFor(name, site)).then((sources): Computable<Map<string, Reference> | SourceRef[]> => {
-      const [only] = sources;
-      return sources.length === 1 && only instanceof Reference && only.namesNamespace()
-        ? only.children()
-        : openedAll(refuseNamespaces(sources));
-    })
-  );
+/** Throw the errors in `failures`, where there are any. */
+function refuseAllFailures(failures: Error[]): void {
+  if (failures.length > 0) {
+    throw MultiError.of(failures);
+  }
+}
+
+/** @return the files of `elements`, throwing {@link matchedNoFiles} for `name` where they hold none and nothing failed. */
+function filesOf(name: string, elements: IElement[]): FileSet[] {
+  const files = elements.flatMap(element => element.files);
+  if (
+    files.every(set => set.isEmpty()) &&
+    elements.every(element => element.failures.length === 0 && element.namespace === undefined)
+  ) {
+    throw matchedNoFiles(name);
+  }
+  return files;
 }
 
 /** The selector `**`, which {@link openedOut} asks a source for. */
@@ -1157,25 +1254,30 @@ function openedOut(source: SourceRef): Computable<SourceRef> {
  * within a source. A name matching no files is an error, raised before
  * anything is written.
  */
-function catTarget(options: Options, results: SourceRef[][]): Computable<void> {
+function catTarget(options: Options, results: IElement[][]): Computable<void> {
   /* Collect every name's files first, synchronously, so a name matching
    * nothing fails before anything is written. */
   const files: IFile[] = [];
-  results.forEach((sources, i) => {
-    const sets = sources.filter((source): source is FileSet => source instanceof FileSet);
-    if (sets.every(set => set.isEmpty())) {
-      throw matchedNoFiles(options.targets[i]);
-    }
-    for (const set of sets) {
+  results.forEach((elements, i) => {
+    for (const set of filesOf(options.targets[i], elements)) {
       for (const [, file] of [...set].sort(([a], [b]) => a.localeCompare(b))) {
         files.push(file);
       }
     }
   });
+  /* A namespace is a directory: refused, as a failure of its own, once the files are written. */
+  const failures = results.flatMap(elements =>
+    elements.flatMap(({ namespace, failures: failed }) => [
+      ...failed,
+      ...(namespace === undefined ? [] : [namespaceRefusal(namespace)]),
+    ])
+  );
   /* Write the files one at a time, reading the next only once the last is
    * flushed, so the set is never held in memory at once and a slow consumer
    * applies backpressure. */
-  return mapComputable(files, file => file.getBuffer().then(buffer => writeStdout(Uint8Array.from(buffer))), 1).then(() => undefined);
+  return mapComputable(files, file => file.getBuffer().then(buffer => writeStdout(Uint8Array.from(buffer))), 1).then(() =>
+    refuseAllFailures(failures)
+  );
 }
 
 /** Write `bytes` to stdout, resolving from the write callback so a slow (or
@@ -1196,21 +1298,24 @@ function writeStdout(bytes: Uint8Array): Computable<void> {
  * are left alone, and the copies are real copies, not links into the cache. A
  * source matching no files is an error, raised before anything is written.
  */
-function copyTarget(options: Options, execution: ExecutionContext, results: SourceRef[][]): Computable<void> {
-  const sets: FileSet[] = results.flatMap((sources, i) => {
-    const name = options.targets[i];
-    const fileSets = sources.filter((source): source is FileSet => source instanceof FileSet);
-    if (fileSets.every(set => set.isEmpty())) {
-      throw matchedNoFiles(name);
-    }
-    const rename = remapCopyTargetName(name, fileSets);
-    return fileSets.map(set => set.rename(rename));
+function copyTarget(options: Options, execution: ExecutionContext, results: IElement[][]): Computable<void> {
+  const sets: FileSet[] = results.flatMap((elements, i) => {
+    filesOf(options.targets[i], elements);
+    /* Each element is named as it was written, as it would be named alone. */
+    return elements.flatMap(({ written, files }) => {
+      const rename = remapCopyTargetName(written, files);
+      return files.map(set => set.rename(rename));
+    });
   });
   const merged = FileSet.unionAll(...sets);
   const dest = path.resolve(options.dest!);
-  return writeFileSet(dest, merged, { copy: true }).then(() =>
-    execution.log.log(DIAG_COPIED, { count: merged.size, dest: options.dest! })
-  );
+  const failures = results.flatMap(elements => elements.flatMap(element => element.failures));
+  return writeFileSet(dest, merged, { copy: true }).then(() => {
+    if (merged.size > 0 || failures.length === 0) {
+      execution.log.log(DIAG_COPIED, { count: merged.size, dest: options.dest! });
+    }
+    refuseAllFailures(failures);
+  });
 }
 
 /**
@@ -1230,16 +1335,16 @@ function copyTarget(options: Options, execution: ExecutionContext, results: Sour
  *
  * Writing a path with `:` or `/` makes no difference to where its files land.
  */
-function remapCopyTargetName(name: string, sets: FileSet[]): (fileName: string) => string {
+function remapCopyTargetName(name: Name, sets: FileSet[]): (fileName: string) => string {
   /* Drop the `<k=v>` constraints: only the name is inspected. */
-  const parsed = parseName(name).withConstraints([]);
+  const parsed = name.withConstraints([]);
   /* A rename gave the files their names: keep them, without stripping the
    * selector's literal prefix. */
   if (parsed.getRenameTo() !== undefined) {
     return fileName => fileName;
   }
   const selector = parsed.toUnmaskedString();
-  const leaf = selector.replace(/\/+$/, "").split(/[/:]/).filter(Boolean).pop() ?? "";
+  const leaf = leafOf(selector);
   const fileNames = sets.flatMap(set => [...set].map(([fileName]) => fileName));
   if (parsed.hasGlob() || selector.endsWith("/")) {
     const base = selectorBase(parsed, fileNames);
@@ -1249,6 +1354,11 @@ function remapCopyTargetName(name: string, sets: FileSet[]): (fileName: string) 
   /* A named file lands under its basename, whether the directories it was
    * reached through were written with `:` or `/`. */
   return isLoneFile ? () => leaf : fileName => `${leaf}/${fileName}`;
+}
+
+/** @return the last level of `selector`, a name as written: what `cp` copies a whole thing it names under (`tools/a` → `a`, `@npm:esbuild:0.28.1` → `0.28.1`). */
+function leafOf(selector: string): string {
+  return selector.replace(/\/+$/, "").split(/[/:]/).filter(Boolean).pop() ?? "";
 }
 
 /**
@@ -1279,25 +1389,47 @@ function matchedNoFiles(name: string): Error {
  * source apart, separated by a blank line, or the children of the namespace it
  * names; each under a `name:` header where more than one name was given.
  */
-function listTargets(options: Options, results: Array<Map<string, Reference> | SourceRef[]>): Computable<void> {
+function listTargets(options: Options, results: IElement[][]): Computable<void> {
+  /* Each element's listings (its files', its namespace's names) and the errors of what failed in it. */
+  const listed = (element: IElement, several: boolean): Computable<{ listings: string[][]; failures: Error[] }> => {
+    const { written, files, namespace, failures } = element;
+    const ofFiles = files.map(set => renderListing(set, options.longListing));
+    /* A namespace lists its names, under its own where the name named several elements. */
+    const leaf = leafOf(written.withConstraints([]).toUnmaskedString());
+    const under = several ? `${leaf}/` : "";
+    const ofNamespace =
+      namespace === undefined
+        ? Computable.resolve({ names: [] as string[], failures: [] as Error[] })
+        : namespace.list().then(
+            names => ({ names: names.map(each => `${under}${each}`), failures: [] as Error[] }),
+            (err: unknown) => ({ names: [] as string[], failures: [toError(err)] })
+          );
+    return Computable.forAll(
+      [Computable.forAll(ofFiles, (...each: string[][]) => each), ofNamespace] as const,
+      (fileListings, names) => ({
+        listings: [...fileListings, names.names].filter(lines => lines.length > 0),
+        failures: [...failures, ...names.failures],
+      })
+    );
+  };
   return Computable.forAll(
-    results.map(sources =>
-      sources instanceof Map
-        ? Computable.resolve(renderChildren(sources))
-        : Computable.forAll(
-            sources
-              .filter((source): source is FileSet => source instanceof FileSet)
-              .map(set => renderListing(set, options.longListing)),
-            (...perSource: string[][]) => perSource.flatMap((lines, i) => (i > 0 ? ["", ...lines] : lines))
-          )
+    results.map(elements =>
+      Computable.forAll(
+        elements.map(element => listed(element, elements.length > 1)),
+        (...each: Array<{ listings: string[][]; failures: Error[] }>) => each
+      )
     ),
-    (...listings: string[][]) => {
-      listings.forEach((lines, i) => {
-        if (listings.length > 1) {
+    (...perName: Array<Array<{ listings: string[][]; failures: Error[] }>>) => {
+      perName.forEach((elements, i) => {
+        if (perName.length > 1) {
           console.log(`${i > 0 ? "\n" : ""}${options.targets[i]}:`);
         }
-        lines.forEach(line => console.log(line));
+        elements
+          .flatMap(element => element.listings)
+          .flatMap((lines, at) => (at > 0 ? ["", ...lines] : lines))
+          .forEach(line => console.log(line));
       });
+      refuseAllFailures(perName.flat().flatMap(element => element.failures));
     }
   );
 }
@@ -1728,15 +1860,6 @@ function renderPropertyValue(decl: IPropertyDecl): string {
  * supports in `[...]` (omitted when it has none — e.g. a repository type). */
 function renderTargetDefHeader(def: ITargetDefDecl, operations: string[]): string {
   return operations.length > 0 ? `${def.name} [${operations.join(", ")}]` : def.name;
-}
-
-/**
- * @return the listing lines for a namespace's children: each name, in the order
- * listed, a child that is itself a namespace marked with a trailing `/`. `-l`
- * lists the same.
- */
-function renderChildren(children: Map<string, Reference>): string[] {
-  return [...children].map(([name, child]) => (child.namesNamespace() ? `${name}/` : name));
 }
 
 /**

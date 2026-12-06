@@ -61,10 +61,20 @@ fabr build mylib
 fabr build -DBUILD_TYPE=release mylib app
 ```
 
-Each name must be one the project declares, such as a target, optionally with a
-[constraint](#naming-targets-and-files). A path or a pattern (`mylib:*.js`, `./src`) is an
-error: to get at particular files, use `ls`, `cat` or `cp`. fabr checks every name before it starts,
-so if any of them is wrong, nothing is built.
+A name is read as it would be in a build file, optionally with a
+[constraint](#naming-targets-and-files), and builds what a target depending on it would. It must
+name whole targets or packages: a target, a global naming targets, a package from a repository, a
+catalog or `sync` target, or the targets a pattern over a namespace matches (`'@acme/*'`). A name that names
+files (`mylib:dist/*.js`, `./src`) is an error, and so is one that matches nothing: to get at
+particular files, use `ls`, `cat` or `cp`. A flag among what a name names is left out. fabr looks
+every name up before it starts, so if any of them is wrong, nothing is built.
+
+A namespace of your own targets is built by naming what is in it: `fabr build '@acme/*'` builds
+each target in `@acme`, such as `@acme/core` and `@acme/cli`, and `fabr build @acme` alone is an
+error. A namespace inside it that the pattern matches, such as `@acme/tools`, is left out: name it
+to build what it holds (`'@acme/tools/*'`). A catalog and a `sync` target are built by naming them:
+`fabr build @pkg` fetches every package the catalog pins, and `fabr build release` builds and
+packages every member the release publishes, uploading nothing.
 
 A target that can only be run, such as a `serve` target, builds everything its program needs
 without starting it, so a later `fabr run` starts at once. A target that can only be tested, such
@@ -80,7 +90,8 @@ When nothing has changed since the last build, fabr prints `Already up to date`.
 Compiles and runs the targets' tests, and prints a summary for each name you give. A name that
 lists several test targets, such as a property naming them (`TESTED = a b c;`), gets one summary
 of all their tests. The tests run in a copy of their declared inputs, so they can't change your
-project directory. Targets are named as for [`build`](#build).
+project directory. Targets are named as for [`build`](#build): `fabr test '@acme/*'` tests the
+targets in `@acme`.
 
 ```sh
 fabr test mylib
@@ -204,6 +215,8 @@ Nothing is downloaded or built to list them, and `-l` makes no difference.
 | A container image (`@docker:alpine`)                                    | Its tags, in name order.                                                                                    |
 | A Node.js or JDK distribution (`@node`, `@jdk`)                         | The releases published for the target platform, newest first.                                               |
 | A catalog (`@pkg`)                                                      | Its members.                                                                                                |
+| A [`sync`](/reference/standard-rules/#sync) target (`release`)          | Its entries, by coordinate.                                                                                 |
+| A namespace of your targets (`@acme`)                                   | The targets in it and the namespaces it holds (`sub/`), then what the property of its own name lists.       |
 | A `repository_group`'s package                                          | Its versions, as the repository it is routed to lists them.                                                 |
 | A scope of `@fabr-home` (`@fabr-home:@fabr-build`)                      | The packages installed in it.                                                                               |
 | An AWS account, an S3 bucket, or a prefix in one                        | The account's services; the bucket's or prefix's objects and prefixes. See [Amazon S3](/reference/aws/s3/). |
@@ -214,10 +227,41 @@ fabr ls @docker:alpine
 fabr ls @pkg
 ```
 
-A registry can't list every package or image it holds, so `fabr ls @npm`, `fabr ls @mvn` and
-`fabr ls @docker` are errors, as are an npm scope (`@npm:@types`) and a Maven group
-(`@mvn:com.google.guava`); name a package or image instead, as in `fabr ls @npm:@types/node`.
-Likewise `fabr ls @fabr-home` is an error, and `fabr ls @fabr-home:@fabr-build` lists the scope.
+Each of these is **enumerable**: its names are declared in your project, or its source publishes a
+list of them. A registry is not: it answers any package or image you name, but publishes no list of
+everything it holds. So `fabr ls @npm`, `fabr ls @mvn` and `fabr ls @docker` are errors, as are an
+npm scope (`@npm:@types`) and a Maven group (`@mvn:com.google.guava`); name a package or image
+instead, as in `fabr ls @npm:@types/node`. Likewise `fabr ls @fabr-home` is an error, and
+`fabr ls @fabr-home:@fabr-build` lists the scope. The versions of a package, an image's tags and a
+distribution's releases (`fabr ls @npm:esbuild`, `fabr ls @docker:alpine`, `fabr ls @node`) are
+listed, but `build`, `test` and `cp` refuse them: name one version, as in `@npm:esbuild:0.28.1`.
+
+A name your project declares is read before a path of the same name. Where targets are declared
+under `lib` (`lib/core`, `lib/cli`), `fabr ls lib` lists those targets; `fabr ls ./lib` lists the
+directory. A pattern after `lib` (`lib/**`, `lib:*:dist/**`) matches the targets too; write
+`./lib/**` for the directory's files. A file under `lib` that is no target's name, such as
+`lib/README.md`, is still read from the directory.
+
+A pattern after an enumerable name matches across what it holds, and on into each thing it reaches:
+`fabr ls 'release:@npm:@acme/core:*:package.json'` is the `package.json` of each version of
+`@acme/core` the release publishes, and `fabr ls 'lib:*:dist/**'` the `dist` files of each target
+in `lib`. A pattern that matches a thing's whole name names that thing: `'@dep:react*'` names each catalog
+entry whose name starts with `react`, as `@dep:react` names one.
+
+`ls`, `cat` and `cp` take each whole thing a name names (a target, a package, a namespace) as if
+it had been named on its own: `fabr cp 'tools/*' out` copies what `fabr cp tools/a tools/b
+tools/sub out` does, and `fabr ls 'tools/*'` lists the files of `tools/a` and `tools/b` and the
+names in the namespace `tools/sub`, under `sub/`. A global stands for what it holds, as it does in
+a property: with `SEL = src/b.txt;`, `fabr cp SEL out` copies to `out/b.txt`, as `fabr cp
+src/b.txt out` does. A thing that cannot be read is reported on its own, and the rest are listed,
+printed or copied. A catalog or a `sync` target that a pattern matches is taken by every verb as it is when named on
+its own (built by `build`, its requirements read by `deps`); any other namespace a pattern matches
+is left out by the verbs that build or read requirements.
+
+A pattern with `**` goes into everything
+it reaches, as into directories: `fabr ls 'release:**'` lists the files of every entry, each under
+its coordinate. As in any reference, a `:` drops what comes before it from the names of the
+results, and a `/` keeps it.
 
 ### `cat`
 
@@ -228,7 +272,8 @@ fabr cat mylib/package.json
 fabr cat 'mylib:*.d.ts' > all-types.d.ts
 ```
 
-A reference that matches no files is an error.
+A reference that matches no files is an error, and so is a namespace among what it names (`cat
+'tools/*'` where `tools/sub` is one): the files of the rest are still written.
 
 ### `cp`
 
@@ -244,6 +289,11 @@ fabr cp 'mylib:index.js' out     # one file            -> out/index.js
 fabr cp 'mylib:util/*.js' out    # a pattern           -> the matching files, directly in out/
 fabr cp 'mylib:util/**' out      # everything under it -> out/…, keeping the structure below util/
 ```
+
+An [enumerable](#ls) name (a catalog, a `sync` target, a namespace of your targets) is copied as
+everything it lists, each under its name with one directory per level of the name, and a namespace
+it holds copied the same way within it, as `cp -R` copies a directory:
+`fabr cp release out` copies the entry `@npm:@acme/core:1.4.0` to `out/release/@npm/@acme/core/1.4.0/`.
 
 Writing the reference with `/` or `:` makes no difference to `cp`: `mylib/index.js` and
 `mylib:index.js` both copy to `out/index.js`. A reference with a
@@ -322,10 +372,13 @@ plain files (`srcs = src:**;`) are left out. So are the tools a target runs, suc
 TypeScript compiler or a `generate` target's `run` command, which are installed apart from the
 target's own packages. A target with no packages prints `No dependencies`.
 
-`deps`, `audit` and `sbom` take a target, a global or a catalog the project declares, or a package
-reference into a repository. A path or a pattern (`./src`, `'lambda_*'`) names files, not targets,
-and is an error, as is a reference that selects files of a target (`mylib:*.js`): name the target,
-or a global listing the targets (`APPS = lambda_a lambda_b;`).
+`deps`, `audit` and `sbom` take any name that names whole targets or packages, as `build` does: a target, a global, a catalog member, a package reference into a repository, or a
+pattern over a namespace's targets (`'@acme/*'`). A catalog or a `sync` target
+shows what it requires, however it is named (`cats/c`, a global
+holding it, a pattern matching it); any other namespace is an error: name what is in it. A name that names files is an error: a path or a
+pattern at the top (`./src`, `'lambda_*'`, which match files in the current directory) or a
+reference that selects files of a target (`mylib:*.js`). Name the target, or a global listing the
+targets (`APPS = lambda_a lambda_b;`).
 
 Two things are still computed, because the dependencies cannot be known without them:
 
@@ -459,8 +512,9 @@ destination, each package after the packages it depends on. `fabr build` on the 
 produces the content without uploading it, which is a way to check a release first.
 
 ```sh
-fabr build release    # produce what would be published
-fabr sync release     # publish it
+fabr build release                         # produce what would be published
+fabr sync release                          # publish it
+fabr sync release:@npm:@acme/core:1.4.0    # publish one entry
 ```
 
 ### `build-server`

@@ -343,7 +343,7 @@ function fetchingContext(triple: string, options: Array<FetchOptions | undefined
 
 /** Resolve `name`, written after the repository's own name, in `repository` to the node it names. */
 function resolvedOf(repository: OciRepository, name: string): Computable<ResolvedNode> {
-  return repository.resolvedTarget((repository.lookup(parseName(name)) as TargetRef).name);
+  return repository.resolvedTarget((repository.getPrefixMatches(parseName(name))[0].ref as TargetRef).name);
 }
 
 describe("OciRepository", () => {
@@ -416,8 +416,8 @@ describe("OciRepository", () => {
     );
     const node = await Promise.resolve(resolvedOf(repository, "demo:1.0"));
     const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
-    const destination = repository.getRepositoryPublishRef(parseName("myorg/copy:2"));
-    const [carrier] = await Promise.resolve(repository.package([{ destination, content: image }]));
+    const destination = repository.getPublishRef(parseName("myorg/copy:2"));
+    const carrier = await Promise.resolve(repository.package({ destination, content: image }));
 
     /* The carrier is an OCI image layout: its index names the manifest by digest, with its platform and full reference. */
     expect(JSON.parse(await carrier.readFile("oci-layout"))).to.deep.equal({ imageLayoutVersion: "1.0.0" });
@@ -472,8 +472,8 @@ describe("OciRepository", () => {
     const layer = await builtLayer({ "app/main": "built" });
     const config = toImageConfig({ architecture: "arm64", os: "linux", rootfs: { type: "layers", diff_ids: [layer.index.diffId] } });
     const image = ImageFileSet.of(config, [layer], "app");
-    const [carrier] = await Promise.resolve(
-      repository.package([{ destination: repository.getRepositoryPublishRef(parseName("myorg/app:1")), content: image }])
+    const carrier = await Promise.resolve(
+      repository.package({ destination: repository.getPublishRef(parseName("myorg/app:1")), content: image })
     );
     const index = JSON.parse(await carrier.readFile("index.json")) as {
       manifests: Array<{ digest: string; platform: unknown; annotations: Record<string, string> }>;
@@ -510,8 +510,8 @@ describe("OciRepository", () => {
       );
       const node = await Promise.resolve(resolvedOf(repository, "demo:1.0"));
       const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
-      const [carrier] = await Promise.resolve(
-        repository.package([{ destination: repository.getRepositoryPublishRef(parseName("myorg/copy:2")), content: image }])
+      const carrier = await Promise.resolve(
+        repository.package({ destination: repository.getPublishRef(parseName("myorg/copy:2")), content: image })
       );
       declining.requests.length = 0;
       expect(await Promise.resolve(repository.publish(carrier, SILENT_REPORT))).to.equal("published");
@@ -554,8 +554,8 @@ describe("OciRepository", () => {
           new RegistrySignIn(SecureString.of(target.url), () => Computable.resolve(undefined))
         )
       );
-      const [carrier] = await Promise.resolve(
-        destination.package([{ destination: destination.getRepositoryPublishRef(parseName("myorg/copy:2")), content: image }])
+      const carrier = await Promise.resolve(
+        destination.package({ destination: destination.getPublishRef(parseName("myorg/copy:2")), content: image })
       );
       expect(await Promise.resolve(destination.publish(carrier, SILENT_REPORT))).to.equal("published");
       expect(logins).to.include("https://login.example/v1/");
@@ -580,17 +580,16 @@ describe("OciRepository", () => {
     for (const tag of ["2.0", "1.1", "0.9"]) {
       const node = await Promise.resolve(resolvedOf(repository, "demo:1.0"));
       const image = (await Promise.resolve(node.content.files())) as ImageFileSet;
-      const [carrier] = await Promise.resolve(
-        repository.package([{ destination: repository.getRepositoryPublishRef(parseName(`demo:${tag}`)), content: image }])
+      const carrier = await Promise.resolve(
+        repository.package({ destination: repository.getPublishRef(parseName(`demo:${tag}`)), content: image })
       );
       await Promise.resolve(repository.publish(carrier, SILENT_REPORT));
     }
-    const listed = await Promise.resolve(repository.children("demo"));
-    expect([...listed.keys()]).to.deep.equal(["0.9", "1.0", "1.1", "2.0"]);
-    const ref = listed.get("1.1") as TargetRef;
-    expect(ref.name).to.equal("demo:1.1");
+    expect(await Promise.resolve(repository.list("demo"))).to.deep.equal(["0.9", "1.0", "1.1", "2.0"]);
     expect(registry.requests.filter(request => request.startsWith("GET /v2/library/demo/tags/list"))).to.have.lengthOf(2);
-    const missing = await Promise.resolve(repository.children("absent")).catch((err: Error) => err);
+    const refused = await Promise.resolve(repository.children("demo")).catch((err: Error) => err);
+    expect((refused as Error).message).to.match(/names no tag/);
+    const missing = await Promise.resolve(repository.list("absent")).catch((err: Error) => err);
     expect((missing as Error).message).to.match(/has no image absent/);
   });
 
@@ -602,7 +601,7 @@ describe("OciRepository", () => {
       new Registry(context, url, new RegistrySignIn(url, () => Computable.resolve(undefined))),
       "library"
     );
-    const missing = await Promise.resolve(repository.children("absent")).catch((err: Error) => err);
+    const missing = await Promise.resolve(repository.list("absent")).catch((err: Error) => err);
     expect((missing as Error).message).to.match(/^\$\{ENV\.REGISTRY\}.* has no image absent/);
     expect((missing as Error).message).not.to.contain(registry.url);
   });
@@ -618,10 +617,8 @@ describe("OciRepository", () => {
       ),
       "library"
     );
-    expect(() => repository.getRepositoryPublishRef(parseName(`myorg/app:sha256:${"a".repeat(64)}`))).to.throw(
-      /no image and tag to publish to/
-    );
-    expect(() => repository.getRepositoryPublishRef(parseName("myorg/app"))).to.throw(/no image and tag to publish to/);
+    expect(() => repository.getPublishRef(parseName(`myorg/app:sha256:${"a".repeat(64)}`))).to.throw(/no image and tag to publish to/);
+    expect(() => repository.getPublishRef(parseName("myorg/app"))).to.throw(/no image and tag to publish to/);
   });
 
   it("names the platforms an image has where none is the one asked for", async () => {
@@ -662,10 +659,10 @@ describe("OciRepository", () => {
       ),
       "library"
     );
-    expect(repository.lookup(parseName("demo"))).to.be.instanceOf(IncompleteRef);
-    const projected = repository.lookup(parseName("demo:1.0:etc/*")) as TargetRef;
-    expect(projected.name).to.equal("demo:1.0");
-    expect(projected.projections).to.have.lengthOf(1);
+    expect(repository.getPrefixMatches(parseName("demo"))[0].ref).to.be.instanceOf(IncompleteRef);
+    const [projected] = repository.getPrefixMatches(parseName("demo:1.0:etc/*"));
+    expect((projected.ref as TargetRef).name).to.equal("demo:1.0");
+    expect(projected.rest.toUnmaskedString()).to.equal("etc/*");
   });
 });
 
@@ -721,13 +718,11 @@ describe("OciRepository provenance", () => {
     );
     const layer = await builtLayer({ "app/main": "built" });
     const config = toImageConfig({ architecture: "amd64", os: "linux", rootfs: { type: "layers", diff_ids: [layer.index.diffId] } });
-    const [carrier] = await Promise.resolve(
-      repository.package([
-        {
-          destination: repository.getRepositoryPublishRef(parseName(`myorg/app:${options.tag ?? "1"}`)),
-          content: ImageFileSet.of(config, [layer], "app"),
-        },
-      ])
+    const carrier = await Promise.resolve(
+      repository.package({
+        destination: repository.getPublishRef(parseName(`myorg/app:${options.tag ?? "1"}`)),
+        content: ImageFileSet.of(config, [layer], "app"),
+      })
     );
     const index = JSON.parse(await carrier.readFile("index.json")) as { manifests: Array<{ digest: string }> };
     const annotations: string[] = [];

@@ -35,7 +35,7 @@ import { FabrError, toError } from "../core/Errors";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
 import { Name } from "../core/Name";
 import { IProvenanceStep, registerProvenanceDescriber, registerProvenanceRenderer } from "../core/Provenance";
-import { Namespace } from "../core/Namespace";
+import { INamespaceMatch, matchAt, Namespace } from "../core/Namespace";
 import { ResolvedNode } from "../core/PackageFileSet";
 import { TargetRef, TargetSource } from "../core/TargetRef";
 import { RunnableFileSet } from "../core/RunnableFileSet";
@@ -67,8 +67,8 @@ export class HostSearchPathRepository implements Namespace, TargetSource {
     private readonly files: FileSource
   ) {}
 
-  /** Vend the reference to the program `name` names: a command name, or an absolute path. */
-  public lookup(name: Name): TargetRef {
+  /** Get the entry `name` names: the program, by a command name or an absolute path, the whole of the name. */
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
     const command = name.toBaseString();
     if (name.getMarker() !== undefined) {
       throw new FabrError(
@@ -84,9 +84,7 @@ export class HostSearchPathRepository implements Namespace, TargetSource {
         "name a program as a shell runs it, as in '@host:clang', or by its absolute path"
       );
     }
-    const ref = new TargetRef(this, command);
-    const renameTo = name.getRenameTo()?.toUnmaskedString();
-    return renameTo === undefined ? ref : ref.withRenameTo(renameTo);
+    return [matchAt(name, command.length, new TargetRef(this, command))];
   }
 
   /** Get the node of the program the target `name` is, found on the host the

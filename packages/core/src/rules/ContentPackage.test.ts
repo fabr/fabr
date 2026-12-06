@@ -154,6 +154,6 @@ describe("ContentPackageMember", () => {
   it("is read-only: no publish vend for the group's pass-through to delegate to", () => {
     const member = memberFor(packageFiles(MANIFEST));
     expect(member.identity).to.equal("content:mylib");
-    expect("getRepositoryPublishRef" in member).to.equal(false);
+    expect("getPublishRef" in member).to.equal(false);
   });
 });

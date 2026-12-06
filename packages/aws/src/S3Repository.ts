@@ -29,11 +29,14 @@ import {
   FileSet,
   FileSource,
   HttpStatusError,
+  INamespaceMatch,
+  IncompleteRef,
   IProvenanceStep,
   ITaskReport,
   mapComputable,
+  matchAt,
   Name,
-  IncompleteRef,
+  Namespace,
   PublishableFileSet,
   PublishMember,
   PublishStatus,
@@ -41,13 +44,12 @@ import {
   registerProvenanceDescriber,
   registerProvenanceRenderer,
   reportingProgress,
-  Namespace,
   RepositoryWriter,
   ResolvedNode,
-  TargetRef,
-  TargetSource,
   sendRequest,
   shownUrl,
+  TargetRef,
+  TargetSource,
   toError,
 } from "@fabr-build/core";
 import {
@@ -129,22 +131,18 @@ export class S3Repository implements Namespace, TargetSource, RepositoryWriter {
     this.written = `${account.name}:${S3_SERVICE}`;
   }
 
-  /** Vend the reference for `name` (see the class comment): an object or objects of a bucket, or the namespace of a bucket. */
-  public lookup(name: Name): TargetRef | IncompleteRef {
-    if (name.getMarker() !== undefined) {
-      throw new FabrError(
-        `'${name.toDisplayString()}' is an S3 object, not resolved, so an override marker means nothing on it`
-      ).withHelp("write the reference without the marker");
-    }
-    const { bucket, separator, at } = this.splitBucket(name);
-    if (separator === undefined) {
-      return new IncompleteRef(this, bucket);
-    }
-    return new TargetRef(this, bucket).find(name.substring(at), separator === "/" ? `${bucket}/` : "");
+  /** Get the entry `name` names (see the class comment): a bucket, the rest of the name selecting its objects, or the namespace of a bucket named alone. */
+  public getPrefixMatches(name: Name): INamespaceMatch[] {
+    const { bucket, separator, at } = this.splitBucket(name.withoutMarker());
+    return [
+      separator === undefined
+        ? matchAt(name, at, new IncompleteRef(this, bucket), "an S3 object")
+        : matchAt(name, at - 1, new TargetRef(this, bucket), "an S3 object"),
+    ];
   }
 
   /** Vend the coordinate `name` publishes at: an object's key, or a prefix ending in `/` (see {@link S3PublishRef}). */
-  public getRepositoryPublishRef(name: Name): S3PublishRef {
+  public getPublishRef(name: Name): S3PublishRef {
     const written = `${this.written}:${name.toDisplayString()}`;
     if (!name.isSimpleName() || name.getMarker() !== undefined || name.getRenameTo() !== undefined) {
       throw new FabrError(
@@ -156,13 +154,9 @@ export class S3Repository implements Namespace, TargetSource, RepositoryWriter {
     return new S3PublishRef(this, bucket, key);
   }
 
-  /** Package each member as the objects it is stored as (see {@link packageS3Member}). */
-  public package(members: PublishMember[]): Computable<PublishableFileSet[]> {
-    try {
-      return Computable.resolve(members.map(packageS3Member));
-    } catch (err) {
-      return Computable.reject(toError(err));
-    }
+  /** Package a member as the objects it is stored as (see {@link packageS3Member}). */
+  public package(member: PublishMember): Computable<PublishableFileSet> {
+    return Computable.resolve(member).then(packageS3Member);
   }
 
   /**
@@ -199,14 +193,13 @@ export class S3Repository implements Namespace, TargetSource, RepositoryWriter {
   }
 
   /** List the account's buckets, or what is directly in a bucket or a directory of one: each object by its name there, each bucket and prefix as a namespace. */
-  public children(name: string): Computable<Map<string, Reference>> {
-    if (name === "") {
+  public children(within: string): Computable<Map<string, Reference>> {
+    if (within === "") {
       return this.listBuckets().then(
         buckets =>
           new Map([...buckets].sort(compareText).map((bucket): [string, Reference] => [bucket, new IncompleteRef(this, bucket)]))
       );
     }
-    const within = name;
     const slash = within.indexOf("/");
     const bucket = slash === -1 ? within : within.substring(0, slash);
     const prefix = slash === -1 ? "" : `${within.substring(slash + 1)}/`;

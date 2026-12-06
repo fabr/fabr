@@ -26,6 +26,7 @@ import {
   FileSet,
   MemoryFile,
   Name,
+  PackageFileSet,
   Property,
   PublishableFileSet,
   PublishStatus,
@@ -241,7 +242,7 @@ describe("MavenRepository.resolve", () => {
       getTargetRef: (name: string) => new TargetRef({} as TargetSource, name),
     });
     const repository = repositoryUnder("run", context);
-    const ref = repository.lookup(Name.fromLiteral("com.example:app:1.0.0"));
+    const [{ ref }] = repository.getPrefixMatches(Name.fromLiteral("com.example:app:1.0.0"));
     expect(ref).to.be.instanceOf(TargetRef);
     expect((ref as TargetRef).name).to.equal("@central:com.example/app:1.0.0");
     expect(repository.getTarget("com.example/app:1.0.0")).to.deep.equal({
@@ -341,5 +342,30 @@ describe("MavenRepository publishing to the Portal", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe("MavenRepository.package", () => {
+  it("orders a member packaged alone after the release's members at this repository it depends on", async () => {
+    const context = repositoryContext();
+    const url = SecureString.of("http://127.0.0.1:9/m2");
+    const repository = new MavenRepository(
+      context,
+      url,
+      "@central",
+      [],
+      credentialOf("own"),
+      publishingOf(context, url, "@central", credentialOf("own"), {})
+    );
+    const ref = (name: string): MavenPublishRef => new MavenPublishRef(repository, { name, version: "1.0.0" }, "@central");
+    const app = new PackageFileSet(new FileSet(new Map([["app.jar", MemoryFile.from("JAR")]])), "com.example/app", "1.0.0", [
+      { reference: new ResolvableRef(repository, { name: "com.example/lib", versionConstraint: "1.0.0" }) },
+    ]);
+    const carrier = await repository.package(
+      { destination: ref("com.example/app"), content: app },
+      [ref("com.example/app"), ref("com.example/lib")],
+      new Map()
+    );
+    expect(carrier.dependsOn).to.include("com.example/lib");
   });
 });

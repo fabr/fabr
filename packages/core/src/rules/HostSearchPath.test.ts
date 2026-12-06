@@ -77,7 +77,7 @@ describe("HostSearchPathRepository", () => {
   /** Resolve the program `name` in `repo`, and @return its node's files. */
   const resolvedAs = (name: string, repo = repository): ComputableSource<FileSet> =>
     repo
-      .resolvedTarget((repo.lookup(parseName(name)) as TargetRef).name)
+      .resolvedTarget((repo.getPrefixMatches(parseName(name))[0].ref as TargetRef).name)
       .then(node => node.content.files() as ComputableSource<FileSet>);
 
   it("resolves a program found on PATH to a runnable run where it lies", async () => {
@@ -132,10 +132,10 @@ describe("HostSearchPathRepository", () => {
   });
 
   it("refuses what is not a program's name", () => {
-    expect(() => repository.lookup(parseName("bin/tool"))).to.throw(/not the name of a program/);
-    expect(() => repository.lookup(parseName("./tool"))).to.throw(/not the name of a program/);
-    expect(() => repository.lookup(parseName("*"))).to.throw(/not the name of a program/);
-    expect(() => repository.lookup(parseName("tool!"))).to.throw(/override marker/);
+    expect(() => repository.getPrefixMatches(parseName("bin/tool"))).to.throw(/not the name of a program/);
+    expect(() => repository.getPrefixMatches(parseName("./tool"))).to.throw(/not the name of a program/);
+    expect(() => repository.getPrefixMatches(parseName("*"))).to.throw(/not the name of a program/);
+    expect(() => repository.getPrefixMatches(parseName("tool!"))).to.throw(/override marker/);
   });
 
   it("fails for a program not on PATH", async () => {

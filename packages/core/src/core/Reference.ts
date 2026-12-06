@@ -115,6 +115,11 @@ export abstract class Reference {
     return this.fields.projections;
   }
 
+  /** True where this names the thing itself, not a selection of its files (no projection is written on it). */
+  public get whole(): boolean {
+    return this.projections.length === 0;
+  }
+
   /** The name what this reference names is delivered under, where it was
    * written with a rename (`-> name`). */
   public get renameTo(): string | undefined {
@@ -136,7 +141,9 @@ export abstract class Reference {
    * resolves to, named as `prefix` says. `miss` is the error where it selects
    * nothing and that is an error. */
   public find(name: Name, prefix = "", miss?: Miss): this {
-    return this.copy({ projections: [...this.projections, { pattern: name, prefix, ...(miss === undefined ? {} : { miss }) }] });
+    return this.copy({
+      projections: [...this.projections, { pattern: name, prefix, ...(miss === undefined ? {} : { miss }) }],
+    });
   }
 
   /** Get this reference with another provenance step (innermost first). */
@@ -159,6 +166,11 @@ export abstract class Reference {
     return this.copy({ renameTo });
   }
 
+  /** Get this reference with no rename. */
+  public withoutRename(): this {
+    return this.renameTo === undefined ? this : this.copy({ renameTo: undefined });
+  }
+
   /** Get this reference as written with an override marker. */
   public marked(override: "alternate" | "force"): this {
     return this.copy({ override });
@@ -176,7 +188,27 @@ export abstract class Reference {
    */
   protected listedChildren(listed: Computable<Map<string, Reference>> | undefined): Computable<Map<string, Reference>> {
     if (listed === undefined) {
-      return Computable.reject(this.attributed(new FabrError(`'${this.toString()}' cannot be listed`)));
+      return Computable.reject(
+        this.attributed(new FabrError(`'${this.toString()}' is not enumerable: names in it can be looked up, but not listed`))
+      );
+    }
+    return listed.catch(err => {
+      throw this.attributed(toError(err));
+    });
+  }
+
+  /**
+   * Take `listed`, the names under what this reference names as its namespace
+   * lists them, or, where it lists none of its own (undefined), the names of
+   * `children` (see {@link Namespace.list}). Rejects, attributed to this
+   * reference, where they cannot be listed.
+   */
+  protected listedNames(
+    listed: Computable<string[]> | undefined,
+    children: () => Computable<Map<string, Reference>>
+  ): Computable<string[]> {
+    if (listed === undefined) {
+      return children().then(found => [...found].map(([name, child]) => (child.namesNamespace() ? `${name}/` : name)));
     }
     return listed.catch(err => {
       throw this.attributed(toError(err));

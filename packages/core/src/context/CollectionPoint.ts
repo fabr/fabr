@@ -24,7 +24,7 @@ import { FileSetRef } from "../core/FileSetRef";
 import { EMPTY_FILESET, FileSet } from "../core/FileSet";
 import { materializeEachTarget, materializeTargets, TargetRef, Unbuilt } from "../core/TargetRef";
 import { Reference } from "../core/Reference";
-import { refuseNamespaces } from "../core/NamespaceRef";
+import { builtWhole, NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
 import {
   contentOf,
   boundTo,
@@ -1567,8 +1567,10 @@ export function resolveListsFor(
    * built when the list is given its content. Each entry opened from a
    * written reference is resolved for that reference. */
   const markers: Markers = new Map();
-  const wired = (source: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[]> =>
-    !(source instanceof TargetRef)
+  const wired = (written: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[]> => {
+    /* A list read for its files takes a catalog or release named whole as its root target; one read for packages refuses it, as any namespace. */
+    const source = read === "files" && written instanceof NamespaceRef ? builtWhole(written) : written;
+    return !(source instanceof TargetRef)
       ? Computable.resolve([{ source, reference: source instanceof ResolvableRef ? source : undefined }])
       : read === "files"
         ? Computable.resolve([{ source, reference: source }])
@@ -1580,6 +1582,7 @@ export function resolveListsFor(
                 : consumeMarker(source, unbuilt, markers)
               ).map((each): Opened => ({ source: each, reference: source }))
             );
+  };
   return Computable.forAll(
     lists.map((list, index) =>
       Computable.forAll(

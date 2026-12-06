@@ -69,11 +69,6 @@ export class TargetRef extends Reference {
     super(fields);
   }
 
-  /** Whether this is the target itself, and not a selection of its files. */
-  public get whole(): boolean {
-    return this.projections.length === 0;
-  }
-
   /** Resolve the target, with nothing written on this reference applied. */
   public resolveTarget(): Computable<ResolvedNode> {
     return this.answering(this.source.resolvedTarget(this.name));

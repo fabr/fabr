@@ -22,24 +22,23 @@ import {
   Credential,
   FabrError,
   isWords,
-  lookupMember,
+  DefaultNamespace,
+  INamespaceMatch,
   mapEntryError,
   Name,
   Namespace,
   NamespaceRef,
   onlyTo,
-  IncompleteRef,
   Property,
   PropertyMap,
   Reference,
   RenewableToken,
   RepositoryImplementation,
-  ResolvableRef,
+  RepositoryPublishRef,
   SecureString,
   sendRequest,
   shownUrl,
   TargetContext,
-  TargetRef,
 } from "@fabr-build/core";
 import { CODEARTIFACT_SERVICE, codeArtifactToken, endpointUrl, formatCredential } from "./CodeArtifact";
 import { ECR_SERVICE, EcrSignIn, registryUrl } from "./Ecr";
@@ -62,7 +61,7 @@ const REPOSITORY_TYPES = "AWS_REPOSITORY_TYPES";
  * {@link REPOSITORY_TYPES} names, which other plugins define: each made the
  * first time it is named, signed in with the account's credentials.
  */
-export class AwsAccount implements Namespace {
+export class AwsAccount extends DefaultNamespace {
   private readonly s3: S3Repository;
   private readonly ssm: SsmParameters;
   private readonly secretsManager: SecretsManagerSecrets;
@@ -78,6 +77,7 @@ export class AwsAccount implements Namespace {
   private ownId?: Computable<string>;
 
   constructor(private readonly settings: IAccountSettings) {
+    super();
     this.s3 = new S3Repository(settings);
     this.ssm = new SsmParameters(settings);
     this.secretsManager = new SecretsManagerSecrets(settings);
@@ -98,7 +98,7 @@ export class AwsAccount implements Namespace {
    * Make the ECR registry `owner` owns, or the account's own where it is
    * undefined, the first time it is asked for: at the account's endpoint where
    * it has one, else where the owner's ID places it, else where ECR's token
-   * says, which asks AWS.
+   * says, which asks AWS only once a name goes through the registry.
    */
   public registry(owner?: string): Computable<Namespace> {
     const key = owner ?? "";
@@ -106,9 +106,22 @@ export class AwsAccount implements Namespace {
     if (made === undefined) {
       const id = owner ?? this.settings.accountId;
       const known = this.settings.endpoint ?? (id === undefined ? undefined : registryUrl(id, this.settings.region));
-      const url =
-        known === undefined ? this.ecrSignIn.current().then(token => SecureString.of(token.proxyEndpoint)) : Computable.resolve(known);
-      made = this.makeMember(ECR_SERVICE, owner === undefined ? ECR_SERVICE : `${owner}:${ECR_SERVICE}`, url, this.ecrSignIn);
+      const member = owner === undefined ? ECR_SERVICE : `${owner}:${ECR_SERVICE}`;
+      made =
+        known === undefined
+          ? Computable.resolve<Namespace>(
+              new DeferredMember(
+                () =>
+                  this.makeMember(
+                    ECR_SERVICE,
+                    member,
+                    this.ecrSignIn.current().then(token => SecureString.of(token.proxyEndpoint)),
+                    this.ecrSignIn
+                  ),
+                `${this.settings.name}:${member}`
+              )
+            )
+          : this.makeMember(ECR_SERVICE, member, Computable.resolve(known), this.ecrSignIn);
       this.registries.set(key, made);
     }
     return made;
@@ -224,15 +237,53 @@ export class AwsAccount implements Namespace {
     );
   }
 
-  /** List the account's services, each as a `NamespaceRef` to the account named `<account>:<service>`; a service is made only when a name goes through it. */
-  public children(_name: string, written: string): Computable<Map<string, Reference>> {
-    return Computable.resolve(
-      new Map(SERVICES.map((service): [string, Reference] => [service, new NamespaceRef(this, `${written}:${service}`)]))
+  protected override getNames(): string[] {
+    return SERVICES;
+  }
+
+  /** Look up the service, or another account's resources, `name` names, made only when a name goes through it or something is published to it. Rejects where it names neither. */
+  protected lookup(name: string): NamespaceRef | Computable<NamespaceRef> {
+    if (SERVICES.includes(name) || isAccountId(name)) {
+      return new NamespaceRef(new DeferredMember(() => this.get(name), `${this.settings.name}:${name}`), name);
+    }
+    return this.get(name).then(made => new NamespaceRef(made, name));
+  }
+}
+
+/** A namespace made the first time a name goes through it, or something is published to it, by `make`. */
+class DeferredMember implements Namespace {
+  private made?: Computable<Namespace>;
+
+  constructor(
+    private readonly make: () => Computable<Namespace>,
+    /** The member's name as written (`@aws:codeartifact`), naming what is published through it. */
+    private readonly written: string
+  ) {}
+
+  public getPrefixMatches(name: Name): Computable<INamespaceMatch[]> {
+    return this.member().then(member => member.getPrefixMatches(name));
+  }
+
+  public children(within: string): Computable<Map<string, Reference>> {
+    return this.member().then(member =>
+      member.children === undefined
+        ? Computable.reject<Map<string, Reference>>(
+            new FabrError("it is not enumerable: names in it can be looked up, but not listed")
+          )
+        : member.children(within)
     );
   }
 
-  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return lookupMember(name, written, first => this.get(first));
+  /** Vend the publish ref for `name` as the member vends it: its own, or, where it has none, the one the member its first part names makes. */
+  public getPublishRef(name: Name): Computable<RepositoryPublishRef> {
+    return this.member().then(member =>
+      member.getPublishRef === undefined ? new NamespaceRef(member, this.written).getPublishRef(name, ":") : member.getPublishRef(name)
+    );
+  }
+
+  private member(): Computable<Namespace> {
+    this.made ??= this.make();
+    return this.made;
   }
 }
 
@@ -249,12 +300,14 @@ function isAccountId(name: string): boolean {
  * namespace holding that account's ECR registry and CodeArtifact domains. S3's
  * bucket names are global, so it holds no S3 of its own.
  */
-class OwnedResources implements Namespace {
+class OwnedResources extends DefaultNamespace {
   constructor(
     private readonly account: AwsAccount,
     /** The owning account's ID. */
     private readonly owner: string
-  ) {}
+  ) {
+    super();
+  }
 
   /** Get the service `name` names: the owner's ECR registry or CodeArtifact domains. */
   public get(name: string): Computable<Namespace> {
@@ -272,20 +325,14 @@ class OwnedResources implements Namespace {
     );
   }
 
-  /** List the services another account's resources are reached through, named as {@link AwsAccount.children} names them. */
-  public children(_name: string, written: string): Computable<Map<string, Reference>> {
-    return Computable.resolve(
-      new Map<string, Reference>(
-        [ECR_SERVICE, CODEARTIFACT_SERVICE].map((service): [string, Reference] => [
-          service,
-          new NamespaceRef(this, `${written}:${service}`),
-        ])
-      )
-    );
+  /** Get the services another account's resources are reached through. */
+  protected override getNames(): string[] {
+    return [ECR_SERVICE, CODEARTIFACT_SERVICE];
   }
 
-  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return lookupMember(name, written, first => this.get(first));
+  /** Look up the service `name` names. Rejects where it names none here. */
+  protected lookup(name: string): Computable<NamespaceRef> {
+    return this.get(name).then(made => new NamespaceRef(made, name));
   }
 }
 
@@ -296,7 +343,7 @@ class OwnedResources implements Namespace {
  * (`lodash:4.17.21`), made the first time it is named. A domain's token serves
  * each of its repositories.
  */
-class CodeArtifactDomains implements Namespace {
+class CodeArtifactDomains extends DefaultNamespace {
   /** Each repository's endpoint, by `domain:repository:format`, once named. */
   private readonly endpoints = new Map<string, Computable<Namespace>>();
   /** Each domain's token, by domain. */
@@ -306,7 +353,9 @@ class CodeArtifactDomains implements Namespace {
     private readonly account: AwsAccount,
     /** The owner's ID, where it is not the account's own. */
     private readonly owner?: string
-  ) {}
+  ) {
+    super();
+  }
 
   /** Get the domain `domain`: a namespace of its repositories. */
   public get(domain: string): Computable<Namespace> {
@@ -348,8 +397,9 @@ class CodeArtifactDomains implements Namespace {
     });
   }
 
-  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return lookupMember(name, written, first => this.get(first));
+  /** Look up the domain `name`. */
+  protected lookup(name: string): Computable<NamespaceRef> {
+    return this.get(name).then(made => new NamespaceRef(made, name));
   }
 }
 
@@ -429,14 +479,17 @@ function endpointOf(endpoint: SecureString, account: string): SecureString {
 export default { provider: createAccount } satisfies RepositoryImplementation;
 
 /** A namespace whose members `memberOf` gets. */
-class MemberNamespace implements Namespace {
-  constructor(private readonly memberOf: (name: string) => Computable<Namespace>) {}
+class MemberNamespace extends DefaultNamespace {
+  constructor(private readonly memberOf: (name: string) => Computable<Namespace>) {
+    super();
+  }
 
   public get(name: string): Computable<Namespace> {
     return this.memberOf(name);
   }
 
-  public lookup(name: Name, written: string): Computable<ResolvableRef | TargetRef | IncompleteRef | NamespaceRef> {
-    return lookupMember(name, written, first => this.get(first));
+  /** Look up the member `name`. */
+  protected lookup(name: string): Computable<NamespaceRef> {
+    return this.get(name).then(made => new NamespaceRef(made, name));
   }
 }

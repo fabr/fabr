@@ -560,30 +560,55 @@ repository npm_repository = @fabr-build/js:NPMRepository;
 ```
 
 The implementation is the module's default export, an object holding a `provider` function and,
-optionally, `requirements`:
+optionally, `requirements` and `build`:
 
 ```ts
-export default { requirements, provider } satisfies RepositoryImplementation;
+export default { requirements, provider, build } satisfies RepositoryImplementation;
 ```
 
 `requirements(context)` states what a declaration of the type requires, exactly as a rule's
 `requirements` states what its target requires (see [Rules](#rules)): a `ResolutionSpec` of the
 declaration's property reads, unmaterialized, on its `build` and `run` sides. Fabr resolves them as
 the declaration's collection points, and the provider is given them, resolved, as its fourth
-argument. A `catalog` is the example: its `deps` are its requirements, read for both sides, and
+argument, in the form a rule's `evaluate` receives them: each given its content when the provider
+asks (`materialize(name)`). `requirements` may return the spec, or a `Computable` of it where the
+reads depend on what is declared (a `sync`'s keys). A `catalog` is the example: its `deps` are its requirements, read for both sides, and
 `fabr deps @dep` shows them as it shows a target's. Where both sides make the same reads and every
 reader among them resolves alike under both operations (npm, unlike Maven), the two are one
 collection, resolved once. A type that states no requirements is given none.
+
+`build(repository, requirements)`, where a type has it, says what `fabr build` of a declaration of
+the type builds: it is given the `Namespace` the provider made and the declaration's requirements
+as the provider is given them, and returns the content built, as a `Computable<FileSource[]>`:
+`sync` packages every member a release publishes, and `catalog` fetches every package it pins with
+what each requires. Under `build`, a declaration of a type with `build`, named on its own, is a
+target: `fabr build` builds it, `fabr deps` shows its requirements, and a property read for its
+files takes what it builds, while a property read for packages refuses it, as it refuses any
+repository. A declaration of a type without it, or under any other operation, is a namespace, which
+those verbs refuse.
 
 The provider is called once per
 build configuration that uses the repository, with the declaration's `TargetContext`: its property
 readers, `memoize(tag, key, fn)` to cache the result of a resolution, `fetch(cacheKey, tag,
 request, report, options?)` to download through fabr's cache, and `runTask` to report progress. It
-returns a `Namespace`. A
-`Namespace` looks a name up (`lookup(name, written)`, `written` being how the namespace itself
-was written) and returns a reference to what it names. Where its names are members made when
-first asked for, each a further namespace, `lookupMember(name, written, member)` does the lookup:
-an `aws_account` is one, its services each a namespace of their own.
+returns a `Namespace`.
+
+A `Namespace` is asked for a name written after it, and answers with the entry the name starts
+with and the rest of the name (`getPrefixMatches(name)`). Fabr does the rest: it looks the rest up
+in the entry, or selects it from the entry's files. There are three ways to write one:
+
+- **A set of names**, such as an `aws_account`'s services: extend `DefaultNamespace` and implement
+  `lookup(name)`, which returns the entry with exactly that name or `undefined`. Where the names
+  can be listed, implement `getNames(within)` too, so patterns and `fabr ls` work.
+- **A package repository**, whose names are its format's references (npm's `name:version`):
+  extend `DefaultRepository`. Under `run`, implement `versionTarget` to answer a version with
+  its target.
+- **Anything else with its own syntax**, such as an image's `name:tag` or an S3 bucket: implement
+  `getPrefixMatches`, find where the entry's name ends, and return `matchAt(name, end, ref)`.
+
+Where a name is not complete yet (an npm package with no version, a scope such as
+`@fabr-home:@fabr-build`), answer with an `IncompleteRef`. A name written after it is joined on
+and asked of the namespace again.
 
 A namespace can hold repositories of types other plugins define, without importing them:
 `context.makeRepository(type, { name, url, credential })` makes one as a declaration of that type
@@ -593,7 +618,7 @@ arguments: the `url` is used where the repository's properties give none, and th
 ahead of any its ecosystem would find for itself.
 
 A repository is a namespace that also answers the references it makes, with one of the
-interfaces below. It makes them from what is written (`lookup`, and `getRepositoryPublishRef` for
+interfaces below. It makes them from what is written (`getPrefixMatches`, and `getPublishRef` for
 [`sync`](/reference/js/publishing/)), and each reference carries the interface that answers it.
 A `ResolvableRef` names something whose version the consuming target's resolution chooses; a
 `TargetRef` names a target the repository makes itself:
@@ -604,12 +629,12 @@ A `ResolvableRef` names something whose version the consuming target's resolutio
 | `TargetSource`         | A repository answering `TargetRef`s: it makes the node of each target it names (`resolvedTarget(name)`), under the operation of its configuration (a program under `run`), and has its configuration keep it, made once, by the target's full name (`context.resolvedTarget("@repo:name", () => node)`). A node that is a version a resolution chose carries that resolution, so a consumer pins its selections and a manifest declares it as the reference it was chosen for. | `fabr_home`, `host_searchpath`, `fetch`, `catalog` |
 | `RepositoryWriter`     | A destination [`sync`](/reference/js/publishing/) publishes to: it packages each member's content (`package`) and uploads it (`publish`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `npm_repository`, an S3 bucket          |
 
-A repository named on its own, or with a scope of its names (`@fabr-home:@fabr-build`), is
-not a package: `lookup` may return an `IncompleteRef` for a scope, from which a name
-projected into it (`@fabr-build/js-tools`) goes on. A namespace that can list a name's children
-implements `children`, which is what `fabr ls` shows: npm lists a package's versions, S3 a
-bucket's objects. This is what lets a property of a group's name
-answer every name in the group; see
+A namespace that holds a set of names implements `children(within)`, each name with the reference
+it stands for: what a namespace is built, copied or matched across as. S3 has a bucket's objects and
+prefixes. `fabr ls` shows the names of the children, or `list(within)` where a namespace has one,
+which returns the names alone. A namespace refuses `children` for a level it lists but will not
+expand: npm lists a package's versions, and refuses to take them as children, since a version is
+named one at a time. This is what lets a property of a group's name answer every name in the group; see
 [Properties that stand in for a group of names](/reference/syntax/#properties-that-stand-in-for-a-group-of-names).
 
 ## Not supported

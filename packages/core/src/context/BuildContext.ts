@@ -85,7 +85,9 @@ export interface BuildContext {
    * {@link IncompleteRef}: a name in one that is not yet a complete reference,
    * such as `@npm:glob`) has no content and comes back as it stands: a caller
    * wanting content refuses it ({@link refuseNamespaces}), and one listing
-   * names lists its children. Under `BUILD_OPERATION=run` the name is a program to launch,
+   * names lists its children. A namespace with a root target
+   * ({@link NamespaceRef.rootTarget}: a `catalog` or `sync` under `build`)
+   * is built, and what that builds comes back. Under `BUILD_OPERATION=run` the name is a program to launch,
    * and what it requires is resolved permissively; otherwise the references
    * it names are one strict collection. Rejects where a target fails to
    * build, a reference fails to resolve or fetch, or a strict collection's
@@ -102,15 +104,43 @@ export interface BuildContext {
   materializeEach(ref: INameValue): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }>;
 
   /**
-   * @return true if `ref` is a name the project declares — a target, a global
-   * or a repository — or one this configuration was given a value for, once its
-   * `${NAME}` parts are substituted and any `<k=v>` on it set aside, otherwise
-   * false. A declared target's name with a `?` or `!` marker counts. A path, a
-   * pattern and a selection of a target's files do not. With `prefix`, so does
-   * a name whose leading part is a declared name (`@npm:express:4.19.2`,
-   * `app:build/*.js`).
+   * Materialize what `ref` names as {@link materializeEach} does, one element
+   * at a time, each with the text it was written as: a global named exactly
+   * stands for its values, each taken in turn as a property's value is (so
+   * `TOOLS = tools/*;` is taken as `tools/*`); then each whole reference a
+   * value names (a target, package or namespace with no selection of its
+   * files: `tools/*` gives `tools/a` and `tools/sub`) on its own, written as
+   * its name, and the rest of what the value names (files, selections)
+   * together, written as the value. Each comes back with its content (a
+   * namespace as it stands) and the errors of what failed in it.
    */
-  isDeclared(ref: INameValue, prefix?: boolean): Computable<boolean>;
+  materializeElements(
+    ref: INameValue
+  ): Computable<Array<{ written: Name; sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }>>;
+
+  /**
+   * Materialize each child of `namespace`, an enumerable namespace (see
+   * {@link Namespace.children}), as {@link materializeEach} materializes a
+   * name, each on its own, and return each child's name, whether it is whole
+   * (a reference with no projection, whose files are not named by a
+   * selection of its own), its content and the errors of what failed in it
+   * (a child that fails as a whole has no content and its error alone), in
+   * the order the namespace lists them. A child that is itself a namespace is
+   * taken as its own children in turn, each named `<child>/<name>`; one that
+   * cannot be expanded is a child that failed. Rejects, saying why, where the
+   * namespace is not enumerable.
+   */
+  materializeChildren(
+    namespace: IncompleteRef | NamespaceRef
+  ): Computable<Array<{ name: string; whole: boolean; sources: FileSource[]; failures: Error[] }>>;
+
+  /**
+   * Look `ref` up as a build file's value is: the references and content it
+   * names, nothing resolved or built (under `build`, a repository whose type
+   * builds something, named whole, is the reference to its node:
+   * {@link NamespaceRef.rootTarget}). Rejects where a literal name names nothing.
+   */
+  lookUp(ref: INameValue): Computable<SourceRef[]>;
 
   /**
    * Get the build action that the rule of the target `ref` names yields,

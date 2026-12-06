@@ -84,6 +84,7 @@ import { nodeId, nodeIdOf, MVSResolution } from "./MVSResolution";
 import { IResolutionOrigin, PACKAGE_RESOLUTION_PROVENANCE } from "./ResolutionProvenance";
 import type { ResolvedBatch } from "./StrictCollection";
 import { completeRepairSet, RefRenderer, SuggestSources, unrepairableError } from "./ResolutionReport";
+import type { IProjection } from "../core/Reference";
 import { IRequirementEdge, PackageIdentity, Requirement, RequirementSource, ROOT_REQUIRER, Selected, VersionDomain } from "./Types";
 
 const RESOLUTION_FILE = "resolution.json";
@@ -110,18 +111,20 @@ function fetchedOnce<T>(fetch: () => Computable<T>): () => Computable<T> {
  * - otherwise a {@link ResolvableRef}, whose `override` is the name's `?` or
  *   `!` marker and whose `renameTo` is its rename.
  *
- * Throws what `format.splitReference` throws for a malformed name.
+ * `split` is that split where the caller has made it already. Throws what
+ * `format.splitReference` throws for a malformed name.
  */
 export function vendPackageRef<V, C>(
   source: RefSource & Namespace,
   format: PackageFormat<V, C>,
-  name: Name
+  name: Name,
+  split: Requirement & { projection?: IProjection } = format.splitReference(name)
 ): ResolvableRef | IncompleteRef {
   /* A `?` or `!` ending the name is a marker only where the identity runs to
    * its end; after a projection it is the last character of the pattern. A
    * rename written on the identity renames the package; one written after a
    * projection renames the files the projection selects. */
-  const { projection, ...written } = format.splitReference(name);
+  const { projection, ...written } = split;
   if (projection !== undefined) {
     return new ResolvableRef(source, written).find(projection.pattern, projection.prefix);
   }
@@ -129,8 +132,8 @@ export function vendPackageRef<V, C>(
   if (override === undefined && name.getRenameTo() === undefined && !name.hasGlob() && isIncomplete(format, written)) {
     return new IncompleteRef(source, written.name);
   }
-  const split = override === undefined ? written : format.splitReference(name.withoutMarker());
-  const identity = override === undefined ? split : { ...split, override };
+  const unmarked = override === undefined ? written : format.splitReference(name.withoutMarker());
+  const identity = override === undefined ? unmarked : { ...unmarked, override };
   return new ResolvableRef(source, { ...identity, renameTo: name.getRenameTo()?.toUnmaskedString() });
 }
 
@@ -179,29 +182,19 @@ function isIncomplete<V, C>(format: PackageFormat<V, C>, written: Requirement): 
 }
 
 /**
- * List a package's published `versions` as the children of its namespace (see
- * {@link Namespace.children}): newest first, each mapped to the reference
- * pinning it exactly, addressed to `source`. Rejects where the reader has no
- * such package (`versions` undefined).
+ * List a package's published `versions` (see {@link Namespace.list}): newest
+ * first. Rejects where the reader has no such package (`versions` undefined).
  */
-export function versionChildren<V, C>(
-  source: RefSource,
+export function versionNames<V, C>(
   format: PackageFormat<V, C>,
   pkg: string,
   versions: Computable<V[] | undefined>
-): Computable<Map<string, Reference>> {
+): Computable<string[]> {
   return versions.then(published => {
     if (published === undefined) {
       throw new FabrError(`no package '${pkg}' is published`);
     }
-    return new Map(
-      [...published]
-        .sort((a, b) => format.compare(b, a))
-        .map((version): [string, Reference] => {
-          const text = format.versionToString(version);
-          return [text, new ResolvableRef(source, { name: pkg, versionConstraint: text })];
-        })
-    );
+    return [...published].sort((a, b) => format.compare(b, a)).map(version => format.versionToString(version));
   });
 }
 
