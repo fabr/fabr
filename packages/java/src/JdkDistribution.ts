@@ -42,9 +42,9 @@ import {
   RepositoryImplementation,
   SecureString,
   shownUrl,
+  splitTargetTriple,
   TargetContext,
   toJsonObject,
-  tripleToNpm,
   urlJoin,
   urlRoot,
 } from "@fabr-build/core";
@@ -62,11 +62,53 @@ const BUILD_QUERY = "image_type=jdk&jvm_impl=hotspot&heap_size=normal&vendor=ecl
 export const JDK_BIN_DIRECTORIES = ["Contents/Home/bin/", "bin/"];
 
 /** A platform as the Adoptium API names it. */
-interface IJdkPlatform {
-  /** `mac`, `linux`, `alpine-linux` or `windows`. */
+export interface IJdkPlatform {
+  /** `mac`, `linux`, `alpine-linux`, `windows`, `aix` or `solaris`. */
   readonly os: string;
-  /** `x64` or `aarch64`. */
+  /** `x64`, `x86`, `aarch64`, `arm`, `ppc64`, `ppc64le`, `s390x`, `riscv64` or `sparcv9`. */
   readonly architecture: string;
+}
+
+/** The Adoptium API's architecture of each canonical triple arch (see core's `canonicalizeTargetTriple`), but 32-bit ARM's. */
+const ADOPTIUM_ARCHITECTURES = new Map([
+  ["x86_64", "x64"],
+  ["i386", "x86"],
+  ["i486", "x86"],
+  ["i586", "x86"],
+  ["i686", "x86"],
+  ["aarch64", "aarch64"],
+  ["powerpc64", "ppc64"],
+  ["powerpc64le", "ppc64le"],
+  ["s390x", "s390x"],
+  ["riscv64", "riscv64"],
+  ["sparcv9", "sparcv9"],
+]);
+
+/** The Adoptium API's operating system of each canonical triple OS, as each such OS field begins, but linux's. */
+const ADOPTIUM_SYSTEMS: ReadonlyArray<readonly [string, string]> = [
+  ["macosx", "mac"],
+  ["windows", "windows"],
+  ["aix", "aix"],
+  ["solaris", "solaris"],
+];
+
+/**
+ * @return the target platform `triple` as the Adoptium API names it, or
+ * undefined where it has no name for it: linux with musl is `alpine-linux`,
+ * android is no linux, and 32-bit ARM is `arm`.
+ */
+export function adoptiumPlatformOf(triple: string): IJdkPlatform | undefined {
+  const { arch, os = "", environment } = splitTargetTriple(triple);
+  const architecture = /^arm(v\d+)?/.test(arch) ? "arm" : ADOPTIUM_ARCHITECTURES.get(arch);
+  const adoptiumOs =
+    os === "linux"
+      ? environment?.startsWith("android")
+        ? undefined
+        : environment?.includes("musl")
+          ? "alpine-linux"
+          : "linux"
+      : ADOPTIUM_SYSTEMS.find(([prefix]) => os.startsWith(prefix))?.[1];
+  return architecture === undefined || adoptiumOs === undefined ? undefined : { os: adoptiumOs, architecture };
 }
 
 /** @return the API's name for the release a reference names (`17.0.12+7` → `jdk-17.0.12+7`, `8u302-b08` → `jdk8u302-b08`). */
@@ -152,20 +194,11 @@ export class JdkDistribution extends Distribution<JdkVersion, JdkConstraint> {
 
   /** Get the query naming `target` as the API does; throws {@link unavailable} where it publishes nothing for it. */
   private platformQuery(target: string): string {
-    const platform = this.platformOf(target);
+    const platform = adoptiumPlatformOf(target);
     if (platform === undefined) {
       throw this.unavailable(target);
     }
     return `os=${platform.os}&architecture=${platform.architecture}&${BUILD_QUERY}`;
-  }
-
-  /** @return the target platform as the Adoptium API names it (`mac`/`linux`/`alpine-linux`/`windows`, `x64`/`aarch64`), or undefined where it publishes none for it. */
-  private platformOf(target: string): IJdkPlatform | undefined {
-    const { os, cpu, libc } = tripleToNpm(target);
-    const architecture = cpu === "x64" ? "x64" : cpu === "arm64" ? "aarch64" : undefined;
-    const adoptiumOs =
-      os === "darwin" ? "mac" : os === "linux" ? (libc === "musl" ? "alpine-linux" : "linux") : os === "win32" ? "windows" : undefined;
-    return architecture === undefined || adoptiumOs === undefined ? undefined : { os: adoptiumOs, architecture };
   }
 
   /** List the releases from page `page` on, after `listed`; throws past {@link MAX_PAGES}. */

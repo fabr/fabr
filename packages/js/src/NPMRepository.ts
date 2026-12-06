@@ -38,7 +38,6 @@ import {
   MemoryFile,
   Name,
   Namespace,
-  NpmPlatform,
   packageCoordinateOf,
   packageCoordinates,
   PackageFileSet,
@@ -76,7 +75,6 @@ import {
   TargetRef,
   toJsonObject,
   toleratingFailure,
-  tripleToNpm,
   urlJoin,
   urlResolved,
   urlRoot,
@@ -101,6 +99,8 @@ import {
   tarballBasename,
   unsupportedPlatformReason,
   versionMetadataOf,
+  NpmPlatform,
+  tripleToNpm,
 } from "./NPMProtocol";
 import { declaredDependencies, memberDependencies, rewriteManifest, unresolvableDependencies } from "./PackageJson";
 import { installedPackageExtensions, PackageExtensions } from "./PackageExtensions";

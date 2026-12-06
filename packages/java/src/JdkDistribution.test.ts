@@ -19,7 +19,7 @@
 
 import { expect } from "chai";
 import { FileSet, IFile, MemoryFile, parseName, releaseRunnable, RunnableArgument, toArgv } from "@fabr-build/core";
-import { JDK_BIN_DIRECTORIES } from "./JdkDistribution";
+import { adoptiumPlatformOf, JDK_BIN_DIRECTORIES } from "./JdkDistribution";
 
 /** @return the command line `args` are run as ({@link toArgv}), as text. */
 function argvText(args: readonly RunnableArgument[], anchor?: string): string[] {
@@ -55,5 +55,31 @@ describe("a JDK release run", () => {
     const windows = release("bin/javac.exe", "bin/java.exe", "bin/jli.dll", "lib/modules");
     expect(entryOf(windows, "javac")).to.equal("bin/javac.exe");
     expect(releaseRunnable(windows, JDK_BIN_DIRECTORIES).selectEntry([{ pattern: parseName("jli"), prefix: "" }])).to.equal(undefined);
+  });
+});
+
+describe("a target platform", () => {
+  it("is named as the Adoptium API names it", () => {
+    expect(adoptiumPlatformOf("aarch64-apple-macosx15.0")).to.deep.equal({ os: "mac", architecture: "aarch64" });
+    expect(adoptiumPlatformOf("x86_64-apple-darwin")).to.deep.equal({ os: "mac", architecture: "x64" });
+    expect(adoptiumPlatformOf("x86_64-linux-gnu")).to.deep.equal({ os: "linux", architecture: "x64" });
+    expect(adoptiumPlatformOf("aarch64-unknown-linux-musl")).to.deep.equal({ os: "alpine-linux", architecture: "aarch64" });
+    expect(adoptiumPlatformOf("x86_64-pc-windows-msvc")).to.deep.equal({ os: "windows", architecture: "x64" });
+    expect(adoptiumPlatformOf("i686-pc-windows-msvc")).to.deep.equal({ os: "windows", architecture: "x86" });
+  });
+
+  it("names the platforms Adoptium publishes beyond x64 and aarch64", () => {
+    expect(adoptiumPlatformOf("powerpc64le-unknown-linux-gnu")).to.deep.equal({ os: "linux", architecture: "ppc64le" });
+    expect(adoptiumPlatformOf("s390x-ibm-linux-gnu")).to.deep.equal({ os: "linux", architecture: "s390x" });
+    expect(adoptiumPlatformOf("riscv64-unknown-linux-gnu")).to.deep.equal({ os: "linux", architecture: "riscv64" });
+    expect(adoptiumPlatformOf("armv7-unknown-linux-gnueabihf")).to.deep.equal({ os: "linux", architecture: "arm" });
+    expect(adoptiumPlatformOf("powerpc64-ibm-aix7.2")).to.deep.equal({ os: "aix", architecture: "ppc64" });
+    expect(adoptiumPlatformOf("sparcv9-sun-solaris2.11")).to.deep.equal({ os: "solaris", architecture: "sparcv9" });
+  });
+
+  it("is undefined where Adoptium has no name for it", () => {
+    expect(adoptiumPlatformOf("aarch64-linux-android")).to.equal(undefined);
+    expect(adoptiumPlatformOf("x86_64-unknown-freebsd")).to.equal(undefined);
+    expect(adoptiumPlatformOf("wasm32-wasip1")).to.equal(undefined);
   });
 });

@@ -51,10 +51,9 @@ import {
   TARGET,
   TargetContext,
   TREE_MOUNT,
-  tripleToNpm,
 } from "@fabr-build/core";
 import { compileAndRunTests, ITestFramework, TestContents, TestRequirements, testFramework, testRequirements } from "./TestPipeline";
-import { NPM_FORMAT } from "./NPMProtocol";
+import { NPM_FORMAT, tripleToNpm } from "./NPMProtocol";
 
 /** What a browser test framework's rule makes of a target, beside its entry in `TEST_FRAMEWORKS`. */
 interface IBrowserFramework {

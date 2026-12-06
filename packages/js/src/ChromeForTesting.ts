@@ -41,10 +41,10 @@ import {
   SymlinkFile,
   TargetContext,
   toJsonObject,
-  tripleToNpm,
   urlJoin,
   VersionNotFoundError,
 } from "@fabr-build/core";
+import { tripleToNpm } from "./NPMProtocol";
 import { BROWSER_FORMAT, BrowserConstraint, BrowserVersion } from "./BrowserVersion";
 
 /** The one package Chrome for Testing holds. */

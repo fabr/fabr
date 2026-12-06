@@ -36,7 +36,6 @@ import {
   markerOf,
   Name,
   IContentPackage,
-  NpmPlatform,
   PackageFormat,
   parseIntegrity,
   parseJson,
@@ -58,6 +57,7 @@ import {
   ITaskReport,
   PublishStatus,
   SILENT_REPORT,
+  splitTargetTriple,
 } from "@fabr-build/core";
 import { otpChallengeOf, OtpProvider } from "./NPMAuth";
 import { declaredDependencies } from "./PackageJson";
@@ -120,6 +120,65 @@ export interface INPMPackageMetadata {
   /** The licence in its older spelling: a list of `{ type, url }`. */
   licenses?: unknown;
   /* Fields fabr does not read are left untyped. */
+}
+
+/** A platform as npm names one: `process.platform` and `process.arch` values, and a libc. */
+export interface NpmPlatform {
+  /** process.platform vocabulary: darwin, linux, win32, android, aix (undefined if unrecognized). */
+  os?: string;
+  /** process.arch vocabulary: x64, arm64, ia32, arm (undefined if unrecognized). */
+  cpu?: string;
+  /** glibc / musl — linux only; undefined elsewhere. */
+  libc?: string;
+}
+
+/** The node arch (`process.arch`) of each canonical triple arch (see core's `canonicalizeTargetTriple`); an arch missing here leaves `cpu` undefined. */
+const ARCH_TO_NODE = new Map([
+  ["x86_64", "x64"],
+  ["i386", "ia32"],
+  ["i486", "ia32"],
+  ["i586", "ia32"],
+  ["i686", "ia32"],
+  ["aarch64", "arm64"],
+  ["arm", "arm"],
+  ["armv6", "arm"],
+  ["armv7", "arm"],
+  ["armv7a", "arm"],
+  ["powerpc", "ppc"],
+  ["powerpc64", "ppc64"],
+  ["powerpc64le", "ppc64"],
+  ["mips", "mips"],
+  ["mipsel", "mipsel"],
+  ["s390", "s390"],
+  ["s390x", "s390x"],
+  ["riscv64", "riscv64"],
+  ["loongarch64", "loong64"],
+]);
+
+/**
+ * Map a platform triple to npm's `os`, `cpu` and `libc` values, the ones a
+ * package's `os`/`cpu`/`libc` fields are matched against. A field nothing
+ * recognizes leaves its value undefined.
+ */
+export function tripleToNpm(triple: string): NpmPlatform {
+  const { arch, vendor, os, environment } = splitTargetTriple(triple);
+  const named = (...prefixes: string[]): boolean => os !== undefined && prefixes.some(prefix => os.startsWith(prefix));
+  let npmOs: string | undefined;
+  if (named("darwin", "macosx", "ios") || vendor === "apple") {
+    npmOs = "darwin";
+  } else if (named("android") || environment?.startsWith("android")) {
+    /* Before linux: an android triple names linux too (`aarch64-linux-android`), and npm calls its os `android`. */
+    npmOs = "android";
+  } else if (named("linux")) {
+    npmOs = "linux";
+  } else if (named("windows") || environment === "msvc") {
+    npmOs = "win32";
+  } else if (named("aix")) {
+    npmOs = "aix";
+  }
+  /* npm states a libc for linux alone (android's bionic is neither of its values). */
+  const libc = npmOs === "linux" ? (environment?.includes("musl") ? "musl" : "glibc") : undefined;
+  return { os: npmOs, cpu: ARCH_TO_NODE.get(arch), libc };
 }
 
 /** The os/cpu/libc gates of a manifest, as written. */

@@ -20,75 +20,114 @@
 import * as os from "node:os";
 
 /**
- * Map a platform triple to npm's `os`, `cpu` and `libc` values, the ones a
- * package's `os`/`cpu`/`libc` fields are matched against. The arch is read off
- * the first field; the OS and libc are recognized in any later field, so a
- * triple with or without a vendor, of two to four fields, is read alike. A
- * field nothing recognizes leaves its value undefined.
+ * A platform triple's fields, named as LLVM names them:
+ * `<arch>-<vendor>-<os>[-<environment>]` (`x86_64-pc-windows-msvc`,
+ * `aarch64-apple-macosx15.0`, `x86_64-unknown-linux-gnu`,
+ * `armv7-unknown-linux-gnueabihf`), each in the one spelling
+ * {@link canonicalizeTargetTriple} gives it. What each means to an
+ * ecosystem is the ecosystem's to say.
  */
-export function tripleToNpm(triple: string): NpmPlatform {
-  const parts = triple.split("-");
-  const cpu = ARCH_TO_NODE[parts[0]];
-  let os: string | undefined;
-  if (parts.some(p => p === "darwin" || p.startsWith("macosx") || p === "apple" || p.startsWith("ios"))) {
-    os = "darwin";
-  } else if (parts.some(p => p.startsWith("android"))) {
-    /* Test android before linux: an android triple names linux too
-     * (`aarch64-linux-android`), and npm calls its os `android`. */
-    os = "android";
-  } else if (parts.includes("linux")) {
-    os = "linux";
-  } else if (parts.some(p => p.startsWith("windows") || p === "win32" || p === "mingw32" || p === "msvc")) {
-    os = "win32";
-  } else if (parts.some(p => p.startsWith("aix"))) {
-    os = "aix";
-  }
-  /* npm states a libc for linux alone (android's bionic is neither of its values). */
-  const libc = os === "linux" ? (parts.some(p => p.includes("musl")) ? "musl" : "glibc") : undefined;
-  return { os, cpu, libc };
+export interface ITargetTriple {
+  readonly arch: string;
+  /** The vendor, `unknown` where the triple names none. */
+  readonly vendor: string;
+  /** The operating system, version and all (`macosx15.0`, `linux`, `windows`, `wasip1`), where the triple names one. */
+  readonly os?: string;
+  /** What follows the OS: the ABI or libc (`gnu`, `musl`, `gnueabihf`, `msvc`, `android`). */
+  readonly environment?: string;
 }
 
-/** The node arch (`process.arch`) of each triple arch field, in GNU/LLVM
- * spellings and node's own. Keep every `process.arch` value in it, mapped to
- * itself where no other spelling is: {@link hostTriple}'s fallback triple
- * begins with one, and an arch missing here leaves `cpu` undefined. */
-const ARCH_TO_NODE: Record<string, string> = {
-  x86_64: "x64",
-  amd64: "x64",
-  x64: "x64",
-  i686: "ia32",
-  i386: "ia32",
-  x86: "ia32",
-  ia32: "ia32",
-  aarch64: "arm64",
-  arm64: "arm64",
-  armv7: "arm",
-  armv7l: "arm",
-  armv7a: "arm",
-  arm: "arm",
-  powerpc64: "ppc64",
-  powerpc64le: "ppc64",
-  ppc64: "ppc64",
-  ppc64le: "ppc64",
-  powerpc: "ppc",
-  ppc: "ppc",
-  mips: "mips",
-  mipsel: "mipsel",
-  s390: "s390",
-  s390x: "s390x",
-  riscv64: "riscv64",
-  loongarch64: "loong64",
-  loong64: "loong64",
-};
+/** The environments a triple's last field may name, as each such field begins (`gnueabihf`, `musl`, `androideabi`). */
+const ENVIRONMENT_FIELDS = ["android", "eabi", "elf", "gnu", "macabi", "msvc", "musl", "simulator", "uclibc"];
 
-/** A platform as npm names one: `process.platform` and `process.arch` values, and a libc. */
-export interface NpmPlatform {
-  /** process.platform vocabulary: darwin, linux, win32, android, aix (undefined if unrecognized). */
-  os?: string;
-  /** process.arch vocabulary: x64, arm64, ia32, arm (undefined if unrecognized). */
-  cpu?: string;
-  /** glibc / musl — linux only; undefined elsewhere. */
-  libc?: string;
+/** The canonical spelling of each alternate spelling of an arch field: GNU's, LLVM's and node's (`process.arch`) alike. */
+const ARCH_SPELLINGS = new Map([
+  ["amd64", "x86_64"],
+  ["x64", "x86_64"],
+  ["arm64", "aarch64"],
+  ["ia32", "i686"],
+  ["x86", "i686"],
+  ["armv7l", "armv7"],
+  ["ppc", "powerpc"],
+  ["ppc64", "powerpc64"],
+  ["ppc64le", "powerpc64le"],
+  ["mipsle", "mipsel"],
+  ["loong64", "loongarch64"],
+]);
+
+/**
+ * Split a triple's fields as written, in their conventional order: two are
+ * `<arch>-<os>`; three are `<arch>-<os>-<environment>` where the last names an
+ * environment, else `<arch>-<vendor>-<os>`; four or more are
+ * `<arch>-<vendor>-<os>-<environment>`.
+ */
+function fieldsOf(triple: string): { arch: string; vendor?: string; os?: string; environment?: string } {
+  const [arch, ...rest] = triple.split("-");
+  if (rest.length <= 1) {
+    return { arch, os: rest[0] };
+  }
+  if (rest.length === 2) {
+    const [second, third] = rest;
+    return ENVIRONMENT_FIELDS.some(environment => third.startsWith(environment))
+      ? { arch, os: second, environment: third }
+      : { arch, vendor: second, os: third };
+  }
+  const [vendor, os, ...environment] = rest;
+  return { arch, vendor, os, environment: environment.join("-") };
+}
+
+/**
+ * Split a platform triple into its fields, each in its canonical spelling
+ * (see {@link canonicalizeTargetTriple}), read in their conventional order
+ * (see {@link fieldsOf}), so a triple with or without a vendor splits alike
+ * (`x86_64-linux-gnu`, `x86_64-unknown-linux-gnu`). An OS field keeps its
+ * version (`macosx15.0`).
+ */
+export function splitTargetTriple(triple: string): ITargetTriple {
+  const written = fieldsOf(triple);
+  const arch = ARCH_SPELLINGS.get(written.arch) ?? written.arch;
+  const vendor = written.vendor ?? "unknown";
+  const { os, environment } = written;
+  if (os === "win32") {
+    return { arch, vendor, os: "windows", ...(environment === undefined ? {} : { environment }) };
+  }
+  if (os === "mingw32") {
+    return { arch, vendor, os: "windows", environment: environment ?? "gnu" };
+  }
+  return {
+    arch,
+    vendor,
+    ...(os === undefined ? {} : { os: canonicalOsOf(os) }),
+    ...(environment === undefined ? {} : { environment }),
+  };
+}
+
+/**
+ * @return the canonical spelling of an OS field: a macOS one is `macosx` with
+ * the macOS version, where `darwin` states the kernel's (`darwin24.6.0` is
+ * `macosx15.0`) and `macos` the same as `macosx`; any other is as written.
+ */
+function canonicalOsOf(os: string): string {
+  if (os.startsWith("darwin")) {
+    const kernel = os.substring("darwin".length);
+    return kernel === "" ? "macosx" : `macosx${darwinToMacOS(kernel)}`;
+  }
+  return os.startsWith("macos") && !os.startsWith("macosx") ? `macosx${os.substring("macos".length)}` : os;
+}
+
+/**
+ * Write a platform triple in its canonical form, LLVM's normal form: every
+ * field present (a vendor of `unknown` where none is written), the arch and
+ * OS each in one spelling (`x64` and `amd64` as `x86_64`, `arm64` as
+ * `aarch64`, `win32` as `windows`, `mingw32` as `windows-gnu`, `darwin` and
+ * `macos` as `macosx`, with the macOS version where `darwin` states the
+ * kernel's): `arm64-apple-macosx15.0` is `aarch64-apple-macosx15.0`,
+ * `x86_64-apple-darwin24.6.0` is `x86_64-apple-macosx15.0`,
+ * `x86_64-linux-gnu` is `x86_64-unknown-linux-gnu`.
+ */
+export function canonicalizeTargetTriple(triple: string): string {
+  const { arch, vendor, os, environment } = splitTargetTriple(triple);
+  return [arch, vendor, ...(os === undefined ? [] : [os]), ...(environment === undefined ? [] : [environment])].join("-");
 }
 
 /**

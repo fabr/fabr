@@ -43,11 +43,11 @@ import {
   shownUrl,
   TargetContext,
   toJsonObject,
-  tripleToNpm,
   urlJoin,
   urlRoot,
   VersionNotFoundError,
 } from "@fabr-build/core";
+import { tripleToNpm } from "./NPMProtocol";
 
 /** The one package a node distribution holds. */
 const NODE_PACKAGE = "node";

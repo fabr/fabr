@@ -18,67 +18,81 @@
  */
 
 import { expect } from "chai";
-import { hostTriple, tripleToNpm } from "./Platform";
+import { canonicalizeTargetTriple, hostTriple, splitTargetTriple } from "./Platform";
 
-describe("tripleToNpm", () => {
-  it("projects a macOS triple (deployment-version form) to darwin/arm64", () => {
-    expect(tripleToNpm("arm64-apple-macosx15.0")).to.deep.equal({ os: "darwin", cpu: "arm64", libc: undefined });
+describe("splitTargetTriple", () => {
+  it("reads an arch, a vendor, an OS with its version, and an environment", () => {
+    expect(splitTargetTriple("x86_64-pc-windows-msvc")).to.deep.equal({
+      arch: "x86_64",
+      vendor: "pc",
+      os: "windows",
+      environment: "msvc",
+    });
+    expect(splitTargetTriple("aarch64-apple-macosx15.0")).to.deep.equal({ arch: "aarch64", vendor: "apple", os: "macosx15.0" });
+    expect(splitTargetTriple("armv7-unknown-linux-gnueabihf")).to.deep.equal({
+      arch: "armv7",
+      vendor: "unknown",
+      os: "linux",
+      environment: "gnueabihf",
+    });
+    expect(splitTargetTriple("wasm32-wasip1")).to.deep.equal({ arch: "wasm32", vendor: "unknown", os: "wasip1" });
   });
 
-  it("projects an intel macOS triple", () => {
-    expect(tripleToNpm("x86_64-apple-darwin")).to.deep.equal({ os: "darwin", cpu: "x64", libc: undefined });
-  });
-
-  it("reads libc off a linux triple's abi field", () => {
-    expect(tripleToNpm("x86_64-linux-gnu")).to.deep.equal({ os: "linux", cpu: "x64", libc: "glibc" });
-    expect(tripleToNpm("x86_64-linux-musl")).to.deep.equal({ os: "linux", cpu: "x64", libc: "musl" });
-    expect(tripleToNpm("aarch64-unknown-linux-musl")).to.deep.equal({ os: "linux", cpu: "arm64", libc: "musl" });
-  });
-
-  it("defaults an unmarked linux abi to glibc", () => {
-    expect(tripleToNpm("aarch64-linux")).to.deep.equal({ os: "linux", cpu: "arm64", libc: "glibc" });
-  });
-
-  it("projects a windows triple (no libc)", () => {
-    expect(tripleToNpm("x86_64-pc-windows-msvc")).to.deep.equal({ os: "win32", cpu: "x64", libc: undefined });
-  });
-
-  it("projects an AIX triple, and node's own `<arch>-aix` form", () => {
-    expect(tripleToNpm("powerpc64-ibm-aix7.2")).to.deep.equal({ os: "aix", cpu: "ppc64", libc: undefined });
-    expect(tripleToNpm("ppc64-aix")).to.deep.equal({ os: "aix", cpu: "ppc64", libc: undefined });
-  });
-
-  it("is lenient about vendor presence (3- vs 4-part)", () => {
-    expect(tripleToNpm("x86_64-linux-gnu")).to.deep.equal(tripleToNpm("x86_64-unknown-linux-gnu"));
-  });
-
-  it("leaves an unrecognized arch/os undefined rather than guessing", () => {
-    expect(tripleToNpm("sparc-sun-solaris")).to.deep.equal({ os: undefined, cpu: undefined, libc: undefined });
-  });
-
-  it("gates android on os:android, not the linux the triple also names", () => {
-    /* npm's `os` vocabulary has android as its own value; bionic isn't glibc/musl. */
-    expect(tripleToNpm("aarch64-linux-android")).to.deep.equal({ os: "android", cpu: "arm64", libc: undefined });
-    expect(tripleToNpm("armv7a-unknown-linux-androideabi")).to.deep.equal({
-      os: "android",
-      cpu: "arm",
-      libc: undefined,
+  it("splits a triple with or without a vendor alike", () => {
+    expect(splitTargetTriple("x86_64-linux-gnu")).to.deep.equal(splitTargetTriple("x86_64-unknown-linux-gnu"));
+    expect(splitTargetTriple("aarch64-linux-android")).to.deep.equal({
+      arch: "aarch64",
+      vendor: "unknown",
+      os: "linux",
+      environment: "android",
     });
   });
 
-  it("maps the less-common arch fields to node's cpu vocabulary", () => {
-    expect(tripleToNpm("powerpc64le-unknown-linux-gnu").cpu).to.equal("ppc64");
-    expect(tripleToNpm("s390x-ibm-linux-gnu").cpu).to.equal("s390x");
-    expect(tripleToNpm("riscv64-unknown-linux-gnu").cpu).to.equal("riscv64");
-    expect(tripleToNpm("loongarch64-unknown-linux-gnu").cpu).to.equal("loong64");
+  it("reads three fields as a vendor and an OS, unless the last names an environment", () => {
+    expect(splitTargetTriple("x86_64-apple-darwin")).to.deep.equal({ arch: "x86_64", vendor: "apple", os: "macosx" });
+    expect(splitTargetTriple("x86_64-w64-mingw32")).to.deep.equal({
+      arch: "x86_64",
+      vendor: "w64",
+      os: "windows",
+      environment: "gnu",
+    });
+    expect(splitTargetTriple("arm-none-eabi")).to.deep.equal({ arch: "arm", vendor: "unknown", os: "none", environment: "eabi" });
+    expect(splitTargetTriple("powerpc64-ibm-aix7.2")).to.deep.equal({ arch: "powerpc64", vendor: "ibm", os: "aix7.2" });
   });
 
-  it("reads node's own arch spelling, as the fallback triple emits it", () => {
-    /* hostTriple falls back to `<process.arch>-<process.platform>` on a platform
-     * it has no triple for, so those spellings must map or the cpu gate is lost. */
-    expect(tripleToNpm("x64-freebsd").cpu).to.equal("x64");
-    expect(tripleToNpm("ia32-openbsd").cpu).to.equal("ia32");
-    expect(tripleToNpm("s390-zos").cpu).to.equal("s390");
+  it("reads four fields positionally, whatever they name", () => {
+    expect(splitTargetTriple("sparc-sun-plan10-abi")).to.deep.equal({
+      arch: "sparc",
+      vendor: "sun",
+      os: "plan10",
+      environment: "abi",
+    });
+  });
+});
+
+describe("canonicalizeTargetTriple", () => {
+  it("writes every field, in one spelling for each arch and OS", () => {
+    expect(canonicalizeTargetTriple("arm64-apple-macosx15.0")).to.equal("aarch64-apple-macosx15.0");
+    expect(canonicalizeTargetTriple("amd64-linux-gnu")).to.equal("x86_64-unknown-linux-gnu");
+    expect(canonicalizeTargetTriple("x86_64-w64-mingw32")).to.equal("x86_64-w64-windows-gnu");
+    expect(canonicalizeTargetTriple("x86_64-apple-macos14")).to.equal("x86_64-apple-macosx14");
+    expect(canonicalizeTargetTriple("x86_64-apple-darwin24.6.0")).to.equal("x86_64-apple-macosx15.0");
+    expect(canonicalizeTargetTriple("x86_64-apple-darwin19.6.0")).to.equal("x86_64-apple-macosx10.15");
+    expect(canonicalizeTargetTriple("aarch64-apple-darwin")).to.equal("aarch64-apple-macosx");
+    expect(canonicalizeTargetTriple("ppc64le-linux")).to.equal("powerpc64le-unknown-linux");
+  });
+
+  it("reads node's own arch and platform spellings, as hostTriple's fallback writes them", () => {
+    expect(canonicalizeTargetTriple("x64-freebsd")).to.equal("x86_64-unknown-freebsd");
+    expect(canonicalizeTargetTriple("ia32-openbsd")).to.equal("i686-unknown-openbsd");
+    expect(canonicalizeTargetTriple("x64-win32")).to.equal("x86_64-unknown-windows");
+  });
+
+  it("leaves a canonical triple as it is", () => {
+    for (const triple of ["x86_64-pc-windows-msvc", "aarch64-unknown-linux-musl", hostTriple()]) {
+      expect(canonicalizeTargetTriple(triple)).to.equal(canonicalizeTargetTriple(canonicalizeTargetTriple(triple)));
+    }
+    expect(canonicalizeTargetTriple("x86_64-pc-windows-msvc")).to.equal("x86_64-pc-windows-msvc");
   });
 });
 
@@ -90,19 +104,6 @@ describe("hostTriple", () => {
     ]).get(process.arch);
     if (cpu !== undefined) {
       expect(hostTriple().split("-")[0]).to.equal(cpu);
-    }
-  });
-
-  it("produces a triple that projects back to the running platform", () => {
-    const triple = hostTriple();
-    const npm = tripleToNpm(triple);
-    expect(npm.os).to.equal(process.platform);
-    expect(npm.cpu).to.equal(process.arch);
-    /* libc is meaningful only on linux; elsewhere the abi carries no libc. */
-    if (process.platform === "linux") {
-      expect(npm.libc).to.be.oneOf(["glibc", "musl"]);
-    } else {
-      expect(npm.libc).to.equal(undefined);
     }
   });
 });
