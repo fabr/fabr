@@ -1,13 +1,14 @@
 ---
 title: The fabr socket
-description: The channel from a build step's processes back to the fabr that started them, and the process slots they take through it — how a client connects, identifies itself, asks for slots and gives them back, and how it compares with GNU make's jobserver.
+description: The channel from a build step's processes back to the fabr that started them, the process slots they take through it, and fabr's cache they may keep entries in — how a client connects, identifies itself, asks for slots and gives them back, and how it compares with GNU make's jobserver.
 ---
 
 Every process fabr starts as a build step (a compiler, a test runner, a `generate` command) can talk
 back to the fabr that started it, through the **fabr socket**: a local socket, named in the
 process's environment as `FABR_SOCKET`, that speaks JSON-RPC 2.0 framed as the Language Server
-Protocol frames it. Today it serves one thing, **process slots**: a way for a process to ask for
-more of fabr's limit on how many processes run at once.
+Protocol frames it. It serves **process slots**: a way for a process to ask for more of fabr's
+limit on how many processes run at once. Through it a process can also use
+[fabr's cache](#the-cache), so a tool can keep what it computes in fabr's store.
 
 You need this page only if you write a tool that fabr runs and that starts worker
 processes of its own. Fabr's runner for Playwright uses it already: each Playwright worker takes two slots while it
@@ -28,13 +29,13 @@ Process slots do the same job as GNU make's
 and release made explicit, as in the extended protocol proposed for opam
 ([Spec for GNU make jobserver support](https://github.com/ocaml/opam/wiki/Spec-for-GNU-make-jobserver-support)):
 
-|                                   | GNU make's jobserver                             | The fabr socket                                                        |
-| --------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------- |
+|                                   | GNU make's jobserver                             | The fabr socket                                                                |
+| --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------ |
 | How a client finds it             | `MAKEFLAGS=--jobserver-auth=…`: a pipe or a FIFO | `FABR_SOCKET=<path>#<token>`: a Unix-domain socket, or a named pipe on Windows |
-| Take a slot                       | Read a token byte from the pipe                  | Send a `slots/acquire` request, answered when the slot is granted      |
-| Give it back                      | Write the token byte back                        | Send `slots/release`, or close the connection                          |
-| A client that dies holding a slot | Its token is lost for the rest of the run        | Its connection closes, which gives its slots back                      |
-| The slot a job already has        | Each job has one implicit token                  | The process fabr started owns one slot; the first request is lent it   |
+| Take a slot                       | Read a token byte from the pipe                  | Send a `slots/acquire` request, answered when the slot is granted              |
+| Give it back                      | Write the token byte back                        | Send `slots/release`, or close the connection                                  |
+| A client that dies holding a slot | Its token is lost for the rest of the run        | Its connection closes, which gives its slots back                              |
+| The slot a job already has        | Each job has one implicit token                  | The process fabr started owns one slot; the first request is lent it           |
 
 Every slot is granted on a connection, so whatever ends the client, including a crash or a kill,
 also gives back its slots.
@@ -99,8 +100,9 @@ The first request on a connection is `fabr/initialize`, giving the token:
 ```
 
 `protocol` is the version of this protocol the fabr speaks, `1` as this page describes it, and
-`capabilities` lists the method families it serves: `slots`, today. Fabr ignores params it doesn't
-know, so a client may send more, such as its own name.
+`capabilities` lists the method families it serves the process: `slots` always, and `cache` where
+fabr serves [its cache](#the-cache). Fabr ignores params it doesn't know,
+so a client may send more, such as its own name.
 
 A token fabr didn't give out, or one whose build step has finished, is refused with error `-32602`
 (`unknown token`), and the connection stays uninitialized: any other request is refused with
@@ -108,11 +110,13 @@ error `-32002` until a `fabr/initialize` succeeds.
 
 ## Methods
 
-| Method            | Kind         | Params           | Meaning                                                                                  |
-| ----------------- | ------------ | ---------------- | ---------------------------------------------------------------------------------------- |
-| `slots/acquire`   | request      | `{"count": <n>}`, optional | Ask for `count` slots (1 by default), granted together. Answered with an empty result, `{}`, when they are granted. |
-| `slots/release`   | notification | `{"id": <id>}`   | End the `slots/acquire` request the client sent with that `id`: give back its slots where it was granted, or withdraw it where it is still waiting, which answers it with error `-32800`. |
-| `$/cancelRequest` | notification | `{"id": <id>}`   | Cancel a request still waiting. See [Cancelling a request](#cancelling-a-request). |
+| Method            | Kind         | Params                                                                | Meaning                                                                                                                                                                                   |
+| ----------------- | ------------ | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `slots/acquire`   | request      | `{"count": <n>}`, optional                                            | Ask for `count` slots (1 by default), granted together. Answered with an empty result, `{}`, when they are granted.                                                                       |
+| `slots/release`   | notification | `{"id": <id>}`                                                        | End the `slots/acquire` request the client sent with that `id`: give back its slots where it was granted, or withdraw it where it is still waiting, which answers it with error `-32800`. |
+| `$/cancelRequest` | notification | `{"id": <id>}`                                                        | Cancel a request still waiting. See [Cancelling a request](#cancelling-a-request).                                                                                                        |
+| `cache/get`       | request      | `{"namespace": <text>, "key": <text>}`                                | Look up a file in [fabr's cache](#the-cache). Answered with `{"hash", "size", "path"}`, or `null` where none is held.                                                                     |
+| `cache/put`       | request      | `{"namespace": <text>, "key": <text>, "file": <path>, "hash": <hex>}` | Store `file` in [fabr's cache](#the-cache) under the key. Answered as `cache/get` is, for the stored file.                                                                                |
 
 `count` is the number of slots the work about to start needs, a whole number of 1 or more, such as
 2 for a worker that drives a browser, which is more than one process's work. A count above one
@@ -179,17 +183,45 @@ it can go on; fabr's lending of the process's own slot depends on it.
 
 ### Errors
 
-| Code     | Meaning                                                                                                   |
-| -------- | --------------------------------------------------------------------------------------------------------- |
-| `-32700` | The body isn't JSON. Answered with a `null` `id`.                                                         |
-| `-32600` | Not a request fabr can serve: a batch or other non-message (with a `null` `id`), an `id` still in use, or a second `fabr/initialize`. |
-| `-32601` | A method fabr doesn't serve.                                                                              |
-| `-32602` | Params fabr can't take: an unknown token, or a `count` that isn't a whole number of 1 or more.           |
-| `-32002` | A request before a successful `fabr/initialize`.                                                          |
-| `-32800` | The `slots/acquire` was withdrawn before it was granted, by `$/cancelRequest` or `slots/release`.         |
+| Code     | Meaning                                                                                                                                                                                                                                                                  |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `-32700` | The body isn't JSON. Answered with a `null` `id`.                                                                                                                                                                                                                        |
+| `-32600` | Not a request fabr can serve: a batch or other non-message (with a `null` `id`), an `id` still in use, a second `fabr/initialize`, or a cache request where fabr serves no cache.                                                                                        |
+| `-32601` | A method fabr doesn't serve.                                                                                                                                                                                                                                             |
+| `-32602` | Params fabr can't take: an unknown token, a `count` that isn't a whole number of 1 or more, a cache `namespace` or `key` that isn't one line of text, a `cache/put` without a `file` and a SHA-256 `hash`, or whose `file` isn't one in the process's working directory. |
+| `-32603` | A request fabr could not carry out: a `cache/put` whose file's content isn't its `hash`, which stores nothing, or a failure of fabr's store.                                                                                                                             |
+| `-32002` | A request before a successful `fabr/initialize`.                                                                                                                                                                                                                         |
+| `-32800` | The `slots/acquire` was withdrawn before it was granted, by `$/cancelRequest` or `slots/release`.                                                                                                                                                                        |
 
 Codes `-32700` to `-32600` are JSON-RPC's own, and `-32002` and `-32800` are LSP's
 (`ServerNotInitialized`, `RequestCancelled`).
+
+## The cache
+
+Every build-step process can use fabr's own cache, so that a tool can keep what it computes
+(compiled objects, test results) in fabr's store, beside fabr's own entries, rather than in a
+directory of its own. The Go plugin's build step does, its `go` keeping its build cache there.
+Where fabr serves no cache, `fabr/initialize` lists no `cache` capability and a cache request is
+refused with error `-32600`.
+
+An entry is one file, held under a **namespace** and a **key** the client chooses, each one line
+of text. The namespace keeps one tool's entries apart from another's (the Go plugin uses `go`), and
+the key names the entry within it.
+
+- **`cache/get`** answers with the file held under the key: its content's SHA-256 in hex
+  (`hash`), its `size` in bytes, and its `path` in fabr's store, which the client reads but must
+  not change. It answers `null` where nothing is held.
+- **`cache/put`** stores `file`, a file the client wrote in its process's working directory or
+  below it (a relative path is taken from the working directory), whose content's SHA-256 in hex
+  is `hash`. Fabr moves the file into its store, so it is gone afterwards, and answers as
+  `cache/get` would. A file outside the working directory is refused with error `-32602`, and
+  one whose content isn't `hash` with error `-32603`, storing nothing. A put under a key that holds a different file replaces
+  it.
+
+The cache is for what a key determines entirely: **the key must name everything the content depends
+on**, such as a hash of the inputs, as Go's action ids do. Fabr's builds are the same with the cache
+deleted, and an entry is kept, shared with every later build, and trimmed when unused for 30 days,
+as fabr's own are, so an entry that isn't a function of its key would serve stale content.
 
 ## Example client
 
@@ -225,7 +257,8 @@ function takeSlot() {
         if (end < 0 || buffered.length < end + 4 + length) return;
         const message = JSON.parse(buffered.subarray(end + 4, end + 4 + length));
         buffered = buffered.subarray(end + 4 + length);
-        if (message.error) socket.destroy(); // refused: run without a slot
+        if (message.error)
+          socket.destroy(); // refused: run without a slot
         else if (message.id === 1) resolve(socket); // the slot is granted
       }
     });

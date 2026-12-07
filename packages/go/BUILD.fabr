@@ -1,0 +1,14 @@
+# The Go plugin. Fabr does not need it to build itself, so only fabr builds it.
+
+# The plugin, built in the project: its code and GO.fabr.
+fabr_plugin @fabr-build/go {
+  srcs = src:**/*.ts ../../README.md -> README.md ../../COPYING -> LICENSE;
+  # The modules GO.fabr's rule and repository declarations name.
+  exports = src:rules/!(*.test).ts src:GoToolchain.ts src:GoRepository.ts;
+  tests = src:**/*.test.ts;
+  deps = @pkg:@types/node;
+  provided_deps = @fabr-build/core;
+  test_deps = chai jest_types;
+  metadata = { FABR_METADATA; description = Fabr Go support plugin }
+  libs = ./lib/GO.fabr;
+}

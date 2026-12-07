@@ -64,7 +64,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { IContentPackage, PackageFormat } from "../resolver/PackageFormat";
-import { publishesNothingFor, requestedConstraint, vendPackageRef, getTargetRef } from "../resolver/PackageResolver";
+import { publishesNothingFor, requestedConstraint, vendPackageRef } from "../resolver/PackageResolver";
 import { RepositoryReader } from "../core/RepositoryReader";
 import { Resolved } from "../core/PackageFileSet";
 import { SourceRef } from "../core/Namespace";
@@ -295,18 +295,13 @@ describe("CatalogRepository (through the model)", () => {
       return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
     }
 
-    public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
-      const vended = vendPackageRef(this, CAT_FORMAT, name);
-      return this.operation === "run"
-        ? getTargetRef(vended, identity =>
-            this.context!.getTargetRef(`@backing:${identity}`, () => Computable.resolve(this.getTarget(identity)))
-          )
-        : vended;
+    public lookup(name: Name): ResolvableRef | IncompleteRef {
+      return vendPackageRef(this, CAT_FORMAT, name);
     }
 
-    /** Get the target a version is: a `test_formatted` of no properties. */
-    public getTarget(name: string): SyntheticTarget {
-      return { type: "test_formatted", name: `@backing:${name}`, properties: {} };
+    /** Get the target a version is under `run`: a `test_formatted` of no properties. */
+    public getTarget(name: string): SyntheticTarget | undefined {
+      return this.operation === "run" ? { type: "test_formatted", name: `@backing:${name}`, properties: {} } : undefined;
     }
 
     public getPublishRef(name: Name): never {
@@ -322,7 +317,8 @@ describe("CatalogRepository (through the model)", () => {
     public readonly operation: string = "build";
 
     /** Resolve a version under `doc` to its page; under `sources`, refuse one
-     * in {@link withoutSources}; under any other operation, to itself. */
+     * in {@link withoutSources}; under `run`, to its target; under any other
+     * operation, to itself. */
     public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
       const { operation } = this;
       const { packageName: pkg, version } = selection;
@@ -336,7 +332,7 @@ describe("CatalogRepository (through the model)", () => {
         };
         return Computable.resolve(new ResolvedNode({ key: `doc ${selection.content.key}`, plain: true, files: page }, pkg, version));
       }
-      return Computable.resolve(selection);
+      return this.context === undefined ? Computable.resolve(selection) : this.context.resolveVersionTarget(this, selection);
     }
 
     public getRequirements(pkg: string, version: SemverVersion): Computable<Requirement[]> {
@@ -1942,22 +1938,16 @@ describe("CatalogRepository (through the model)", () => {
       ]);
     });
 
-    it("names a member and a version under run as the configuration names them", async () => {
+    it("names a member under run as the target it is in the configuration, and a version as the version", async () => {
       const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo; }\n");
       const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "run" }), execution) as InternalBuildContext;
-      const refs = await Computable.forAll(
+      const [member, version] = await Computable.forAll(
         [config.lookupFileValue(parseName("@cat:foo"), undefined), config.lookupFileValue(parseName("@backing:foo:1.0.0"), undefined)],
         (member, version) => [...member, ...version]
       );
-      expect(refs.map(ref => ref.toString())).to.deep.equal(["@cat:foo", "@backing:foo:1.0.0"]);
-    });
-
-    it("keeps a rename and a marker written on a version under run", async () => {
-      const model = build("package_repo @backing { }\n");
-      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "run" }), execution) as InternalBuildContext;
-      const [ref] = await config.lookupFileValue(parseName("@backing:foo:1.0.0! -> bar"), undefined);
-      expect(ref).to.be.instanceOf(TargetRef);
-      expect([ref.toString(), (ref as TargetRef).override]).to.deep.equal(["@backing:foo:1.0.0 -> bar", "force"]);
+      expect(member).to.be.instanceOf(TargetRef);
+      expect(member.toString()).to.equal("@cat:foo");
+      expect(version).to.be.instanceOf(ResolvableRef);
     });
 
     it("refuses as a runnable a member whose type has no rule under run", async () => {

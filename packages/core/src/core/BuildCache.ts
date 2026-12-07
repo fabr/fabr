@@ -81,17 +81,33 @@ import {
 } from "./Manifest";
 import { PackageFileSet } from "./PackageFileSet";
 import { mapComputable, mapObject } from "../support/Functional";
-import { registerTempTree, removeTempTree, writeFileSet } from "./Staging";
+import { getResultFileSet, registerTempTree, removeTempTree, writeFileSet } from "./Staging";
 import { refuseSecrets } from "./SecretFile";
 import { HostLink, SymlinkFile } from "./SymlinkFile";
 import { computableFind } from "./WorkList";
 import { admitted, IOutputHandle, ITaskReport, type TaskTracker } from "../support/Execute";
 import { Semaphore } from "../support/Semaphore";
+import type { FabrSocket, ICachedFile, ISocketCache } from "../support/FabrSocket";
 import { Diagnostic, Log } from "../support/Log";
 import type { Credential } from "./Credential";
 import { SNIFF_LENGTH, sniffMime } from "../support/Mime";
 import { parseJson, toJsonObject } from "../support/Json";
 import { WeakValueMap } from "../support/WeakValueMap";
+
+/** The name of the one file an entry of the socket cache holds (see {@link BuildCache.socketCache}). */
+const SOCKET_ENTRY = "entry";
+
+/** @return the memo key of the socket cache's entry under `namespace` and `key`. */
+function socketKey(namespace: string, key: string): string {
+  return `memo:socket:${namespace} ${key}`;
+}
+
+/** @return the file `files`, a socket cache entry, holds, as the socket answers with it, or undefined where there is none. */
+function socketEntry(files: FileSet | undefined): ICachedFile | undefined {
+  const file = files?.getFile(SOCKET_ENTRY);
+  const stored = file?.getAbsPath();
+  return file === undefined || stored === undefined ? undefined : { hash: file.hash, size: fs.statSync(stored).size, path: stored };
+}
 
 /** A download request, made only where the cache holds no answer. */
 export interface IFetchRequest {
@@ -237,6 +253,9 @@ export interface ICreateOptions {
    * (a resolution memo, a test) may omit it and gets a funnel that admits
    * everything. */
   processLimit?: Semaphore;
+  /** The run's fabr socket, given to the step on its {@link ActionContext};
+   * absent, the step's processes are registered with none. */
+  socket?: FabrSocket;
   /**
    * The action's discoverable inputs, present when the demanded key is an
    * anchor (a key without them): the step reports which of them it read, and
@@ -655,6 +674,64 @@ export class BuildCache {
   }
 
   /**
+   * The cache the run's fabr socket serves its build-step processes (`FabrSocket`):
+   * each entry a memo, `memo:socket:<namespace> <key>`, holding one file,
+   * answered with the file's place in the store, read-only. A put takes the
+   * file it stores, and rejects, storing nothing, where its content is not
+   * the hash it states.
+   */
+  public readonly socketCache: ISocketCache = {
+    get: (namespace, key) => this.getStored(socketKey(namespace, key)).then(socketEntry),
+    put: (namespace, key, file, hash) => {
+      const cacheKey = socketKey(namespace, key);
+      /* A put replaces what is held under the key where its content differs. */
+      return this.getStored(cacheKey)
+        .then(held =>
+          held?.getFile(SOCKET_ENTRY)?.hash === hash
+            ? Computable.resolve(held)
+            : this.getOrCreate(
+                cacheKey,
+                stored => {
+                  fs.renameSync(file, path.join(stored.workDir, SOCKET_ENTRY));
+                  return getResultFileSet(stored.workDir, SOCKET_ENTRY).then(result => {
+                    if (result.getFile(SOCKET_ENTRY)?.hash !== hash) {
+                      throw new FabrError(`${file}'s content is not ${hash}`);
+                    }
+                    return { result };
+                  });
+                },
+                { force: held !== undefined }
+              )
+        )
+        .then(stored => {
+          fs.rmSync(file, { force: true });
+          return socketEntry(stored)!;
+        });
+    },
+  };
+
+  /**
+   * Get the entry stored under the key text `cacheKey`, or undefined where
+   * none is, making none. For a reader handing an entry's blobs to a tool by
+   * path: an entry whose blobs the pool no longer holds is removed
+   * ({@link removeDamagedManifest}) and reads as absent, so it is made again.
+   */
+  public getStored(cacheKey: string): Computable<FileSet | undefined> {
+    const key = hashString(cacheKey);
+    return this.cacheGet(key).then(entry => {
+      if (entry === undefined || !isFresh(entry, this.now())) {
+        return undefined;
+      }
+      if ([...entry.files].some(([, file]) => file instanceof BuildFile && !fs.existsSync(file.getAbsPath()))) {
+        this.removeDamagedManifest(this.manifestPath(key));
+        return undefined;
+      }
+      this.noteEntryServed(key);
+      return entry.files;
+    });
+  }
+
+  /**
    * Get the entry for `action`, as {@link getOrCreate} does, with the key text,
    * discoverable inputs, change tracking and source-path inputs all read off the
    * action (`options.discoverable` is ignored). The outcome says whether this
@@ -693,7 +770,8 @@ export class BuildCache {
           options?.force ?? false,
           action?.inputs,
           discoverable,
-          action?.sourcePathInputs
+          action?.sourcePathInputs,
+          options?.socket
         )
       );
     /* The entry's class, the key text's namespace, stamped into the manifest
@@ -2544,6 +2622,8 @@ export class ActionContext {
    * @param discoverable the action's discoverable inputs.
    * @param sourcePathInputs the inputs whose source paths the comparison
    *   counts (see {@link BuildAction.sourcePathInputs}).
+   * @param socket the run's fabr socket, which the step's processes are
+   *   registered with; absent, none.
    */
   constructor(
     private readonly cache: BuildCache,
@@ -2553,7 +2633,8 @@ export class ActionContext {
     private readonly force = false,
     private readonly inputs?: ActionFileInputs,
     private readonly discoverable?: ActionFileInputs,
-    private readonly sourcePathInputs: ReadonlyArray<string> = []
+    private readonly sourcePathInputs: ReadonlyArray<string> = [],
+    public readonly socket?: FabrSocket
   ) {}
 
   /** Open a streaming write into the blob pool (see

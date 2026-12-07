@@ -71,6 +71,7 @@ export default defineConfig({
         { label: "Introduction", link: "/introduction/" },
         { label: "Quick start (JS/TS)", link: "/quickstart-js/" },
         { label: "Quick start (Java)", link: "/quickstart-java/" },
+        { label: "Quick start (Go)", link: "/quickstart-go/" },
         {
           label: "Guides",
           items: [
@@ -125,6 +126,15 @@ export default defineConfig({
             { label: "Packaging", link: "/reference/java/packaging/" },
             { label: "Publishing", link: "/reference/java/publishing/" },
             ...generated("Java reference"),
+          ],
+        },
+        {
+          label: "Go reference",
+          items: [
+            { label: "Dependencies", link: "/reference/go/dependencies/" },
+            { label: "Building and running", link: "/reference/go/building/" },
+            { label: "Testing", link: "/reference/go/testing/" },
+            ...generated("Go reference"),
           ],
         },
         {

@@ -18,9 +18,13 @@
  */
 
 import { expect } from "chai";
+import { createHash } from "crypto";
+import * as fs from "fs";
 import * as net from "net";
+import * as os from "os";
+import * as path from "path";
 import { Computable } from "../core/Computable";
-import { FABR_SOCKET_VARIABLE, IRegisteredProcess, registerProcess } from "./FabrSocket";
+import { FABR_SOCKET_VARIABLE, FabrSocket, IRegisteredProcess, ISocketCache } from "./FabrSocket";
 import { Semaphore } from "./Semaphore";
 
 /** A client of the fabr socket: the responses it has had, by request id, and how to send requests and notifications. */
@@ -86,9 +90,11 @@ function toPromise<T>(computable: Computable<T>): Promise<T> {
 /** @return true if request `id` has been granted its slot, otherwise false. */
 const granted = (client: IClient, id: number): boolean => client.responses.get(id)?.result !== undefined;
 
-describe("registerProcess", () => {
+describe("FabrSocket.register", () => {
   it("names the socket and the process's token, and the handshake answers with the server's capabilities", async () => {
-    const registered = await toPromise(registerProcess((work, count, signal) => new Semaphore(1).run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => new Semaphore(1).run(work, count, signal), process.cwd())
+    );
     try {
       expect(registered.env[FABR_SOCKET_VARIABLE]).to.match(/#[0-9a-f]{32}$/);
       const client = connect(registered);
@@ -107,7 +113,9 @@ describe("registerProcess", () => {
     const limit = new Semaphore(2);
     let endProcess = (): void => undefined;
     void limit.run(() => Computable.from<void>(resolve => (endProcess = () => resolve())));
-    const registered = await toPromise(registerProcess((work, count, signal) => limit.run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
+    );
     try {
       const [first, second, third] = [connect(registered), connect(registered), connect(registered)];
       await settle();
@@ -145,7 +153,9 @@ describe("registerProcess", () => {
 
   it("withdraws a cancelled or released waiting request, and refuses a request before the handshake, an unknown method and an unknown token", async () => {
     const limit = new Semaphore(1);
-    const registered = await toPromise(registerProcess((work, count, signal) => limit.run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
+    );
     try {
       const client = connect(registered);
       await settle();
@@ -189,7 +199,9 @@ describe("registerProcess", () => {
 
   it("refuses a reused request id, a second initialize, a batch and a body that is no message, and closes a connection sending an oversized one", async () => {
     const limit = new Semaphore(2);
-    const registered = await toPromise(registerProcess((work, count, signal) => limit.run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
+    );
     try {
       const client = connect(registered);
       await settle();
@@ -247,7 +259,9 @@ describe("registerProcess", () => {
     const limit = new Semaphore(5);
     let endProcess = (): void => undefined;
     void limit.run(() => Computable.from<void>(resolve => (endProcess = () => resolve())));
-    const registered = await toPromise(registerProcess((work, count, signal) => limit.run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
+    );
     try {
       const client = connect(registered);
       await settle();
@@ -279,7 +293,9 @@ describe("registerProcess", () => {
     const limit = new Semaphore(3);
     let endProcess = (): void => undefined;
     void limit.run(() => Computable.from<void>(resolve => (endProcess = () => resolve())));
-    const registered = await toPromise(registerProcess((work, count, signal) => limit.run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
+    );
     try {
       const client = connect(registered);
       await settle();
@@ -312,7 +328,9 @@ describe("registerProcess", () => {
 
   it("gives back every slot a process's connections hold when it is unregistered", async () => {
     const limit = new Semaphore(1);
-    const registered = await toPromise(registerProcess((work, count, signal) => limit.run(work, count, signal)));
+    const registered = await toPromise(
+      new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
+    );
     const client = connect(registered);
     await settle();
     client.request(1, "slots/acquire");
@@ -325,5 +343,86 @@ describe("registerProcess", () => {
     let ran = false;
     await toPromise(limit.run(() => Computable.resolve((ran = true))));
     expect(ran).to.equal(true);
+  });
+
+  it("serves each socket's own cache to the processes registered with it", async () => {
+    const HASH = "a".repeat(64);
+    const cacheOf = (which: string): ISocketCache => ({
+      get: () => Computable.resolve({ hash: HASH, size: 1, path: `/${which}` }),
+      put: () => Computable.reject(new Error("unused")),
+    });
+    const admit = (work: () => Computable<void>, count: number, signal: AbortSignal): Computable<void> =>
+      new Semaphore(1).run(work, count, signal);
+    const first = await toPromise(new FabrSocket(cacheOf("first")).register(admit, process.cwd()));
+    const second = await toPromise(new FabrSocket(cacheOf("second")).register(admit, process.cwd()));
+    try {
+      const [a, b] = [connect(first), connect(second)];
+      await settle();
+      a.request(1, "cache/get", { namespace: "tool", key: "k" });
+      b.request(1, "cache/get", { namespace: "tool", key: "k" });
+      await settle();
+      expect([a.responses.get(1)?.result, b.responses.get(1)?.result]).to.deep.equal([
+        { hash: HASH, size: 1, path: "/first" },
+        { hash: HASH, size: 1, path: "/second" },
+      ]);
+      await a.close();
+      await b.close();
+    } finally {
+      first.unregister();
+      second.unregister();
+    }
+  });
+
+  it("answers cache requests from the cache fabr serves, storing only a file of the process's own, and refuses them where it serves none", async () => {
+    const asked: string[] = [];
+    const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+    const HASH = sha256("kept");
+    const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fabr-socket-cache-")));
+    fs.writeFileSync(path.join(cwd, "out.bin"), "kept");
+    const outside = path.join(path.dirname(cwd), `${path.basename(cwd)}-outside.bin`);
+    fs.writeFileSync(outside, "kept");
+    const socket = new FabrSocket({
+      get: (namespace: string, key: string) => {
+        asked.push(`get ${namespace} ${key}`);
+        return Computable.resolve(key === "held" ? { hash: HASH, size: 4, path: "/store/held" } : undefined);
+      },
+      put: (namespace: string, key: string, file: string, hash: string) => {
+        asked.push(`put ${namespace} ${key} ${file} ${hash}`);
+        return Computable.resolve({ hash, size: 4, path: `/store/${key}` });
+      },
+    });
+    const admit = (work: () => Computable<void>, count: number, signal: AbortSignal): Computable<void> =>
+      new Semaphore(1).run(work, count, signal);
+    const registered = await toPromise(socket.register(admit, cwd));
+    try {
+      const client = connect(registered);
+      await settle();
+      client.request(1, "cache/get", { namespace: "tool", key: "held" });
+      client.request(2, "cache/get", { namespace: "tool", key: "missing" });
+      client.request(3, "cache/put", { namespace: "tool", key: "new", file: "out.bin", hash: HASH });
+      client.request(4, "cache/put", { namespace: "tool", key: "new", file: "out.bin", hash: "not hex" });
+      client.request(5, "cache/get", { namespace: "", key: "held" });
+      client.request(6, "cache/put", { namespace: "tool", key: "new", file: outside, hash: HASH });
+      await settle();
+      expect(client.responses.get(1)?.result).to.deep.equal({ hash: HASH, size: 4, path: "/store/held" });
+      expect(client.responses.get(2)?.result).to.equal(null);
+      expect(client.responses.get(3)?.result).to.deep.equal({ hash: HASH, size: 4, path: "/store/new" });
+      expect([4, 5, 6].map(id => client.responses.get(id)?.error?.code)).to.deep.equal([-32602, -32602, -32602]);
+      expect(client.responses.get(6)?.error?.message).to.contain("is no file in the process's working directory");
+      expect(asked).to.deep.equal(["get tool held", "get tool missing", `put tool new ${path.join(cwd, "out.bin")} ${HASH}`]);
+      await client.close();
+      const without = await toPromise(new FabrSocket().register(admit, cwd));
+      const refused = connect(without);
+      await settle();
+      refused.request(1, "cache/get", { namespace: "tool", key: "held" });
+      await settle();
+      expect(refused.responses.get(1)?.error?.message).to.contain("fabr serves no cache");
+      await refused.close();
+      without.unregister();
+    } finally {
+      registered.unregister();
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(outside, { force: true });
+    }
   });
 });

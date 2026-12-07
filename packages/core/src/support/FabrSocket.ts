@@ -19,10 +19,10 @@
 
 /**
  * The fabr socket: the channel from a process fabr starts as a build step back
- * to this fabr, one per fabr process, on a Unix-domain socket or a named pipe
+ * to this fabr, one per run (`ExecutionContext.socket`), on a Unix-domain socket or a named pipe
  * on Windows. Each connection is a {@link JsonRpcConnection} whose default
  * protocol is `fabr`, the socket's own. Each build-step process is registered
- * as it starts ({@link registerProcess}) and finds the socket and its token in
+ * as it starts ({@link FabrSocket.register}) and finds the socket and its token in
  * its environment as `FABR_SOCKET=<path>#<token>`; a connection opens with
  * `fabr/initialize`, whose token names the process the connection is for.
  *
@@ -33,8 +33,11 @@
  * while it waits, and closing the connection gives back every slot it holds
  * and withdraws every request not yet answered. The first request of a
  * process's connections is lent the slot the process owns, and that slot,
- * given back, goes to the oldest request waiting. docs'
- * reference/fabr-socket.md is the protocol as clients see it.
+ * given back, goes to the oldest request waiting. Where fabr serves its cache
+ * ({@link FabrSocket}), `cache/get` and `cache/put` read and write entries of
+ * one file each, keyed by a namespace and a key the process chooses, a file
+ * stored being one in the process's working directory. docs' reference/fabr-socket.md is the protocol as
+ * clients see it.
  */
 
 import * as crypto from "crypto";
@@ -43,6 +46,7 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { Computable } from "../core/Computable";
+import { registerTempTree } from "../core/Staging";
 import {
   IConnectionLimits,
   IMessageContext,
@@ -69,13 +73,68 @@ const LIMITS: IConnectionLimits = { maxHeaderBytes: 8192, maxBodyBytes: 1 << 20 
 /** The prefix of the directory each fabr process makes for its socket, followed by its pid. */
 const SOCKET_DIR_PREFIX = "fabr-socket-";
 
+/** @return `value`, a cache namespace or key: throws where it is no non-empty string, or holds a line break. */
+function cacheName(value: unknown, what: string): string {
+  if (typeof value !== "string" || value === "" || /[\r\n]/.test(value)) {
+    throw new InvalidParams(`a cache request's ${what} is a non-empty string of one line`);
+  }
+  return value;
+}
+
+/** @return the absolute path of `file`, resolved against `cwd`: throws where it is no file lying in `cwd`. */
+function ownFile(cwd: string, file: string): string {
+  const root = fs.realpathSync(cwd);
+  let written: string;
+  try {
+    written = fs.realpathSync(path.resolve(cwd, file));
+  } catch {
+    throw new InvalidParams(`${file} is no file in the process's working directory`);
+  }
+  if (!written.startsWith(root + path.sep) || !fs.lstatSync(written).isFile()) {
+    throw new InvalidParams(`${file} is no file in the process's working directory`);
+  }
+  return written;
+}
+
+/** @return `computable` as a promise of its value. */
+function toPromise<T>(computable: Computable<T>): Promise<T> {
+  return new Promise((resolve, reject) => computable.then(resolve, reject));
+}
+
 /** A request's id: JSON-RPC allows a string or a number. */
 type RequestId = string | number;
 
-/** A registered build-step process: the slot it owns, and how it takes further slots of the limit. */
+/** A file fabr's cache holds under a key, as `cache/get` and `cache/put` answer with it. */
+export interface ICachedFile {
+  /** Its content's SHA-256, in hex. */
+  readonly hash: string;
+  readonly size: number;
+  /** Where it lies in the store, read-only. */
+  readonly path: string;
+}
+
+/**
+ * The cache the socket serves every registered process through `cache/get`
+ * and `cache/put` ({@link FabrSocket}): entries keyed by a namespace and a key
+ * the process chooses, each one file.
+ */
+export interface ISocketCache {
+  /** Get the entry held under `namespace` and `key`, or undefined where none is. */
+  get(namespace: string, key: string): Computable<ICachedFile | undefined>;
+  /**
+   * Store `file`, the absolute path of a file a process wrote, whose content's
+   * SHA-256 is `hash`, under `namespace` and `key`, in place of a different
+   * file held there, taking the file, and answer with the entry.
+   */
+  put(namespace: string, key: string, file: string, hash: string): Computable<ICachedFile>;
+}
+
+/** A registered build-step process: the slot it owns, how it takes further slots of the limit, and the cache its step offers it. */
 interface IProcess {
   /** Take `count` slots of the limit for `work`, withdrawn from the queue if `signal` aborts before it starts. */
   readonly admit: (work: () => Computable<void>, count: number, signal: AbortSignal) => Computable<void>;
+  /** Its working directory, the one a file it stores with `cache/put` must lie in. */
+  readonly cwd: string;
   /** Whether the process's own slot is free to lend. */
   ownFree: boolean;
   /** Its requests not yet granted, oldest first. */
@@ -109,41 +168,67 @@ export interface IRegisteredProcess {
   unregister(): void;
 }
 
-/** The socket's server: its path and the registered processes, by token. */
+/** The socket's server: its path, the cache it serves, and the registered processes, by token. */
 interface IServer {
   readonly path: string;
+  readonly cache?: ISocketCache;
   readonly processes: Map<string, IProcess>;
 }
 
-let started: Computable<IServer | undefined> | undefined;
-
 /**
- * Register a build-step process about to start, whose further slots are
- * taken through `admit` (the step's funnel), `count` at a time as each
- * request asks. Where the socket cannot be opened, the process gets no
- * variable and takes no slots.
+ * A fabr socket: the channel the build-step processes of one run of fabr (one
+ * `ExecutionContext`) take further process slots through, and read and write
+ * `cache` through, where it is given one. It listens once a process is first
+ * registered.
  */
-export function registerProcess(
-  admit: (work: () => Computable<void>, count: number, signal: AbortSignal) => Computable<void>
-): Computable<IRegisteredProcess> {
-  started ??= startServer();
-  return started.then((server): IRegisteredProcess => {
-    if (server === undefined) {
-      return { env: {}, unregister: () => undefined };
-    }
-    const token = crypto.randomBytes(16).toString("hex");
-    const registered: IProcess = { admit, ownFree: true, waiting: [], connections: new Set() };
-    server.processes.set(token, registered);
-    return {
-      env: { [FABR_SOCKET_VARIABLE]: `${server.path}#${token}` },
-      unregister: () => {
-        server.processes.delete(token);
-        for (const connection of [...registered.connections]) {
-          connection.close();
-        }
-      },
-    };
-  });
+export class FabrSocket {
+  private started?: Computable<IServer | undefined>;
+
+  constructor(private readonly cache?: ISocketCache) {}
+
+  /**
+   * Register a build-step process about to start in `cwd`, whose further
+   * slots are taken through `admit` (the step's funnel), `count` at a time as
+   * each request asks, and which reads and writes this socket's cache,
+   * storing only files that lie in `cwd`. Where the socket cannot be opened,
+   * the process gets no variable, takes no slots and can call nothing.
+   */
+  public register(
+    admit: (work: () => Computable<void>, count: number, signal: AbortSignal) => Computable<void>,
+    cwd: string
+  ): Computable<IRegisteredProcess> {
+    this.started ??= startServer(this.cache);
+    return this.started.then((server): IRegisteredProcess => registerWith(server, admit, cwd));
+  }
+}
+
+/** Register a process with `server`, as {@link FabrSocket.register} does. */
+function registerWith(
+  server: IServer | undefined,
+  admit: (work: () => Computable<void>, count: number, signal: AbortSignal) => Computable<void>,
+  cwd: string
+): IRegisteredProcess {
+  if (server === undefined) {
+    return { env: {}, unregister: () => undefined };
+  }
+  const token = crypto.randomBytes(16).toString("hex");
+  const registered: IProcess = {
+    admit,
+    cwd,
+    ownFree: true,
+    waiting: [],
+    connections: new Set(),
+  };
+  server.processes.set(token, registered);
+  return {
+    env: { [FABR_SOCKET_VARIABLE]: `${server.path}#${token}` },
+    unregister: () => {
+      server.processes.delete(token);
+      for (const connection of [...registered.connections]) {
+        connection.close();
+      }
+    },
+  };
 }
 
 /**
@@ -165,7 +250,7 @@ function socketPath(): string {
   const base = fits(os.tmpdir()) ? os.tmpdir() : "/tmp";
   reapDeadSocketDirs(base);
   const dir = fs.mkdtempSync(path.join(base, `${SOCKET_DIR_PREFIX}${process.pid}-`));
-  process.once("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+  registerTempTree(dir);
   return path.join(dir, name);
 }
 
@@ -204,12 +289,12 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** Start the server; resolve undefined where it cannot listen. An error of the server's once it is listening is ignored; each connection handles its own. */
-function startServer(): Computable<IServer | undefined> {
+/** Start a server serving `cache`; resolve undefined where it cannot listen. An error of the server's once it is listening is ignored; each connection handles its own. */
+function startServer(cache: ISocketCache | undefined): Computable<IServer | undefined> {
   return Computable.from<IServer | undefined>(resolve => {
     try {
       const socket = socketPath();
-      const server: IServer = { path: socket, processes: new Map() };
+      const server: IServer = { path: socket, ...(cache === undefined ? {} : { cache }), processes: new Map() };
       const listener = net.createServer(stream => {
         stream.unref();
         new Connection(server, stream);
@@ -272,7 +357,11 @@ class Connection {
       }
       this.registered = registered;
       registered.connections.add(this);
-      return { server: { name: "fabr" }, protocol: PROTOCOL_VERSION, capabilities: { slots: {} } };
+      return {
+        server: { name: "fabr" },
+        protocol: PROTOCOL_VERSION,
+        capabilities: { slots: {}, ...(this.server.cache === undefined ? {} : { cache: {} }) },
+      };
     }
     if (this.registered === undefined) {
       throw new ServerNotInitialized("send fabr/initialize first");
@@ -299,6 +388,21 @@ class Connection {
         this.cancel(request);
       }
       return undefined;
+    }
+    if (method === "cache/get" || method === "cache/put") {
+      const { cache } = this.server;
+      if (cache === undefined) {
+        throw new InvalidRequest("fabr serves no cache");
+      }
+      const namespace = cacheName(fields.namespace, "namespace");
+      const key = cacheName(fields.key, "key");
+      if (method === "cache/get") {
+        return toPromise(cache.get(namespace, key)).then(entry => entry ?? null);
+      }
+      if (typeof fields.file !== "string" || typeof fields.hash !== "string" || !/^[0-9a-f]{64}$/.test(fields.hash)) {
+        throw new InvalidParams("a cache/put names its file, and its content's SHA-256 in hex as its hash");
+      }
+      return toPromise(cache.put(namespace, key, ownFile(this.registered.cwd, fields.file), fields.hash));
     }
     throw new MethodNotFound(`fabr serves no method '${method}'`);
   }

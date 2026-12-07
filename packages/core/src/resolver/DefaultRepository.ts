@@ -24,20 +24,19 @@ import type { INamespaceMatch, Namespace } from "../core/Namespace";
 import type { Reference } from "../core/Reference";
 import type { RepositoryReader } from "../core/RepositoryReader";
 import { ResolvableRef } from "../core/ResolvableRef";
-import type { TargetRef } from "../core/TargetRef";
 import type { PackageFileSet, UsedFor } from "../core/PackageFileSet";
 import type { PackageFormat } from "./PackageFormat";
 import type { Requirement } from "./Types";
-import { getTargetRef, vendPackageRef } from "./PackageResolver";
+import { vendPackageRef } from "./PackageResolver";
 
 /**
  * A repository whose names are its {@link RepositoryReader.format}'s
  * references (npm's `lodash:^4`, Maven's `g:a:1.0`): a name is answered with
  * the requirement it states, or the namespace of a package's versions where it
  * states none that the format refuses as a requirement, and what follows the
- * requirement is the rest of the name. Under `run`, where the repository
- * answers a version with its target ({@link versionTarget}), it answers with
- * that target.
+ * requirement is the rest of the name. What a version is under the
+ * repository's operation is its {@link RepositoryReader.resolve}'s answer,
+ * once a resolution has chosen it.
  */
 export abstract class DefaultRepository<V, C> implements Namespace, RepositoryReader<V, C> {
   public abstract readonly format: PackageFormat<V, C>;
@@ -46,13 +45,6 @@ export abstract class DefaultRepository<V, C> implements Namespace, RepositoryRe
   public abstract environmentKey(usage: UsedFor): Computable<string>;
   public abstract fetch(name: string, version: V): Computable<PackageFileSet>;
   public abstract getRequirements(name: string, version: V, usage?: UsedFor): Computable<Requirement[]>;
-
-  /**
-   * Get the target the version `identity` is under `run`
-   * ({@link RepositoryReader.getTarget}), named under this repository.
-   * Absent, a version is answered with its requirement under every operation.
-   */
-  protected versionTarget?(identity: string): TargetRef;
 
   /**
    * Refuse to take children: a package's versions are named one at a time,
@@ -78,18 +70,11 @@ export abstract class DefaultRepository<V, C> implements Namespace, RepositoryRe
           name: name.toDisplayString(),
           retainedPrefix: "",
           rest: Name.fromLiteral(""),
-          ref: this.answer(vendPackageRef(this, this.format, name, split)),
+          ref: vendPackageRef(this, this.format, name, split),
         },
       ];
     }
-    const ref = this.answer(new ResolvableRef(this, written));
+    const ref = new ResolvableRef(this, written);
     return [{ name: ref.toString(), retainedPrefix: projection.prefix, rest: projection.pattern, ref }];
-  }
-
-  /** Get what this repository answers `vended`, the reference a name states, with. */
-  private answer(vended: Reference): Reference {
-    return vended instanceof ResolvableRef && this.operation === "run" && this.versionTarget !== undefined
-      ? getTargetRef(vended, identity => this.versionTarget!(identity))
-      : vended;
   }
 }

@@ -138,35 +138,6 @@ export function vendPackageRef<V, C>(
   return new ResolvableRef(source, { ...identity, renameTo: name.getRenameTo()?.toUnmaskedString() });
 }
 
-/**
- * Make what a reader answers a name with in a configuration that resolves its
- * versions as targets (see {@link RepositoryReader.getTarget}). Where
- * `vended`, the reference the name makes, is a {@link ResolvableRef}, that is
- * the reference `target` makes for the version's text within the repository
- * (`foo:1.0`, a variant included), carrying what was written on `vended`: its
- * projections, rename and marker. An {@link IncompleteRef} is returned as it
- * is.
- */
-export function getTargetRef(
-  vended: ResolvableRef | IncompleteRef,
-  target: (identity: string) => TargetRef
-): TargetRef | IncompleteRef {
-  if (!(vended instanceof ResolvableRef)) {
-    return vended;
-  }
-  const identity = new ResolvableRef(vended.source, {
-    name: vended.name,
-    versionConstraint: vended.versionConstraint,
-    ...(vended.variant === undefined ? {} : { variant: vended.variant }),
-  }).toString();
-  const projected = vended.projections.reduce(
-    (ref, projection) => ref.find(projection.pattern, projection.prefix, projection.miss),
-    target(identity)
-  );
-  const renamed = vended.renameTo === undefined ? projected : projected.withRenameTo(vended.renameTo);
-  return vended.override === undefined ? renamed : renamed.marked(vended.override);
-}
-
 /** @return true if `written` states only a package name, which `format`
  *  refuses as a requirement without a version, otherwise false. A reference
  *  stating a version is complete, however malformed. */
@@ -671,7 +642,14 @@ export function isPlainNode(pkg: Package): boolean {
  * for `usage`. */
 function withBuilds<V, C>(reader: RepositoryReader<V, C> | undefined, builds: Builds, usage?: UsedFor): RequirementSource<V | string> {
   const lowestAvailable = reader?.lowestAvailable?.bind(reader);
+  const listsEvery = reader?.listsEveryRequirement?.bind(reader);
   return {
+    ...(listsEvery === undefined
+      ? {}
+      : {
+          listsEveryRequirement: (name: string, version: V | string) =>
+            isBuildVersion(version) ? Computable.resolve(false) : listsEvery(name, version as V),
+        }),
     getRequirements: (name, version) => {
       if (isBuildVersion(version)) {
         const node = builds.byBuild.get(version);
@@ -1567,11 +1545,28 @@ export function fetchVariantOf<V, C>(reader: RepositoryReader<V, C>, name: strin
 }
 
 /**
+ * @return the name, within its repository, of the version `node` is, as the
+ * repository writes it (`foo:1.0`, a variant included: `g:a/jdk8:1.0`): the
+ * name {@link RepositoryReader.getTarget} is asked for.
+ */
+export function versionName(node: ResolvedNode): string {
+  const exact = node.content.selection;
+  return exact === undefined
+    ? `${node.packageName}:${node.version}`
+    : new ResolvableRef(exact.source, {
+        name: exact.name,
+        versionConstraint: node.version,
+        ...(exact.variant === undefined ? {} : { variant: exact.variant }),
+      }).toString();
+}
+
+/**
  * Resolve `selection`, a version `reader` chose, read alone under the
  * reader's operation: as its `resolve` answers; with none, the selection
  * itself, but under `doc` or `sources`, which ask for what the version
  * publishes beside its files, a refusal ({@link publishesNothingFor}).
  */
+
 export function resolveSelection<V, C>(reader: RepositoryReader<V, C>, selection: ResolvedNode): Computable<ResolvedNode> {
   if (reader.resolve !== undefined) {
     return reader.resolve(selection);
@@ -1797,7 +1792,7 @@ function getJointResolution<V, C>(
          * constraint contains a newline. */
         .memoize(
           format.resolutionTag,
-          `${reader.identity} ${environment}\n${[...order.map(index => memoRootKeys[index]), ...builtKeys].join("\n")}`,
+          `${reader.identity} ${environment}${context.intransitive === true ? " intransitive" : ""}\n${[...order.map(index => memoRootKeys[index]), ...builtKeys].join("\n")}`,
           () =>
             /* A miss is resolution work for the consumer: run as a task, so the
              * metadata reads it makes are shown under it. */
@@ -1809,7 +1804,7 @@ function getJointResolution<V, C>(
                 requirements: rootKeys.filter(key => !pinnedKeys.has(key)),
               },
               () =>
-                resolveMVS(roots, domain, withBuilds(reader, builds, context.usage)).then(result => {
+                resolveMVS(roots, domain, withBuilds(reader, builds, context.usage), context.intransitive === true).then(result => {
                   /* Errors of the walk (an unparseable constraint, a package
                    * required only without a lower bound) are refused in every
                    * mode. Each failure keeps its root package, by which

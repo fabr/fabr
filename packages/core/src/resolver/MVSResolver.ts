@@ -92,11 +92,16 @@ import {
 export function resolveMVS<V, C>(
   roots: Requirement[],
   domain: VersionDomain<V, C>,
-  source: RequirementSource<V>
+  source: RequirementSource<V>,
+  /** True where the requirements of a version whose requirements are its
+   * complete list ({@link RequirementSource.listsEveryRequirement}) are
+   * intransitive: the versions they select have their own requirements left
+   * unread. */
+  intransitive = false
 ): Computable<MVSResolution<V>> {
   return forcedByBoms(roots, domain, source).then(managed => {
     const attempt = (repairable: ReadonlySet<string>): Computable<MVSResolution<V>> =>
-      resolvePhase(roots, domain, source, repairable, managed).catch(err => {
+      resolvePhase(roots, domain, source, repairable, managed, intransitive).catch(err => {
         if (err instanceof RepairsRequired) {
           return attempt(new Set([...repairable, ...err.nodes]));
         }
@@ -197,7 +202,9 @@ function resolvePhase<V, C>(
    * walk. */
   repairable: ReadonlySet<string>,
   /** The versions forced BOMs force, by package ({@link forcedByBoms}). */
-  managed: ReadonlyMap<string, V> = new Map()
+  managed: ReadonlyMap<string, V> = new Map(),
+  /** True where a complete list's requirements are intransitive (see {@link resolveMVS}). */
+  intransitive = false
 ): Computable<MVSResolution<V>> {
   /* The walk knows a package by the name it is required as (its slot);
    * `source` is asked for it by the name it is published under. */
@@ -532,20 +539,47 @@ function resolvePhase<V, C>(
       );
     };
 
+    /* The intransitive requirements: those of a version whose requirements
+     * are its complete list, where the resolution is intransitive. A package
+     * reached only through them is selected and installed, its own
+     * requirements not read. */
+    const intransitives = new Set<Requirement>();
+    /* `copy` of `req`, intransitive where `req` is. */
+    const copied = (req: Requirement, copy: Requirement): Requirement => {
+      if (intransitives.has(req)) {
+        intransitives.add(copy);
+      }
+      return copy;
+    };
+    /* The nodes only intransitive requirements have reached: selected as any
+     * node is, their requirements not read, each with what reading it takes. */
+    const unread = new Map<string, { pkg: string; version: V; req: Requirement }>();
+    /* The packages some requirement that is not intransitive reaches, at
+     * whatever version. */
+    const transitivelyRequired = new Set<string>();
+
     const visit = (pkg: string, version: V, requiredBy: string, req: Requirement): void => {
       const id = nodeId(pkg, version);
       const entry: Demand = { req, requiredBy };
       incoming.set(pkg, [...(incoming.get(pkg) ?? []), { from: requiredBy, excludes: req.excludes }]);
       excluding ||= (req.excludes?.length ?? 0) > 0;
+      if (!intransitives.has(req)) {
+        transitivelyRequired.add(pkg);
+      }
       const demands = nodeDemands.get(id);
       if (demands) {
         /* Already read, or being read: record the demand in case the version
-         * is unpublished, and raise it now if that is already known. */
+         * is unpublished, and raise it now if that is already known. A node
+         * so far reached only by intransitive requirements is read now that
+         * another reaches it. */
         demands.push(entry);
         const known = notPublished.get(id);
         if (known && canRepair(id)) {
           pending++;
           raiseFloors(pkg, version, [entry]);
+        }
+        if (!intransitives.has(req) && unread.delete(id)) {
+          read(id, pkg, version, req);
         }
         return;
       }
@@ -553,6 +587,15 @@ function resolvePhase<V, C>(
       nodePackages.set(id, pkg);
       nodeRequirements.set(id, []);
       nodeParents.set(id, requiredBy);
+      if (intransitives.has(req)) {
+        unread.set(id, { pkg, version, req });
+        return;
+      }
+      read(id, pkg, version, req);
+    };
+
+    /** Read the node `id`'s requirements, and walk on from each. */
+    const read = (id: string, pkg: string, version: V, req: Requirement): void => {
       pending++;
       const onMetadataError = (err: unknown): void => {
         if (err instanceof VersionNotFoundError) {
@@ -562,23 +605,34 @@ function resolvePhase<V, C>(
         }
       };
       try {
-        source.getRequirements(req.name, version).then(requirements => {
-          /* A BOM's dependencies are no edges of the node: they only offer
-           * floors (see enqueue). A requirement every path to the node
-           * excludes waits for a path that does not. */
-          nodeDeclared.set(id, requirements);
-          keepRequirements(id);
-          for (const req of requirements) {
-            if (!req.bom && excludedAt(id, requiredAs(req))) {
-              excludedReqs.push({ req, requiredBy: id });
-            } else {
-              enqueue(req, id);
+        const complete =
+          intransitive && source.listsEveryRequirement !== undefined
+            ? source.listsEveryRequirement(req.name, version)
+            : Computable.resolve(false);
+        Computable.forAll(
+          [source.getRequirements(req.name, version), complete] as const,
+          (requirements, listsEvery) => {
+            if (listsEvery) {
+              requirements.forEach(requirement => intransitives.add(requirement));
             }
-          }
-          if (--pending === 0) {
-            settle();
-          }
-        }, onMetadataError);
+            /* A BOM's dependencies are no edges of the node: they only offer
+             * floors (see enqueue). A requirement every path to the node
+             * excludes waits for a path that does not. */
+            nodeDeclared.set(id, requirements);
+            keepRequirements(id);
+            for (const req of requirements) {
+              if (!req.bom && excludedAt(id, requiredAs(req))) {
+                excludedReqs.push({ req, requiredBy: id });
+              } else {
+                enqueue(req, id);
+              }
+            }
+            if (--pending === 0) {
+              settle();
+            }
+          },
+          onMetadataError
+        );
       } catch (err) {
         /* A `source` that throws instead of rejecting gets the same treatment */
         onMetadataError(err);
@@ -590,8 +644,9 @@ function resolvePhase<V, C>(
      * apply (an expected-provided requirement whose package nothing selects,
      * a written `?` version for a package required only without a lower bound,
      * a BOM dependency on a package something requires, an excluded
-     * requirement a path no longer excludes) and keep walking; once none
-     * applies, finish.
+     * requirement a path no longer excludes), read a selection only
+     * intransitive requirements reached where another requirement on its
+     * package binds to it, and keep walking; once none applies, finish.
      */
     const settle = (): void => {
       if (failed) {
@@ -615,11 +670,21 @@ function resolvePhase<V, C>(
       );
       /* An excluded requirement a path found since no longer excludes. */
       const lifting = excludedReqs.filter(entry => !excludedFired.has(entry) && !excludedAt(entry.requiredBy, requiredAs(entry.req)));
-      if (firing.length === 0 && supplying.length === 0 && flooring.length === 0 && lifting.length === 0) {
+      /* A node only intransitive requirements reached, which a requirement
+       * that is not intransitive binds to at another version: the selection. */
+      const reading = [...unread].filter(([id, { pkg }]) => {
+        const current = selected.get(pkg);
+        return transitivelyRequired.has(pkg) && current !== undefined && nodeId(pkg, current.version) === id;
+      });
+      if (firing.length === 0 && supplying.length === 0 && flooring.length === 0 && lifting.length === 0 && reading.length === 0) {
         finish();
         return;
       }
       pending++;
+      for (const [id, { pkg, version, req }] of reading) {
+        unread.delete(id);
+        read(id, pkg, version, req);
+      }
       for (const entry of lifting) {
         excludedFired.add(entry);
         keepRequirements(entry.requiredBy);
@@ -627,11 +692,11 @@ function resolvePhase<V, C>(
       }
       for (const entry of firing) {
         providedFired.add(entry);
-        enqueue({ ...entry.req, provided: undefined }, entry.requiredBy);
+        enqueue(copied(entry.req, { ...entry.req, provided: undefined }), entry.requiredBy);
       }
       for (const entry of flooring) {
         bomFired.add(entry);
-        enqueue({ ...entry.req, bom: undefined }, entry.requiredBy);
+        enqueue(copied(entry.req, { ...entry.req, bom: undefined }), entry.requiredBy);
       }
       for (const [pkg, { version, publishedName }] of supplying) {
         alternateFired.add(pkg);

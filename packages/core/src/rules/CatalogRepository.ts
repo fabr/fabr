@@ -17,6 +17,7 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import { versionName } from "../resolver/PackageResolver";
 import type { SecureString } from "../core/SecureString";
 import { Computable } from "../core/Computable";
 import { FileSet, FileSource } from "../core/FileSet";
@@ -41,7 +42,14 @@ import type { Credential } from "../core/Credential";
 import { Name } from "../core/Name";
 import { compareText } from "../support/Functional";
 import { Reference } from "../core/Reference";
-import { RequiredSources, ResolutionSpec, ResolvedRequirements, TargetContext, Unmaterialized } from "../context/index";
+import {
+  RequiredSources,
+  ResolutionSpec,
+  ResolvedRequirements,
+  SyntheticTarget,
+  TargetContext,
+  Unmaterialized,
+} from "../context/index";
 import { BUILD_OVERRIDE } from "../model/Constraints";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 
@@ -111,21 +119,36 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
 
   /**
    * Get the target the member `address` is under `run`: its entry looked up
-   * in this configuration (a version's target, a target of the project, a
-   * repository's own target), which the configuration resolves under the
+   * in this configuration (a target of the project, a repository's own
+   * target, or a version, as the target its reader states the version the
+   * catalog selected is), which the configuration resolves under the
    * member's name, so its requirement on itself under `build` is the member
    * as the catalog bound it. Rejects where the entry names no one target
    * here.
    */
-  private memberTarget(address: string): Computable<TargetRef> {
+  private memberTarget(address: string): Computable<TargetRef | SyntheticTarget> {
     return Computable.resolve(address)
-      .then(name => this.context.lookupReference(this.entryFor(name, this.sides.get("build")!).reference))
-      .then(sources => {
+      .then(name => {
+        const entry = this.entryFor(name, this.sides.get("build")!);
+        return this.context.lookupReference(entry.reference).then(sources => ({ entry, sources }));
+      })
+      .then(({ entry: { source }, sources }) => {
         const [target] = sources;
-        if (sources.length !== 1 || !(target instanceof TargetRef)) {
+        if (sources.length === 1 && target instanceof TargetRef) {
+          return target;
+        }
+        /* A version: the target its reader states the selected version is. */
+        const stated =
+          sources.length === 1 &&
+          target instanceof ResolvableRef &&
+          source instanceof ResolvedNode &&
+          source.content.selection !== undefined
+            ? target.source.getTarget?.(versionName(source))
+            : undefined;
+        if (stated === undefined) {
           throw new FabrError(`'${this.catalogName}:${address}' is no program`);
         }
-        return target;
+        return stated;
       });
   }
 

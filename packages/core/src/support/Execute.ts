@@ -28,7 +28,7 @@ import { Computable } from "../core/Computable";
 import { CommandFailedError, ExecutionError, FabrError, ICommandOutputLine, toError } from "../core/Errors";
 import { FileSet, IFile } from "../core/FileSet";
 import { secure, SecureString } from "../core/SecureString";
-import { registerProcess } from "./FabrSocket";
+import { FabrSocket } from "./FabrSocket";
 import { Semaphore } from "./Semaphore";
 import type { TaskProgress, TaskState } from "./Tasks";
 
@@ -477,9 +477,11 @@ export function findCommand(command: string | SecureString, cwd?: string): Secur
  * Run one build-step command, holding a slot of the execution funnel `limit`
  * (a step passes `ActionContext.processLimit`) for the process's lifetime.
  *
- * The process runs in `cwd` with `env` plus {@link FORCE_COLOR_ENV} and its
- * `FABR_SOCKET` (it is registered with the fabr socket while it
- * runs, taking further slots of `limit` through it), stdin at EOF, in a
+ * The process runs in `cwd` with `env` plus {@link FORCE_COLOR_ENV} and, where
+ * there is a `socket` (a step passes `ActionContext.socket`), its
+ * `FABR_SOCKET` (it is registered with `socket` while it runs, taking further
+ * slots of `limit` through it and reading and writing the cache it serves),
+ * stdin at EOF, in a
  * process group of its own that is swept when it exits. Its output
  * lines go to `report.output` as they arrive, where there is one.
  *
@@ -490,6 +492,7 @@ export function findCommand(command: string | SecureString, cwd?: string): Secur
  */
 export function execute(
   limit: Semaphore,
+  socket: FabrSocket | undefined,
   cmd: string | SecureString,
   args: readonly (string | SecureString)[],
   cwd: string,
@@ -497,25 +500,30 @@ export function execute(
   report: ITaskReport
 ): Computable<void> {
   return admitted(limit, report, () =>
-    registeredWhile(limit, report, socketEnv => executeUnbounded(cmd, args, cwd, { ...env, ...socketEnv }, report.output))
+    registeredWhile(limit, socket, report, cwd, socketEnv => executeUnbounded(cmd, args, cwd, { ...env, ...socketEnv }, report.output))
   );
 }
 
 /**
- * Register a build-step process with the fabr socket, its further slots taken
- * from `limit`, and run `work` given the variables the process is started
- * with; unregister it when `work` settles.
+ * Register a build-step process to be started in `cwd` with `socket`, its
+ * further slots taken from `limit`, and run `work` given the variables the
+ * process is started with; unregister it when `work` settles. With no socket,
+ * `work` is given none.
  */
 function registeredWhile<T>(
   limit: Semaphore,
+  socket: FabrSocket | undefined,
   report: ITaskReport,
+  cwd: string,
   work: (socketEnv: Readonly<Record<string, string>>) => Computable<T>
 ): Computable<T> {
   /* A process already holds one slot, so a request is granted at most the rest of the limit (one, where the limit is one). */
   const most = Math.max(1, limit.capacity - 1);
-  return registerProcess((slot, count, signal) => admitted(limit, report, slot, Math.min(count, most), signal)).then(registered =>
-    work(registered.env).finally(() => registered.unregister())
-  );
+  return socket === undefined
+    ? work({})
+    : socket
+        .register((slot, count, signal) => admitted(limit, report, slot, Math.min(count, most), signal), cwd)
+        .then(registered => work(registered.env).finally(() => registered.unregister()));
 }
 
 /**
@@ -780,7 +788,8 @@ interface Capture {
  * the pipeline's `env`, and nothing else (no {@link FORCE_COLOR_ENV}). Each
  * stage runs in a process group of its own, as `execute`'s does. Output a
  * stage does not redirect is shown through `report.output` and kept for its
- * failure report.
+ * failure report. The pipeline's processes are registered with `socket` as
+ * `execute`'s is.
  *
  * Resolves, once every stage has ended, with a FileSet of the captures, each
  * file named by its redirection. Rejects (pipefail) with a CommandFailedError
@@ -796,6 +805,7 @@ interface Capture {
  * reader. */
 export function executePipeline(
   limit: Semaphore,
+  socket: FabrSocket | undefined,
   specs: StageSpec[],
   cwd: string,
   createOutput: () => IOutputHandle,
@@ -804,7 +814,7 @@ export function executePipeline(
   env: ReadonlyMap<string, string | SecureString> = new Map()
 ): Computable<FileSet> {
   return admitted(limit, report, () =>
-    registeredWhile(limit, report, socketEnv =>
+    registeredWhile(limit, socket, report, cwd, socketEnv =>
       pipelineUnbounded(specs, cwd, createOutput, stdin, report.output, new Map([...env, ...Object.entries(socketEnv)]))
     )
   );

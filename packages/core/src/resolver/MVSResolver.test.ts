@@ -27,6 +27,9 @@ import { RequirementSource, Requirement, Selected, VersionDomain } from "./Types
 import { renameBuildVersions, serializeResolutionDoc, toResolutionDoc } from "./ResolutionDoc";
 import { expect } from "chai";
 
+/** A key of a version's table marking its requirements as its complete list. */
+const COMPLETE = "(complete)";
+
 /**
  * Mock source over a literal { pkg: { version: { dep: constraint } } } table.
  * The versions present in the table ARE the published set; passing `raisable`
@@ -42,34 +45,39 @@ function mockSource(data: Record<string, Record<string, Record<string, string>>>
         throw new VersionNotFoundError(pkg, versionToString(version), `${pkg}@${versionToString(version)} not found in mock source`);
       }
       return Computable.resolve(
-        Object.entries(deps).map(([written, constraint]): Requirement => {
-          /* `real -> name` is a requirement on `real`, renamed; `real#x` one on
-           * its variant `x`; `real excluding a,b` one excluding `a` and `b`. */
-          const [required, excluding] = written.split(" excluding ");
-          const [named, renameTo] = required.split(" -> ");
-          const [dep, variant] = named.split("#");
-          const renamed = {
-            ...(renameTo === undefined ? {} : { renameTo }),
-            ...(variant === undefined ? {} : { variant }),
-            ...(excluding === undefined ? {} : { excludes: excluding.split(",") }),
-          };
-          /* 'bom ' is a BOM's dependency: a floor where something else requires the package. */
-          if (constraint.startsWith("bom ")) {
-            return { name: dep, versionConstraint: constraint.substring(4), bom: true, ...renamed };
-          }
-          /* 'peer? ' is npm's `peerDependenciesMeta: { optional: true }`. */
-          if (constraint.startsWith("peer? ")) {
-            return { name: dep, versionConstraint: constraint.substring(6), provided: "optional", ...renamed };
-          }
-          /* An empty string is a requirement that states no version. */
-          if (constraint === "") {
-            return { name: dep, versionConstraint: undefined, ...renamed };
-          }
-          return constraint.startsWith("peer ")
-            ? { name: dep, versionConstraint: constraint.substring(5), provided: "expected", ...renamed }
-            : { name: dep, versionConstraint: constraint, ...renamed };
-        })
+        Object.entries(deps)
+          .filter(([written]) => written !== COMPLETE)
+          .map(([written, constraint]): Requirement => {
+            /* `real -> name` is a requirement on `real`, renamed; `real#x` one on
+             * its variant `x`; `real excluding a,b` one excluding `a` and `b`. */
+            const [required, excluding] = written.split(" excluding ");
+            const [named, renameTo] = required.split(" -> ");
+            const [dep, variant] = named.split("#");
+            const renamed = {
+              ...(renameTo === undefined ? {} : { renameTo }),
+              ...(variant === undefined ? {} : { variant }),
+              ...(excluding === undefined ? {} : { excludes: excluding.split(",") }),
+            };
+            /* 'bom ' is a BOM's dependency: a floor where something else requires the package. */
+            if (constraint.startsWith("bom ")) {
+              return { name: dep, versionConstraint: constraint.substring(4), bom: true, ...renamed };
+            }
+            /* 'peer? ' is npm's `peerDependenciesMeta: { optional: true }`. */
+            if (constraint.startsWith("peer? ")) {
+              return { name: dep, versionConstraint: constraint.substring(6), provided: "optional", ...renamed };
+            }
+            /* An empty string is a requirement that states no version. */
+            if (constraint === "") {
+              return { name: dep, versionConstraint: undefined, ...renamed };
+            }
+            return constraint.startsWith("peer ")
+              ? { name: dep, versionConstraint: constraint.substring(5), provided: "expected", ...renamed }
+              : { name: dep, versionConstraint: constraint, ...renamed };
+          })
       );
+    },
+    listsEveryRequirement(pkg: string, version: SemverVersion): Computable<boolean> {
+      return Computable.resolve(data[pkg]?.[versionToString(version)]?.[COMPLETE] !== undefined);
     },
   };
   if (raisable) {
@@ -151,6 +159,7 @@ function deferredSource(
       });
     },
     lowestAvailable: base.lowestAvailable,
+    listsEveryRequirement: base.listsEveryRequirement,
   };
   const drain = (): void => {
     while (queue.length > 0) {
@@ -161,7 +170,7 @@ function deferredSource(
 }
 
 /**
- * Resolve under two opposite metadata-arrival orders (answer the oldest
+ * Resolve intransitively under two opposite metadata-arrival orders (answer the oldest
  * outstanding request first, versus the newest) and assert the results are
  * identical — the property MVS owes its caller, since the result is persisted
  * in the build cache and a cache flush must not be able to change a build.
@@ -174,7 +183,7 @@ function resolveOrderIndependent(
   const under = (pick: (pending: string[]) => number): MVSResolution<SemverVersion> => {
     const { source, drain } = deferredSource(data, pick, raisable);
     let result: MVSResolution<SemverVersion> | undefined;
-    resolveMVS(rootRequirements(roots), SEMVER, source).then(resolution => {
+    resolveMVS(rootRequirements(roots), SEMVER, source, true).then(resolution => {
       result = resolution;
     });
     drain();
@@ -1345,6 +1354,56 @@ describe("exclusions", () => {
       }
     );
     expect(selectionStrings(result).sort()).to.deep.equal(["A@1.0.0", "B@1.0.0", "D@1.0.0", "X@1.0.0"]);
+  });
+});
+
+describe("a version whose requirements are its complete list", () => {
+  /* C is published nowhere: reading B's requirements would fail the resolution. */
+  const tree = {
+    A: { "1.0.0": { [COMPLETE]: "", B: "^1.0.0" } },
+    B: { "1.0.0": { C: "^1.0.0" } },
+  };
+
+  it("has the packages it requires selected without their requirements read", () => {
+    const result = resolveOrderIndependent({ A: "1.0.0" }, tree);
+    expect(result.errors).to.deep.equal([]);
+    expect(selectionStrings(result).sort()).to.deep.equal(["A@1.0.0", "B@1.0.0"]);
+    expect([...result.edgesOf("B@1.0.0").keys()]).to.deep.equal([]);
+  });
+
+  it("leaves a package's requirements to be read where another requirement reaches it", () => {
+    const result = resolveOrderIndependent(
+      { A: "1.0.0", E: "1.0.0" },
+      { ...tree, E: { "1.0.0": { B: "^1.0.0" } }, C: { "1.0.0": {} } }
+    );
+    expect(selectionStrings(result).sort()).to.deep.equal(["A@1.0.0", "B@1.0.0", "C@1.0.0", "E@1.0.0"]);
+    expect([...result.edgesOf("B@1.0.0").keys()]).to.deep.equal(["C"]);
+  });
+
+  it("has the selection another requirement binds to at a lower version read", () => {
+    /* E requires B ^1.0.0, which binds to the 1.5.0 only A's complete list
+     * selected: B@1.5.0 is read, and its requirement installed. */
+    const result = resolveOrderIndependent(
+      { A: "1.0.0", E: "1.0.0" },
+      {
+        A: { "1.0.0": { [COMPLETE]: "", B: "^1.5.0" } },
+        B: { "1.0.0": {}, "1.5.0": { C: "^1.0.0" } },
+        C: { "1.0.0": {} },
+        E: { "1.0.0": { B: "^1.0.0" } },
+      }
+    );
+    expect(result.errors).to.deep.equal([]);
+    expect(selectionStrings(result).sort()).to.deep.equal(["A@1.0.0", "B@1.5.0", "C@1.0.0", "E@1.0.0"]);
+    expect([...result.edgesOf("B@1.5.0").keys()]).to.deep.equal(["C"]);
+  });
+
+  it("stops nothing in a resolution that is not intransitive", () => {
+    let result: MVSResolution<SemverVersion> | undefined;
+    resolveMVS(rootRequirements({ A: "1.0.0" }), SEMVER, mockSource({ ...tree, C: { "1.0.0": {} } })).then(resolution => {
+      result = resolution;
+    });
+    expect(selectionStrings(result!).sort()).to.deep.equal(["A@1.0.0", "B@1.0.0", "C@1.0.0"]);
+    expect([...result!.edgesOf("B@1.0.0").keys()]).to.deep.equal(["C"]);
   });
 });
 

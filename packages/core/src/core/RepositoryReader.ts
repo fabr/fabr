@@ -82,26 +82,27 @@ export interface RepositoryReader<V, C> extends RequirementSource<V> {
    */
   environmentKey(usage: UsedFor): Computable<string>;
   /** The operation of the configuration this instance was made in
-   * (`BUILD_OPERATION`): a reference is answered with the package, with its
-   * files alone under `files`, and under `run` with a reference to the target
-   * {@link getTarget} states. */
+   * (`BUILD_OPERATION`): a version it chose is answered with the package,
+   * with its files alone under `files`, or the target {@link getTarget}
+   * states ({@link resolve}). */
   readonly operation: string;
   /** Fetch one exact package version's content. */
   fetch(name: string, version: V): Computable<PackageFileSet>;
   /**
-   * Resolve what `selection`, a version read alone, is under this instance's
-   * {@link operation}: the node itself, or what the version publishes for it
-   * (Maven's classified jar under `doc`). Optional: absent, the version is the
-   * node itself, and is refused under `doc` and `sources`.
+   * Resolve what `selection`, a version this reader chose, is under this
+   * instance's {@link operation}: the node itself, what the version publishes
+   * for it (Maven's classified jar under `doc`), or the target {@link getTarget}
+   * states. Optional: absent, the version is the node itself, and is refused
+   * under `doc` and `sources`.
    */
   resolve?(selection: ResolvedNode): Computable<ResolvedNode>;
   /**
    * Get the target the version `name` (written within this repository, as
-   * `foo:1.0`) is where a configuration resolves it as one, rather than as a
-   * requirement: under `run`, the package target a rule makes a program of.
-   * Optional: absent, its versions are no targets.
+   * `foo:1.0`) is under this instance's {@link operation}, where it is one
+   * rather than the version itself: under `run`, the package target a rule
+   * makes a program of. Optional: absent, or undefined, it is no target.
    */
-  getTarget?(name: string): SyntheticTarget;
+  getTarget?(name: string): SyntheticTarget | undefined;
   /**
    * Fetch the content of the variant `variant` of one exact package version
    * (see {@link Requirement.variant}): a Maven classifier's jar. Optional: a

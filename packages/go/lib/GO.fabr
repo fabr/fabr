@@ -1,0 +1,277 @@
+##################### Global Properties ####################
+
+#
+# The `go` command Go is built with: a release's, by default go.dev's
+# `@gotoolchain:1.27.4`, or any release `fabr ls @gotoolchain` lists, or the
+# lowest release of a minor version (`@gotoolchain:1.26:go`). It is always the
+# one for the machine fabr runs on, and it builds for `TARGET`.
+#
+
+default GO = @gotoolchain:1.27.4:go;
+
+#################### Source version flags ##################
+
+# The module is written for Go 1.16: its go.mod's `go` line. A module with no
+# such flag states none, which Go reads as 1.16.
+default flag go1.16 { }
+# The module is written for Go 1.17. See `go1.16`.
+default flag go1.17 { }
+# The module is written for Go 1.18. See `go1.16`.
+default flag go1.18 { }
+# The module is written for Go 1.19. See `go1.16`.
+default flag go1.19 { }
+# The module is written for Go 1.20. See `go1.16`.
+default flag go1.20 { }
+# The module is written for Go 1.21. See `go1.16`.
+default flag go1.21 { }
+# The module is written for Go 1.22. See `go1.16`.
+default flag go1.22 { }
+# The module is written for Go 1.23. See `go1.16`.
+default flag go1.23 { }
+# The module is written for Go 1.24. See `go1.16`.
+default flag go1.24 { }
+# The module is written for Go 1.25. See `go1.16`.
+default flag go1.25 { }
+# The module is written for Go 1.26. See `go1.16`.
+default flag go1.26 { }
+# The module is written for Go 1.27. See `go1.16`.
+default flag go1.27 { }
+
+#################### GODEBUG flags ##################
+
+# Each sets one of Go's `GODEBUG` settings in the module's go.mod `godebug`
+# block, the default for programs it is the main module of: `go/<setting>` is
+# `<setting>=1` and `go/no-<setting>` is `<setting>=0`. A setting whose default
+# follows the module's `go` line has both; one whose default is fixed has only
+# the other value. Settings that are not `0` or `1` have none; see
+# https://go.dev/doc/godebug.
+
+# `GODEBUG` `allowmultiplevcs=1` for the module's programs.
+default flag go/allowmultiplevcs { }
+# `GODEBUG` `containermaxprocs=1` for the module's programs.
+default flag go/containermaxprocs { }
+# `GODEBUG` `containermaxprocs=0` for the module's programs.
+default flag go/no-containermaxprocs { }
+# `GODEBUG` `cryptocustomrand=1` for the module's programs.
+default flag go/cryptocustomrand { }
+# `GODEBUG` `cryptocustomrand=0` for the module's programs.
+default flag go/no-cryptocustomrand { }
+# `GODEBUG` `dataindependenttiming=1` for the module's programs.
+default flag go/dataindependenttiming { }
+# `GODEBUG` `decoratemappings=1` for the module's programs.
+default flag go/decoratemappings { }
+# `GODEBUG` `decoratemappings=0` for the module's programs.
+default flag go/no-decoratemappings { }
+# `GODEBUG` `embedfollowsymlinks=1` for the module's programs.
+default flag go/embedfollowsymlinks { }
+# `GODEBUG` `execerrdot=0` for the module's programs.
+default flag go/no-execerrdot { }
+# `GODEBUG` `fips140ems=0` for the module's programs.
+default flag go/no-fips140ems { }
+# `GODEBUG` `gotestjsonbuildtext=1` for the module's programs.
+default flag go/gotestjsonbuildtext { }
+# `GODEBUG` `gotestjsonbuildtext=0` for the module's programs.
+default flag go/no-gotestjsonbuildtext { }
+# `GODEBUG` `htmlmetacontenturlescape=0` for the module's programs.
+default flag go/no-htmlmetacontenturlescape { }
+# `GODEBUG` `http2client=0` for the module's programs.
+default flag go/no-http2client { }
+# `GODEBUG` `http2server=0` for the module's programs.
+default flag go/no-http2server { }
+# `GODEBUG` `httplaxcontentlength=1` for the module's programs.
+default flag go/httplaxcontentlength { }
+# `GODEBUG` `httplaxcontentlength=0` for the module's programs.
+default flag go/no-httplaxcontentlength { }
+# `GODEBUG` `httpmuxgo121=1` for the module's programs.
+default flag go/httpmuxgo121 { }
+# `GODEBUG` `httpmuxgo121=0` for the module's programs.
+default flag go/no-httpmuxgo121 { }
+# `GODEBUG` `httpservecontentkeepheaders=1` for the module's programs.
+default flag go/httpservecontentkeepheaders { }
+# `GODEBUG` `httpservecontentkeepheaders=0` for the module's programs.
+default flag go/no-httpservecontentkeepheaders { }
+# `GODEBUG` `netedns0=1` for the module's programs.
+default flag go/netedns0 { }
+# `GODEBUG` `netedns0=0` for the module's programs.
+default flag go/no-netedns0 { }
+# `GODEBUG` `panicnil=1` for the module's programs.
+default flag go/panicnil { }
+# `GODEBUG` `panicnil=0` for the module's programs.
+default flag go/no-panicnil { }
+# `GODEBUG` `randautoseed=0` for the module's programs.
+default flag go/no-randautoseed { }
+# `GODEBUG` `randseednop=1` for the module's programs.
+default flag go/randseednop { }
+# `GODEBUG` `randseednop=0` for the module's programs.
+default flag go/no-randseednop { }
+# `GODEBUG` `rsa1024min=1` for the module's programs.
+default flag go/rsa1024min { }
+# `GODEBUG` `rsa1024min=0` for the module's programs.
+default flag go/no-rsa1024min { }
+# `GODEBUG` `tarinsecurepath=0` for the module's programs.
+default flag go/no-tarinsecurepath { }
+# `GODEBUG` `tlsmlkem=1` for the module's programs.
+default flag go/tlsmlkem { }
+# `GODEBUG` `tlsmlkem=0` for the module's programs.
+default flag go/no-tlsmlkem { }
+# `GODEBUG` `tlssecpmlkem=1` for the module's programs.
+default flag go/tlssecpmlkem { }
+# `GODEBUG` `tlssecpmlkem=0` for the module's programs.
+default flag go/no-tlssecpmlkem { }
+# `GODEBUG` `tlssha1=1` for the module's programs.
+default flag go/tlssha1 { }
+# `GODEBUG` `tlssha1=0` for the module's programs.
+default flag go/no-tlssha1 { }
+# `GODEBUG` `tracebacklabels=1` for the module's programs.
+default flag go/tracebacklabels { }
+# `GODEBUG` `tracebacklabels=0` for the module's programs.
+default flag go/no-tracebacklabels { }
+# `GODEBUG` `updatemaxprocs=1` for the module's programs.
+default flag go/updatemaxprocs { }
+# `GODEBUG` `updatemaxprocs=0` for the module's programs.
+default flag go/no-updatemaxprocs { }
+# `GODEBUG` `urlstrictcolons=1` for the module's programs.
+default flag go/urlstrictcolons { }
+# `GODEBUG` `urlstrictcolons=0` for the module's programs.
+default flag go/no-urlstrictcolons { }
+# `GODEBUG` `winreadlinkvolume=1` for the module's programs.
+default flag go/winreadlinkvolume { }
+# `GODEBUG` `winreadlinkvolume=0` for the module's programs.
+default flag go/no-winreadlinkvolume { }
+# `GODEBUG` `winsymlink=1` for the module's programs.
+default flag go/winsymlink { }
+# `GODEBUG` `winsymlink=0` for the module's programs.
+default flag go/no-winsymlink { }
+# `GODEBUG` `x509negativeserial=1` for the module's programs.
+default flag go/x509negativeserial { }
+# `GODEBUG` `x509negativeserial=0` for the module's programs.
+default flag go/no-x509negativeserial { }
+# `GODEBUG` `x509rsacrt=1` for the module's programs.
+default flag go/x509rsacrt { }
+# `GODEBUG` `x509rsacrt=0` for the module's programs.
+default flag go/no-x509rsacrt { }
+# `GODEBUG` `x509sha256skid=1` for the module's programs.
+default flag go/x509sha256skid { }
+# `GODEBUG` `x509sha256skid=0` for the module's programs.
+default flag go/no-x509sha256skid { }
+# `GODEBUG` `x509sslcertoverrideplatform=1` for the module's programs.
+default flag go/x509sslcertoverrideplatform { }
+# `GODEBUG` `x509sslcertoverrideplatform=0` for the module's programs.
+default flag go/no-x509sslcertoverrideplatform { }
+# `GODEBUG` `x509usefallbackroots=1` for the module's programs.
+default flag go/x509usefallbackroots { }
+# `GODEBUG` `x509usepolicies=1` for the module's programs.
+default flag go/x509usepolicies { }
+# `GODEBUG` `x509usepolicies=0` for the module's programs.
+default flag go/no-x509usepolicies { }
+# `GODEBUG` `zipinsecurepath=0` for the module's programs.
+default flag go/no-zipinsecurepath { }
+
+####################### Target types #######################
+
+#
+# A Go module, named by its module path (`go_module example.com/hello { … }`).
+# Its go.mod is written for it, so `srcs` holds none. Read under `sources` it
+# is its source package, which is what a module depending on it compiles;
+# built, it is the module built as the main module, each main package's binary
+# named by its directory; `fabr run` runs one of them; `fabr test` runs its
+# tests with `go test`. A module's version on a proxy (`@go:<module>:<version>`)
+# is one too, built, run and tested from the sources the proxy publishes.
+#
+
+targetdef go_module {
+    # The module's files: its Go sources and tests, and any file they embed or
+    # read (`testdata/`).
+    srcs = FILES;
+    # The modules the sources import, a `go<version>` flag, and `GODEBUG`
+    # flags (`go/panicnil`, `go/no-http2client`).
+    deps = PACKAGES;
+}
+
+#
+# A program: the main package of a Go module, built into a binary named as
+# the target is. The module is the one `srcs` names, or, where `srcs` holds Go
+# sources, a module of the program's own, named as the target is.
+#
+
+targetdef go_program {
+    # What the program is built from: one module (a `go_module`, or a module
+    # published to a proxy, `@go:golang.org/x/tools:v0.47.0`), or the
+    # program's own Go sources and any file they embed or read.
+    srcs = REQUIRED PACKAGES;
+    # Requirements the build takes as its main module's own; for the
+    # program's own sources, the modules they import, a `go<version>` flag
+    # and `GODEBUG` flags.
+    deps = PACKAGES;
+    # The directory of the main package within the module (`cmd/server`); the
+    # module's root by default.
+    main = STRING;
+    # Arguments given the program, before any its caller gives.
+    args = STRING;
+    # Environment variables the program is launched with.
+    env = MAP;
+}
+
+#
+# Go toolchain releases, from go.dev: `@gotoolchain:1.27.4` is that release for
+# the target platform, and `@gotoolchain:1.27.4:go` its `go` command. A minor
+# version alone names its lowest stable release (`@gotoolchain:1.26`);
+# `fabr ls @gotoolchain` lists them. fabr declares `@gotoolchain` for you;
+# declaring it yourself points it at a mirror:
+#
+#     go_toolchain @gotoolchain { url = "https://go.example.com/dl/"; }
+#
+
+targetdef go_toolchain {
+    # The URL go.dev's download page is served under.
+    url = REQUIRED STRING;
+}
+
+#
+# Go modules, from a module proxy: `@go:golang.org/x/sync:v0.21.0` is that
+# version of the module, and requires it or later; built, run or tested, it is
+# that version as a `go_module`. A module named with no version
+# (`fabr ls @go:golang.org/x/sync`) lists its versions.
+#
+
+targetdef go_repository {
+    # The URL the module proxy is served under.
+    url = REQUIRED STRING;
+    # The URL of the checksum database each module is checked against; unset,
+    # modules are taken as the proxy serves them, unchecked.
+    checksum_url = STRING;
+}
+
+####################### Repository ##########################
+
+#
+# Go releases, from go.dev.
+#
+
+default go_toolchain @gotoolchain {
+    url = "https://go.dev/dl/";
+}
+
+#
+# Go modules, from the Go module mirror, checked against the Go checksum
+# database.
+#
+
+default go_repository @go {
+    url = "https://proxy.golang.org";
+    checksum_url = "https://sum.golang.org";
+}
+
+#
+# How the Go target types are built, and the Go repository types made.
+#
+rule go_module m<BUILD_OPERATION=sources> = @fabr-build/go:rules/SourcesGoModule;
+rule go_module m<BUILD_OPERATION=build> = @fabr-build/go:rules/BuildGoModule;
+rule go_module m<BUILD_OPERATION=run> = @fabr-build/go:rules/RunGoModule;
+rule go_module m<BUILD_OPERATION=test> = @fabr-build/go:rules/TestGoModule;
+rule go_program p<BUILD_OPERATION=sources> = @fabr-build/go:rules/SourcesGoProgram;
+rule go_program p<BUILD_OPERATION=build> = @fabr-build/go:rules/BuildGoProgram;
+rule go_program p<BUILD_OPERATION=run> = @fabr-build/go:rules/RunGoProgram;
+
+repository go_toolchain = @fabr-build/go:GoToolchain;
+repository go_repository = @fabr-build/go:GoRepository;

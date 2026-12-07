@@ -532,7 +532,8 @@ a registry package of that name, and `mylib?` allows it alongside one. See
 [Packages built in your project](/reference/js/dependencies/#packages-built-in-your-project).
 A marker is the last character of a reference, written unquoted, before or after a
 [`<k=v>` constraint](#constraints) (`mylib!<BUILD_TYPE=release>` or
-`mylib<BUILD_TYPE=release>!`). On a target, it is read as a marker only where the rest is the
+`mylib<BUILD_TYPE=release>!`), and before or after a [rename](#projection-and-renaming)
+(`@npm:x:1.0.0! -> y` or `@npm:x:1.0.0 -> y!`), but not both. On a target, it is read as a marker only where the rest is the
 exact name of a declared target; anywhere else a `?` is a wildcard and a `!` part of the name.
 Quoted, either character is part of the name (`"mylib!"` names a file). A marker on a reference
 that selects files of a package (`@npm:pkg:1.2.3!:lib/x.js`) is an error: files are no package.

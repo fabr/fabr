@@ -24,7 +24,7 @@ import { FileSet } from "../core/FileSet";
 import { FileSetRef } from "../core/FileSetRef";
 import { Materialized, SourceRef } from "../core/Namespace";
 import { ResolvableRef } from "../core/ResolvableRef";
-import { checked, materializeLists, MissingEntry, ResolvedLists, resolveListsFor } from "./CollectionPoint";
+import { checked, intransitively, materializeLists, MissingEntry, ResolvedLists, resolveListsFor } from "./CollectionPoint";
 import { Conflicts } from "../resolver/StrictCollection";
 import type { ResolvedCollection } from "../resolver/Types";
 import { Builds, PackageFileSet, Dependency, NodeRequirements, ResolvedNode, UsedFor } from "../core/PackageFileSet";
@@ -148,6 +148,9 @@ export interface ResolutionSpec<B extends Requirements = Requirements, R extends
   /** True where versions that conflict among the requirements do not refuse
    * the target, as for a program's sealed install. */
   readonly permissive?: boolean;
+  /** True where the requirements' resolution is intransitive
+   * ({@link ResolutionContext.intransitive}). */
+  readonly intransitive?: boolean;
   /** True where a requirement's own entry with no answer in the configuration
    * (a target with no rule for its operation, a reference its repository has
    * no entry for, a `NoEntryError`) is left out rather than failing the
@@ -439,7 +442,7 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
         groups.map(group => {
           const [{ at }] = group;
           return resolveListsFor(
-            target,
+            spec.intransitive === true ? intransitively(target) : target,
             group.map(({ usage }) => usage),
             at.map(index => lists[index]),
             at.map(index => readings[index] !== "contained"),

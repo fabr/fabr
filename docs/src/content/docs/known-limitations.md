@@ -1,11 +1,11 @@
 ---
 title: Known limitations
-description: What a JavaScript, TypeScript or Java project may rely on that fabr can't do yet, and the rough edges in what it does — shell scripts' programs, optional npm dependencies and cache concurrency.
+description: What a JavaScript, TypeScript, Java or Go project may rely on that fabr can't do yet, and the rough edges in what it does — shell scripts' programs, optional npm dependencies and cache concurrency.
 ---
 
-Fabr builds, tests and runs real JavaScript, TypeScript and Java projects, itself included, but it
+Fabr builds, tests and runs real JavaScript, TypeScript, Java and Go projects, itself included, but it
 is under active development. Before you convert a project, check it against the first section of
-this page: it lists what a project coming from npm, Maven or Gradle may rely on that fabr can't do
+this page: it lists what a project coming from npm, Maven, Gradle or the `go` command may rely on that fabr can't do
 yet, each entry linking to the page with the details. The second section lists the places where
 fabr's present behaviour falls short of what it intends, with a workaround for each.
 
@@ -31,16 +31,28 @@ Your project can't be converted as it stands if it relies on any of these.
   see [Compiling](/reference/java/compiling/#not-supported).
 - **Publishing to Maven Central**; see [Publishing](/reference/java/publishing/#not-supported).
 
+**Go**
+
+- **cgo**: every build sets `CGO_ENABLED=0`; see
+  [Building and running](/reference/go/building/#known-issues).
+- **Private modules** are read only through a module proxy, never straight from version control as
+  `GOPRIVATE` makes `go` do; see [Private modules](/reference/go/dependencies/#private-modules).
+- **Workspaces** (`go.work`) and **`tool` directives**; see
+  [Building and running](/reference/go/building/#known-issues).
+- **Flags for `go build` and `go test`**, such as `-tags`, `-ldflags=-X`, `-race` or `-short`; see
+  [Building and running](/reference/go/building/#known-issues) and
+  [Testing](/reference/go/testing/#known-issues).
+
 ## Rough edges
 
-| Limitation | Effect |
-|---|---|
-| [Programs a shell script starts are not tracked](#programs-a-shell-script-starts-are-not-tracked) | A different version of a program a script runs can change results without fabr noticing. |
-| [Optional dependencies required as `*` are dropped](#optional-npm-dependencies-required-only-as--are-left-out-silently) | Such a dependency is missing, with no warning. |
-| [No lock between fabr processes](#concurrent-fabr-processes-duplicate-work-rather-than-sharing-it) | Two builds at once may each do the same work; deleting the cache under `fabr run` removes the running program. |
+| Limitation                                                                                                                           | Effect                                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| [Programs a shell script starts are not tracked](#programs-a-shell-script-starts-are-not-tracked)                                    | A different version of a program a script runs can change results without fabr noticing.                                            |
+| [Optional dependencies required as `*` are dropped](#optional-npm-dependencies-required-only-as--are-left-out-silently)              | Such a dependency is missing, with no warning.                                                                                      |
+| [No lock between fabr processes](#concurrent-fabr-processes-duplicate-work-rather-than-sharing-it)                                   | Two builds at once may each do the same work; deleting the cache under `fabr run` removes the running program.                      |
 | [A default import can be read too early in an import cycle](#a-default-import-of-a-package-can-be-read-too-early-in-an-import-cycle) | In ES-module output, a cycle that reads a package's default import before its module has started running throws a `ReferenceError`. |
-| [Browsers need the machine's own libraries](#browsers-need-the-machines-own-libraries) | On Linux, a browser fails to start where the machine lacks a library it needs, and a library change goes unnoticed. |
-| [On Windows, processes, file modes and links fall short](#on-windows-processes-file-modes-and-links-fall-short) | A step's leftover processes outlive it; executable modes are lost; incremental builds can need Developer Mode. |
+| [Browsers need the machine's own libraries](#browsers-need-the-machines-own-libraries)                                               | On Linux, a browser fails to start where the machine lacks a library it needs, and a library change goes unnoticed.                 |
+| [On Windows, processes, file modes and links fall short](#on-windows-processes-file-modes-and-links-fall-short)                      | A step's leftover processes outlive it; executable modes are lost; incremental builds can need Developer Mode.                      |
 
 ### Programs a shell script starts are not tracked
 

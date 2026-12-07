@@ -38,7 +38,15 @@ import { INamespaceMatch, isNamespace, matchAt, Namespace, SourceRef } from "../
 import { DefaultNamespace } from "../core/DefaultNamespace";
 import { Reference } from "../core/Reference";
 import { ResolvableRef } from "../core/ResolvableRef";
-import { dependencyName, isPackage, ownRequirements, PackageFileSet, ResolvedNode, UsedFor } from "../core/PackageFileSet";
+import {
+  dependencyName,
+  isPackage,
+  ownRequirements,
+  PackageFileSet,
+  reachablePackages,
+  ResolvedNode,
+  UsedFor,
+} from "../core/PackageFileSet";
 import { buildOperation, describeOperation, prepareOperation, resolvedName } from "../Fabr";
 import { materializeTargets, TargetRef, TargetSource } from "../core/TargetRef";
 import { PublishableFileSet } from "../core/PublishableFileSet";
@@ -51,7 +59,7 @@ import { HostLink } from "../core/SymlinkFile";
 import hostSearchPath from "../rules/HostSearchPath";
 import { makeRewrite, Name } from "../core/Name";
 import { SecureString } from "../core/SecureString";
-import { renderProvenance } from "../core/Provenance";
+import { describeProvenance, renderProvenance } from "../core/Provenance";
 import {
   ConflictError,
   CycleError,
@@ -89,6 +97,7 @@ import {
   FILES_OPERATION,
   FILES_OVERRIDE,
   HOST,
+  SOURCES_OVERRIDE,
   TARGET,
 } from "../model/Constraints";
 import { PERMISSIVE_RESOLUTION, sidedNodes } from "./CollectionPoint";
@@ -96,7 +105,7 @@ import { DESCRIPTION_FILE, describeTarget, descriptionFile, toDescription } from
 import { SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { PackageFormat } from "../resolver/PackageFormat";
 import { Requirement } from "../resolver/Types";
-import { instantiatePackage, publishesNothingFor, vendPackageRef, getTargetRef } from "../resolver/PackageResolver";
+import { instantiatePackage, publishesNothingFor, vendPackageRef } from "../resolver/PackageResolver";
 import { dependenciesOn } from "../core/ResolvableRef";
 import { RepositoryReader } from "../core/RepositoryReader";
 import { IncompleteRef } from "../core/IncompleteRef";
@@ -265,6 +274,20 @@ testRules.push(
           })
         )
         .then(descriptionFile),
+  })
+);
+/* A `test_carrier` whose requirements' resolution is intransitive. */
+testRules.push(
+  defineRule({
+    type: "test_intransitive",
+    properties: { [BUILD_OPERATION]: "build" },
+    requirements: context => Computable.resolve({ build: { dependencies: context.getPackageProperty("deps") }, intransitive: true }),
+    evaluateResolved: (context, requirements) =>
+      requirements
+        .packages("dependencies")
+        .then(
+          dependencies => new PackageFileSet(new Map([["mode.txt", MemoryFile.from("m")]]), context.name, undefined, dependencies)
+        ),
   })
 );
 /* A program, which has a rule under `run` alone, and describes its `deps`, read under build, as its sources. */
@@ -750,6 +773,8 @@ const REGISTRY_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
   },
 };
 const readerRequirements = new Map<string, Requirement[]>();
+/* Every `<pkg>@<version>` whose requirements a TestReader says are its complete list. */
+const completeLists = new Set<string>();
 /* Every `<pkg>@<version> <usage>` a TestReader was asked the requirements of. */
 const requirementsAsked: string[] = [];
 class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverConstraint> {
@@ -760,7 +785,7 @@ class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     public readonly operation: string,
     public readonly name: string,
     /** The context of its declaration, which its versions are resolved as targets in under `run`. */
-    private readonly context?: TargetContext
+    protected readonly context?: TargetContext
   ) {}
 
   public getPrefixMatches(name: Name): INamespaceMatch[] {
@@ -768,22 +793,13 @@ class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     return [{ name: "", retainedPrefix: "", rest: Name.fromLiteral(""), ref: this.lookup(name) }];
   }
 
-  public lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
-    return this.asTarget(vendPackageRef(this, REGISTRY_FORMAT, name));
+  public lookup(name: Name): ResolvableRef | IncompleteRef {
+    return vendPackageRef(this, this.format, name);
   }
 
-  /** @return `vended`, under `run` as the target of the version it names. */
-  protected asTarget(vended: ResolvableRef | IncompleteRef): ResolvableRef | IncompleteRef | TargetRef {
-    return this.operation === "run"
-      ? getTargetRef(vended, identity =>
-          this.context!.getTargetRef(`${this.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)))
-        )
-      : vended;
-  }
-
-  /** Get the target a version is: a `test_version` of no properties, whose `run` rule makes the program of its `data.txt`. */
-  public getTarget(name: string): SyntheticTarget {
-    return { type: "test_version", name: `${this.name}:${name}`, properties: {} };
+  /** Get the target a version is under `run`: a `test_version` of no properties, whose `run` rule makes the program of its `data.txt`. */
+  public getTarget(name: string): SyntheticTarget | undefined {
+    return this.operation === "run" ? { type: "test_version", name: `${this.name}:${name}`, properties: {} } : undefined;
   }
 
   public getPublishRef(name: Name): never {
@@ -806,8 +822,13 @@ class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     return Computable.resolve(new PackageFileSet(new Map([[`${pkg}/data.txt`, MemoryFile.from(pkg)]]), pkg, versionToString(version)));
   }
 
+  /** @return true if `completeLists` holds `<pkg>@<version>`, otherwise false. */
+  public listsEveryRequirement(pkg: string, version: SemverVersion): Computable<boolean> {
+    return Computable.resolve(completeLists.has(`${pkg}@${versionToString(version)}`));
+  }
+
   /** Resolve a version under `doc` to one page for the version, and refuse it
-   * under `sources`; under any other operation, to itself. */
+   * under `sources`; under `run`, to its target; under any other operation, to itself. */
   public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
     const { operation } = this;
     const { packageName: pkg, version } = selection;
@@ -820,7 +841,7 @@ class TestReader implements Namespace, RepositoryReader<SemverVersion, SemverCon
     if (operation === "sources") {
       return Computable.reject(publishesNothingFor(this, pkg, operation));
     }
-    return Computable.resolve(selection);
+    return this.context === undefined ? Computable.resolve(selection) : this.context.resolveVersionTarget(this, selection);
   }
 
   /** Answer a variant with one file naming it. */
@@ -854,6 +875,35 @@ testRules.push(
   })
 );
 
+/* A reader shaped as a Go module proxy: a version is its sources under
+ * `sources`, and under any other operation a `test_module` built from them. */
+class TestSourcesReader extends TestReader {
+  public override getTarget(name: string): SyntheticTarget | undefined {
+    return this.operation === "sources" ? undefined : { type: "test_module", name: `${this.name}:${name}`, properties: {} };
+  }
+
+  public override resolve(selection: ResolvedNode): Computable<ResolvedNode> {
+    return this.context!.resolveVersionTarget(this, selection);
+  }
+}
+/* A `test_module` under `build`: `built.txt`, naming each package of its
+ * sources' closure at the version it compiles against. */
+testRules.push(
+  defineRule({
+    type: "test_module",
+    properties: { [BUILD_OPERATION]: "build" },
+    requirements: context => ({ build: { module: context.getPackageSelf(SOURCES_OVERRIDE) }, result: "files" }),
+    evaluateMaterialized: (_context, { module }) => {
+      const roots = module.filter((source): source is PackageFileSet => source instanceof PackageFileSet);
+      const closure = reachablePackages(roots).map(pkg => `${pkg.packageName}@${pkg.version}`);
+      return new FileSet(new Map([["built.txt", MemoryFile.from(closure.sort().join(" "))]]));
+    },
+  })
+);
+registerRepositoryProvider("test_sources_reader", context =>
+  Computable.resolve(new TestSourcesReader(`${context.name}#${++readers}`, context.operation, context.name, context))
+);
+
 /* A reader whose references must state a version, as npm's must: a name with
  * none is not yet a complete reference. */
 const VERSIONED_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
@@ -876,8 +926,8 @@ const VERSIONED_FORMAT: PackageFormat<SemverVersion, SemverConstraint> = {
 class TestVersionedReader extends TestReader {
   public override readonly format = VERSIONED_FORMAT;
 
-  public override lookup(name: Name): ResolvableRef | IncompleteRef | TargetRef {
-    return this.asTarget(vendPackageRef(this, VERSIONED_FORMAT, name));
+  public override lookup(name: Name): ResolvableRef | IncompleteRef {
+    return vendPackageRef(this, VERSIONED_FORMAT, name);
   }
 }
 registerRepositoryProvider("test_versioned_reader", context =>
@@ -1375,6 +1425,78 @@ describe("BuildContext", () => {
       expect(described?.getFile(DESCRIPTION_FILE)).to.not.equal(undefined);
     } finally {
       readerRequirements.delete("cx-raiser@1.0.0");
+    }
+  });
+
+  it("reads no further below a complete list for a target whose resolution is intransitive", async () => {
+    readerRequirements.set("pa@1.0.0", [{ name: "pb", versionConstraint: "^1.0.0" }]);
+    readerRequirements.set("pb@1.0.0", [{ name: "pc", versionConstraint: "^1.0.0" }]);
+    completeLists.add("pa@1.0.0");
+    try {
+      const errors: string[] = [];
+      const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+      const input =
+        "MODE = m;\ntargetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_carrier { deps = PACKAGES; }\n" +
+        "targetdef test_intransitive { deps = PACKAGES; }\ntest_carrier transitive { deps = @reg:pa:1.0.0; }\n" +
+        "test_intransitive intransitive { deps = @reg:pa:1.0.0; }\n";
+      const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
+      expect(errors).to.deep.equal([]);
+      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+      const closure = async (name: string): Promise<string[]> => {
+        const [built] = await config.materialize(writtenOnCommandLine(name));
+        return reachablePackages([built as FileSet])
+          .map(pkg => `${pkg.packageName}@${pkg.version}`)
+          .sort();
+      };
+      expect(await closure("transitive")).to.deep.equal(["pa@1.0.0", "pb@1.0.0", "pc@1.0.0", "transitive@undefined"]);
+      expect(await closure("intransitive")).to.deep.equal(["intransitive@undefined", "pa@1.0.0", "pb@1.0.0"]);
+    } finally {
+      readerRequirements.delete("pa@1.0.0");
+      readerRequirements.delete("pb@1.0.0");
+      completeLists.clear();
+    }
+  });
+
+  it("ships the version a collection forces in place of the one a catalog member it uses was bound to", async () => {
+    readerRequirements.set("ca@1.0.0", [{ name: "cs", versionConstraint: "^1.1.0" }]);
+    try {
+      const errors: string[] = [];
+      const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+      const input =
+        "MODE = m;\ntargetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_catalog { deps = PACKAGES; }\n" +
+        "test_catalog @fcat { deps = @reg:ca:1.0.0; }\ntargetdef test_carrier { deps = PACKAGES; }\n" +
+        "test_carrier forcing { deps = @fcat:ca @reg:cs:1.0.0!; }\n";
+      const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
+      expect(errors).to.deep.equal([]);
+      const [built] = await model
+        .getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution)
+        .materialize(writtenOnCommandLine("forcing"));
+      expect(
+        reachablePackages([built as FileSet])
+          .map(pkg => `${pkg.packageName}@${pkg.version}`)
+          .sort()
+      ).to.deep.equal(["ca@1.0.0", "cs@1.0.0", "forcing@undefined"]);
+    } finally {
+      readerRequirements.delete("ca@1.0.0");
+    }
+  });
+
+  it("reads a package's files as its build, whatever versions its own collection sanctioned", async () => {
+    readerRequirements.set("fa@1.0.0", [{ name: "fc", versionConstraint: "^1.0.0" }]);
+    readerRequirements.set("fb@1.0.0", [{ name: "fc", versionConstraint: "^2.0.0" }]);
+    try {
+      const errors: string[] = [];
+      const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+      const input =
+        "MODE = m;\ntargetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_carrier { deps = PACKAGES; }\n" +
+        "test_carrier forked { deps = @reg:fa:1.0.0 @reg:fb:1.0.0 @reg:fc:1.0.0? @reg:fc:2.0.0?; }\n";
+      const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
+      expect(errors).to.deep.equal([]);
+      const files = await model.getConfig(FILES_OVERRIDE, execution).materialize(writtenOnCommandLine("forked"));
+      expect(files.flatMap(set => [...(set as FileSet)].map(([name]) => name))).to.deep.equal(["mode.txt"]);
+    } finally {
+      readerRequirements.delete("fa@1.0.0");
+      readerRequirements.delete("fb@1.0.0");
     }
   });
 
@@ -3397,10 +3519,10 @@ describe("BuildContext", () => {
       expect(errors).to.deep.equal([]);
       requirementsAsked.length = 0;
       await model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), splitExecution).materialize(writtenOnCommandLine("app"));
-      expect(requirementsAsked.filter(asked => asked.startsWith("lib@") || asked.startsWith("proc@")).sort()).to.deep.equal([
-        "lib@1.0.0 run",
-        "proc@1.0.0 run",
-      ]);
+      /* The version and its program each resolve the tool's closure: both for run. */
+      expect(
+        [...new Set(requirementsAsked.filter(asked => asked.startsWith("lib@") || asked.startsWith("proc@")))].sort()
+      ).to.deep.equal(["lib@1.0.0 run", "proc@1.0.0 run"]);
     });
 
     it("carries each requirement an instance declares for one usage to a collection of that usage alone", async () => {
@@ -5865,6 +5987,113 @@ describe("a reference to a target", () => {
     ]);
   });
 
+  it("resolves a reader's references under sources together, each version with the versions it requires", async () => {
+    const log = new LogFormatter(LogLevel.Info, () => undefined);
+    const model = toBuildModel(
+      [parseBuildString(EMPTY_FILESET, "TEST.fabr", "targetdef test_sources_reader { }\ntest_sources_reader @src { }\n", log)],
+      log,
+      testContributions
+    );
+    readerRequirements.set("srcpkg@1.2.0", [{ name: "srcdep", versionConstraint: "^1.0.0" }]);
+    const config = model.getConfig(Constraints.of({}), execution);
+    const [node] = (await config.resolve(writtenOnCommandLine("@src:srcpkg:1.2.0<BUILD_OPERATION=sources>"))).denoted;
+    expect(node).to.be.instanceOf(ResolvedNode);
+    expect((node as ResolvedNode).dependencies.map(dep => `${dep.package?.packageName}@${dep.package?.version}`)).to.deep.equal([
+      "srcdep@1.0.0",
+    ]);
+  });
+
+  it("answers a catalog member under sources as its reader answers the version, as a reference to it is", async () => {
+    const log = new LogFormatter(LogLevel.Info, () => undefined);
+    const model = toBuildModel(
+      [
+        parseBuildString(
+          EMPTY_FILESET,
+          "TEST.fabr",
+          "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_catalog { deps = PACKAGES; }\ntest_catalog @pcat { deps = @reg:pfoo:1.0.0; }\n",
+          log
+        ),
+      ],
+      log,
+      testContributions
+    );
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    for (const name of ["@reg:pfoo:1.0.0<BUILD_OPERATION=sources>", "@pcat:pfoo<BUILD_OPERATION=sources>"]) {
+      const refused = await config.materialize(writtenOnCommandLine(name)).then(
+        () => "built",
+        (err: unknown) => String(err)
+      );
+      expect(refused, name).to.match(/publishes nothing for 'sources' beside pfoo/);
+    }
+  });
+
+  it("reads a catalog member a reader makes a target of as its sources under sources, and builds it as its version builds", async () => {
+    const log = new LogFormatter(LogLevel.Info, () => undefined);
+    const model = toBuildModel(
+      [
+        parseBuildString(
+          EMPTY_FILESET,
+          "TEST.fabr",
+          "targetdef test_sources_reader { }\ntest_sources_reader @src { }\ntargetdef test_module { }\n" +
+            "targetdef test_catalog { deps = PACKAGES; }\ntest_catalog @modcat { deps = @src:modlib:1.0.0 @src:moddep:1.2.0; }\n",
+          log
+        ),
+      ],
+      log,
+      testContributions
+    );
+    readerRequirements.set("modlib@1.0.0", [{ name: "moddep", versionConstraint: "^1.0.0" }]);
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+    const member = writtenOnCommandLine("@modcat:modlib<BUILD_OPERATION=sources>");
+    const [node] = (await config.resolve(member)).denoted;
+    /* Its requirement bound as the catalog bound it. */
+    expect((node as ResolvedNode).dependencies.map(dep => `${dep.package?.packageName}@${dep.package?.version}`)).to.deep.equal([
+      "moddep@1.2.0",
+    ]);
+    const [sources] = await config.materialize(member);
+    expect([sources instanceof PackageFileSet, (sources as PackageFileSet).packageName]).to.deep.equal([true, "modlib"]);
+    /* Built, it is the version itself, its requirements its own. */
+    const built = await config.materialize(writtenOnCommandLine("@modcat:modlib"));
+    expect(
+      await FileSet.unionAll(...(built as FileSet[]))
+        .getFile("built.txt")
+        ?.readString()
+    ).to.equal("moddep@1.0.0 modlib@1.0.0");
+  });
+
+  it("builds a catalog member a reader makes a target of at the version the catalog selected", async () => {
+    const log = new LogFormatter(LogLevel.Info, () => undefined);
+    const model = toBuildModel(
+      [
+        parseBuildString(
+          EMPTY_FILESET,
+          "TEST.fabr",
+          "targetdef test_sources_reader { }\ntest_sources_reader @src { }\ntargetdef test_module { }\n" +
+            "targetdef test_catalog { deps = PACKAGES; }\ntest_catalog @raisecat { deps = @src:rlib:^1.0.0 @src:rraiser:1.0.0; }\n",
+          log
+        ),
+      ],
+      log,
+      testContributions
+    );
+    readerRequirements.set("rraiser@1.0.0", [{ name: "rlib", versionConstraint: "^1.1.0" }]);
+    readerRequirements.set("rlib@1.1.0", [{ name: "rdep", versionConstraint: "^1.0.0" }]);
+    try {
+      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+      /* `rlib` is required from 1.0.0, and the catalog selects 1.1.0 for it, so its member is that
+       * version, built as it builds alone. */
+      const built = await config.materialize(writtenOnCommandLine("@raisecat:rlib"));
+      expect(
+        await FileSet.unionAll(...(built as FileSet[]))
+          .getFile("built.txt")
+          ?.readString()
+      ).to.equal("rdep@1.0.0 rlib@1.1.0");
+    } finally {
+      readerRequirements.delete("rraiser@1.0.0");
+      readerRequirements.delete("rlib@1.1.0");
+    }
+  });
+
   it("answers a reader's reference under doc with what its version publishes, and refuses one it publishes nothing for", async () => {
     const log = new LogFormatter(LogLevel.Info, () => undefined);
     const model = toBuildModel(
@@ -6222,6 +6451,19 @@ registerRule("test_global_reader", {}, context =>
 describe("rules written in .fabr", () => {
   /* Makes a `lintable` of its own, as a rule's code makes a sub-target. */
   registerRule("test_maker", {}, context => context.subTarget("lintable", { content: "made" }));
+  /* A `test_selfbuild` is `f.txt` under `build`; under `run`, its own build,
+   * resolved under `build` by its name, as a program's run rule reaches it. */
+  registerRule("test_selfbuild", { [BUILD_OPERATION]: "build" }, () =>
+    Computable.resolve(new FileSet(new Map([["f.txt", MemoryFile.from("built")]])))
+  );
+  testRules.push(
+    defineRule({
+      type: "test_selfbuild",
+      properties: { [BUILD_OPERATION]: "run" },
+      requirements: context => ({ run: { self: context.getFileSelf(BUILD_OVERRIDE) } }),
+      evaluateMaterialized: (_context, { self }) => FileSet.unionAll(...self),
+    })
+  );
 
   const DEFS =
     "targetdef lintable { content = STRING; srcs = FILES; defs = MAP; }\n" +
@@ -6231,6 +6473,7 @@ describe("rules written in .fabr", () => {
     "targetdef test_package { }\n" +
     "targetdef test_map { defines = MAP; }\n" +
     "targetdef test_maker { }\n" +
+    "targetdef test_selfbuild { }\n" +
     "default FLAVOR = plain;\n";
 
   /** Make the model of `input`, with the targetdefs the tests use, failing on any error it reports. */
@@ -6268,6 +6511,58 @@ describe("rules written in .fabr", () => {
         (err: Error) => err
       );
   }
+
+  it("names what a version a repository states as a target builds by the version", async () => {
+    const model = modelOf(
+      "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_version { }\n" +
+        "rule test_version v<BUILD_OPERATION=run, FLAVOR=made> = inner { test_file inner { content = made; } }\n"
+    );
+    const [made] = await model
+      .getConfig(Constraints.of({ [BUILD_OPERATION]: "run", FLAVOR: "made" }), execution)
+      .materialize(writtenOnCommandLine("@reg:pkg:1.0.0"));
+    expect(describeProvenance((made as FileSet).origin)).to.equal("@reg:pkg:1.0.0");
+  });
+
+  it("refuses a rename on a version under run, whose program is no package", async () => {
+    const model = modelOf("targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_version { }\n");
+    try {
+      await model
+        .getConfig(Constraints.of({ [BUILD_OPERATION]: "run" }), execution)
+        .materialize(writtenOnCommandLine("@reg:pkg:1.0.0 -> other"));
+      expect.fail("expected the rename to be refused");
+    } catch (err) {
+      expect(String(err)).to.match(/does not deliver a package, so there is no name for '-> ' to rename/);
+    }
+  });
+
+  it("names a version a repository states as a target by the block's parameter, in another configuration", async () => {
+    const model = modelOf(
+      "targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_version { }\n" +
+        "rule test_version v<BUILD_OPERATION=run, FLAVOR=block> = v<BUILD_OPERATION=build>:pkg/data.txt { }\n"
+    );
+    expect(await textOf(model, "@reg:pkg:1.2.0", "pkg/data.txt", { [BUILD_OPERATION]: "run", FLAVOR: "block" })).to.equal("pkg");
+  });
+
+  it("resolves a block's target by its name in the block, where its rule reaches it under another operation", async () => {
+    /* The block in a file of its own, as a plugin's is, apart from the target it matches. */
+    const errors: string[] = [];
+    const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+    const model = toBuildModel(
+      [
+        parseBuildString(EMPTY_FILESET, "TEST.fabr", DEFS + "lintable a { }\n", logger),
+        parseBuildString(
+          EMPTY_FILESET,
+          "RULES.fabr",
+          "rule lintable pkg<BUILD_OPERATION=run> = inner { test_selfbuild inner { } }\n",
+          logger
+        ),
+      ],
+      logger,
+      testContributions
+    );
+    expect(errors).to.deep.equal([]);
+    expect(await textOf(model, "a", "f.txt", { [BUILD_OPERATION]: "run" })).to.equal("built");
+  });
 
   it("gives the block's targets its own declaration of a global, in place of the file's", async () => {
     const model = modelOf(
@@ -6353,6 +6648,13 @@ describe("rules written in .fabr", () => {
         "rule lintable pkg<FLAVOR=plain> = pkg<FLAVOR=lint> { }\nrule lintable pkg<FLAVOR=lint> = held { test_holds held { deps = pkg.srcs; } }\n"
       )
     ).to.deep.equal(["extends"]);
+  });
+
+  it("resolves a reader's variant under run as the target of the variant, not of its package", async () => {
+    const model = modelOf("targetdef test_reader { }\ntest_reader @reg { }\ntargetdef test_version { }\n");
+    const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "run" }), execution);
+    const [node] = (await config.resolve(writtenOnCommandLine("@reg:pkg/linux:1.0.0"))).denoted;
+    expect((node as ResolvedNode).packageName).to.equal("@reg:pkg/linux:1.0.0");
   });
 
   it("installs a reader package's variant as a package of its own, at the version selected for the package", async () => {

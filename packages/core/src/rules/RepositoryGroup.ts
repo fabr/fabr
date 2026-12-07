@@ -32,7 +32,6 @@ import { versionNames, resolveSelection } from "../resolver/PackageResolver";
 import { contentPackageMember } from "./ContentPackage";
 import { IncompleteRef } from "../core/IncompleteRef";
 import { NamespaceRef } from "../core/NamespaceRef";
-import { TargetRef } from "../core/TargetRef";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 import type { SyntheticTarget } from "../context/TargetContext";
 
@@ -170,22 +169,13 @@ export class RepositoryGroup<V, C> extends DefaultRepository<V, C> {
     return this.context.name;
   }
 
-  /** Get the target the version `identity` is under `run`, named under the group ({@link getTarget}). */
-  protected versionTarget(identity: string): TargetRef {
-    return this.context.getTargetRef(`${this.groupName}:${identity}`, () =>
-      Computable.resolve(identity).then(written => this.getTarget(written))
-    );
-  }
-
-  /** Get the target the version `name` is, named under the group, as
-   * {@link targetMember} makes it. Throws where no member makes one. */
-  public getTarget(name: string): SyntheticTarget {
+  /** Get the target the version `name` is under this instance's operation, named under the
+   * group, as {@link targetMember} states it; undefined where it states
+   * none. */
+  public getTarget(name: string): SyntheticTarget | undefined {
     const member = this.targetMember(this.format.splitReference(Name.fromLiteral(name)).name);
     const target = member?.getTarget?.(name);
-    if (target === undefined) {
-      throw new FabrError(`${this.groupName} has no member that runs '${name}'`);
-    }
-    return { ...target, name: `${this.groupName}:${name}` };
+    return target === undefined ? undefined : { ...target, name: `${this.groupName}:${name}` };
   }
 
   /** List a package's versions as the member it routes to lists them.
@@ -258,6 +248,15 @@ export class RepositoryGroup<V, C> extends DefaultRepository<V, C> {
     return member instanceof Error ? Computable.reject(member) : member.getRequirements(pkg, version, usage);
   }
 
+  /** @return true if the member `pkg` routes to says `pkg` at `version` lists every requirement, otherwise false. */
+  public listsEveryRequirement(pkg: string, version: V): Computable<boolean> {
+    const member = this.routed(pkg);
+    if (member instanceof Error) {
+      return Computable.reject(member);
+    }
+    return member.listsEveryRequirement?.(pkg, version) ?? Computable.resolve(false);
+  }
+
   public lowestAvailable(pkg: string, constraint: string): Computable<V | undefined> {
     const member = this.memberFor(pkg);
     return member?.lowestAvailable ? member.lowestAvailable(pkg, constraint) : Computable.resolve(undefined);
@@ -268,11 +267,17 @@ export class RepositoryGroup<V, C> extends DefaultRepository<V, C> {
     return member?.availableVersions ? member.availableVersions(pkg) : Computable.resolve(undefined);
   }
 
-  /** Resolve what `selection` is under this group's operation as the member
-   * its name routes to resolves it. Rejects where no route serves it. */
+  /** Resolve what `selection` is under this group's operation: the target
+   * it is, named under the group ({@link getTarget}), else as the member its
+   * name routes to resolves it. Rejects where no route serves it. */
   public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
     const member = this.routed(selection.content.selection?.name ?? selection.packageName);
-    return member instanceof Error ? Computable.reject(member) : resolveSelection(member, selection);
+    if (member instanceof Error) {
+      return Computable.reject(member);
+    }
+    return this.context
+      .resolveVersionTarget(this, selection)
+      .then(node => (node === selection ? resolveSelection(member, selection) : node));
   }
 
   /** Find the member that makes the target of a version of `pkg`: the one its

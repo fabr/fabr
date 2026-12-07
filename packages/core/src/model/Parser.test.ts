@@ -221,6 +221,24 @@ describe("override markers on a name", () => {
     expect(parseName("foo!").toUnmaskedString()).to.equal("foo!");
     expect(parseName("foo!").withoutMarker().toUnmaskedString()).to.equal("foo");
   });
+
+  it("reads one ending a rename as the reference's, as one before it", () => {
+    const after = parseName("@npm:x:1.0.0 -> y!");
+    const before = parseName("@npm:x:1.0.0! -> y");
+    expect([after.getMarker(), after.getRenameTo()?.toUnmaskedString(), after.toUnmaskedString()]).to.deep.equal([
+      "force",
+      "y",
+      before.toUnmaskedString(),
+    ]);
+    expect(parseName("@npm:x:1.0.0 -> y?").getMarker()).to.equal("alternate");
+    /* A constraint on the reference is kept. */
+    const constrained = parseName("mylib<BUILD_TYPE=release> -> y!");
+    expect([constrained.getMarker(), constrained.getConstraints().length]).to.deep.equal(["force", 1]);
+  });
+
+  it("refuses a marker both before and after a rename", () => {
+    expect(() => parseName("@npm:x:1.0.0! -> y!")).to.throw("one override marker");
+  });
 });
 
 describe("Parser Tests", () => {

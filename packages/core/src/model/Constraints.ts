@@ -145,7 +145,8 @@ export const FILES_OPERATION = "files";
 export const DOC_OPERATION = "doc";
 
 /** The `sources` operation: the source tree a target is built from, or the
- * sources a repository publishes beside a package. */
+ * sources a repository publishes for a package, each a package with its
+ * requirements, read under `sources` too. */
 export const SOURCES_OPERATION = "sources";
 
 /**
@@ -170,7 +171,8 @@ export function operationOf(constraints: Constraints): string {
  * ({@link equals}) denote the same one.
  *
  * Make one with {@link of} or {@link with}. The common operation overrides are
- * {@link BUILD_OVERRIDE}, {@link RUN_OVERRIDE} and {@link FILES_OVERRIDE}.
+ * {@link BUILD_OVERRIDE}, {@link RUN_OVERRIDE}, {@link FILES_OVERRIDE} and
+ * {@link SOURCES_OVERRIDE}.
  */
 export class Constraints {
   /** The empty configuration (the ambient default build). */
@@ -256,3 +258,7 @@ export const COMPATIBILITY_OVERRIDE = Constraints.of({ [BUILD_OPERATION]: COMPAT
 /** The override `BUILD_OPERATION=files`, to read a dependency's output files
  *  only (see {@link FILES_OPERATION}). */
 export const FILES_OVERRIDE = Constraints.of({ [BUILD_OPERATION]: FILES_OPERATION });
+
+/** The override `BUILD_OPERATION=sources`, to read a dependency's sources, a
+ *  package with its requirements (see {@link SOURCES_OPERATION}). */
+export const SOURCES_OVERRIDE = Constraints.of({ [BUILD_OPERATION]: SOURCES_OPERATION });

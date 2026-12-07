@@ -22,6 +22,7 @@ import { Computable } from "../core/Computable";
 import { Flag } from "../core/Flag";
 import { ITaskReport } from "../support/Execute";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
+import type { RepositoryReader } from "../core/RepositoryReader";
 import { RepositoryPublishRef } from "../core/RepositoryWriter";
 import { Namespace, SourceRef, writtenSeparator } from "../core/Namespace";
 import { ResolvableRef } from "../core/ResolvableRef";
@@ -36,7 +37,7 @@ import { RunnableArgument, RunnableFileSet } from "../core/RunnableFileSet";
 import { Dependency, Package, PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { Requirement } from "../resolver/Types";
 import type { PackageFormat } from "../resolver/PackageFormat";
-import { declaredRequirement } from "../resolver/PackageResolver";
+import { declaredRequirement, versionName } from "../resolver/PackageResolver";
 import { RuleBlockDefinition } from "../rules/Types";
 import { BUILD_OPERATION, Constraints, operationOf } from "../model/Constraints";
 import { ITargetBuildTask, TaskDescription } from "../model/BuildEvents";
@@ -113,6 +114,12 @@ export abstract class TargetContext {
   /** The target's type. */
   public get type(): string {
     return this.targetDef.name;
+  }
+
+  /** The declaration the target is reported as, in its provenance: its
+   * declared owner's. */
+  public get reportedDeclaration(): ITargetDecl {
+    return this.getDeclaredContext().target;
   }
 
   private readonly ruleStates = new Map<object, unknown>();
@@ -630,6 +637,24 @@ export abstract class TargetContext {
   }
 
   /**
+   * Resolve `selection`, a version `reader` chose, as the target `reader`
+   * states it is under its operation
+   * ({@link RepositoryReader.getTarget}), a target of this configuration
+   * named as the version is (`@npm:semver:7.6.0`), whose node carries the
+   * version's selection; or `selection` itself where `reader` states none.
+   */
+  public resolveVersionTarget(reader: RepositoryReader<unknown, unknown>, selection: ResolvedNode): Computable<ResolvedNode> {
+    const exact = selection.content.selection;
+    const target = reader.getTarget?.(versionName(selection));
+    if (target === undefined) {
+      return Computable.resolve(selection);
+    }
+    return this.getTargetRef(target.name, () => Computable.resolve(target))
+      .resolveTarget()
+      .then(node => (exact === undefined ? node : node.withContent({ ...node.content, selection: exact })));
+  }
+
+  /**
    * Make a reference to `name`, a target of this target's configuration that
    * this target's namespace states. `target` gives what it is: a synthetic
    * target, or a reference to the target it is resolved as, under `name`. It
@@ -706,6 +731,11 @@ export abstract class TargetContext {
    */
   public resolveSelfWithOverrides(overrides: Constraints): Computable<SourceRef[]> {
     return this.ownConfiguration.resolveTarget(this.declaredName, this.stack, overrides);
+  }
+
+  /** Resolve this target in the configuration of `constraints`, as a reference to it written in a rule's block does. */
+  public resolveIn(constraints: Constraints, stack?: IDependencyStack): Computable<SourceRef[]> {
+    return this.ownConfiguration.inConfiguration(constraints).resolveTarget(this.declaredName, stack);
   }
 
   /**
@@ -1000,11 +1030,6 @@ export class DeclaredTargetContext extends TargetContext {
     }));
   }
 
-  /** Resolve this target in the configuration of `constraints`, as a reference to it written in a rule's block does. */
-  public resolveIn(constraints: Constraints, stack?: IDependencyStack): Computable<SourceRef[]> {
-    return this.ownConfiguration.inConfiguration(constraints).resolveTarget(this.declaredName, stack);
-  }
-
   /** Get the configuration of `constraints` this target's names are looked up in. */
   public configurationOf(constraints: Constraints): InternalBuildContext {
     return this.context.inConfiguration(constraints);
@@ -1072,7 +1097,7 @@ export class DeclaredTargetContext extends TargetContext {
   }
 
   public stampProvenance(result: FileSet): FileSet {
-    const step: ITargetOrigin = { kind: TARGET_PROVENANCE, decl: this.getDeclaredContext().target, parent: result.origin };
+    const step: ITargetOrigin = { kind: TARGET_PROVENANCE, decl: this.reportedDeclaration, parent: result.origin };
     return result.withOrigin(step);
   }
 
@@ -1198,6 +1223,15 @@ export class SyntheticTargetContext extends TargetContext {
     return super.resolveSelfWithOverrides(overrides);
   }
 
+  /** Resolve this target by its name in the configuration of `constraints`.
+   * Rejects for a sub-target, which has no name a reference could give. */
+  public resolveIn(constraints: Constraints, stack?: IDependencyStack): Computable<SourceRef[]> {
+    if (this.named === undefined) {
+      return Computable.reject(new FabrError(`'${this.name}' is a target a rule's code made, which a reference cannot name`));
+    }
+    return super.resolveIn(constraints, stack);
+  }
+
   public getPropertyNames(): Computable<string[]> {
     return Computable.resolve(withDefaults(Object.keys(this.inputs), this.targetDef));
   }
@@ -1283,9 +1317,23 @@ export class SyntheticTargetContext extends TargetContext {
     return this.declared;
   }
 
+  /** Its declared owner's declaration, where it has a name of its own (a
+   * version a repository states is a target) as this target: of its type and
+   * named as it is. */
+  public override get reportedDeclaration(): ITargetDecl {
+    const { target } = this.declared;
+    return this.named === undefined ? target : { ...target, type: this.type, name: Name.fromLiteral(this.named.name) };
+  }
+
+  /** Stamp `result` as this target's where it has a name of its own: as
+   * {@link reportedDeclaration}. A sub-target stamps nothing: its declared
+   * owner stamps the composed result. */
   public stampProvenance(result: FileSet): FileSet {
-    /* No own provenance step: the declared owner stamps the composed result. */
-    return result;
+    if (this.named === undefined) {
+      return result;
+    }
+    const step: ITargetOrigin = { kind: TARGET_PROVENANCE, decl: this.reportedDeclaration, parent: result.origin };
+    return result.withOrigin(step);
   }
 
   public failure(err: Error): DependencyFailedError {
@@ -1346,6 +1394,12 @@ export class ScopedTargetContext extends DeclaredTargetContext {
 
   public resolvedSelf(): Computable<ResolvedNode> {
     return this.scope.resolvedTarget(this.declaredName, this.context.getConstraints(), this.stack);
+  }
+
+  /** The block's configuration as the block's own file sees it, where the
+   * block's names are, so the target resolves itself by its name there. */
+  public override get ownConfiguration(): InternalBuildContext {
+    return this.context.inFile(this.target.source.file);
   }
 
   /** The matched target's name: what the target's rule builds is that target's. */

@@ -453,17 +453,30 @@ export function consumeMarker(ref: TargetRef, nodes: Unbuilt[], markers: Markers
 /** Get `context` as the {@link ResolutionContext} of a collection resolved for
  * `usage`: `context` itself where that is its own usage. */
 export function withUsage(context: Omit<ResolutionContext, "usage"> | ResolutionContext, usage: UsedFor): ResolutionContext {
-  return "usage" in context && context.usage === usage
-    ? context
-    : {
-        name: context.name,
-        usage,
-        given: context.given,
-        memoize: (tag, key, create) => context.memoize(tag, key, create),
-        reshape: (tag, file, convert) => context.reshape(tag, file, convert),
-        runTask: (task, run) => context.runTask(task, run),
-        project: (sources, projection, miss) => context.project(sources, projection, miss),
-      };
+  return "usage" in context && context.usage === usage ? context : copiedWith(context, { usage });
+}
+
+/** @return `context` with its resolutions intransitive (see {@link ResolutionContext.intransitive}). */
+export function intransitively(context: Omit<ResolutionContext, "usage">): Omit<ResolutionContext, "usage"> {
+  return copiedWith(context, { intransitive: true });
+}
+
+/** @return a copy of `context`, its methods calling `context`'s, with `settings` in place of its own. */
+function copiedWith<S extends Partial<Pick<ResolutionContext, "usage" | "intransitive">>>(
+  context: Omit<ResolutionContext, "usage"> | ResolutionContext,
+  settings: S
+): Omit<ResolutionContext, "usage"> & S {
+  return {
+    name: context.name,
+    given: context.given,
+    ...("usage" in context ? { usage: context.usage } : {}),
+    ...(context.intransitive === undefined ? {} : { intransitive: context.intransitive }),
+    ...settings,
+    memoize: (tag, key, create) => context.memoize(tag, key, create),
+    reshape: (tag, file, convert) => context.reshape(tag, file, convert),
+    runTask: (task, run) => context.runTask(task, run),
+    project: (sources, projection, miss) => context.project(sources, projection, miss),
+  };
 }
 
 /**
@@ -866,9 +879,10 @@ function foldEqualNodes(roots: ReadonlyArray<Package>): Map<Package, Package> {
  * - A package another collection resolved (a catalog's member and what it
  *   reaches, or what a root reaches through bound requirements) is replaced
  *   by the build of its name that answers for it here
- *   ({@link ResolvedCollection.members}), unless this collection's own
- *   batches answered with it or reach it, or the collection names it itself
- *   (a frozen package of {@link ResolvedCollection.frozen}).
+ *   ({@link ResolvedCollection.members}), or else by the version of its name
+ *   this collection forces (a reference written with `!`), unless this
+ *   collection's own batches answered with it or reach it, or the collection
+ *   names it itself (a frozen package of {@link ResolvedCollection.frozen}).
  * - A build of this collection is one node however it is reached: the first
  *   reached of its content key.
  * - A root that is one of the collection's builds is bound as the
@@ -903,21 +917,33 @@ function mergeResolutions(
    * replaced. One only a build's edge leads to is not among them: it is
    * another collection's, as what it reaches is. */
   const asked = new Set(frozen);
+  /* The versions this collection forces, by name: what a reference written
+   * with `!` resolved to. */
+  const forced = new Map<string, Package>();
+  for (const [reference, value] of finished) {
+    const pkg = packageIn(value);
+    if (reference.override === "force" && pkg !== undefined) {
+      forced.set(pkg.packageName, pkg);
+    }
+  }
   /* Read only by `member`, which replaces a package with one of the
-   * collection's builds: empty, unwalked, where it has none. */
-  const own =
-    collection.members.size === 0
-      ? new Set<Package>()
-      : new Set(reachableNodes([...finished].flatMap(([, value]) => packageIn(value) ?? [])).filter(pkg => !isBuildVersion(pkg)));
-  const foreign =
-    collection.members.size === 0
-      ? new Set<Package>()
-      : new Set(reachableNodes([...frozen, ...roots]).filter(pkg => !asked.has(pkg) && !own.has(pkg) && !isBuildVersion(pkg)));
-  /** The build of this collection that stands for `pkg`, where another
-   * collection resolved it under that build's name. */
+   * collection's builds or forced versions: empty, unwalked, where it has
+   * none. */
+  const replacing = collection.members.size > 0 || forced.size > 0;
+  const own = !replacing
+    ? new Set<Package>()
+    : new Set(reachableNodes([...finished].flatMap(([, value]) => packageIn(value) ?? [])).filter(pkg => !isBuildVersion(pkg)));
+  const foreign = !replacing
+    ? new Set<Package>()
+    : new Set(reachableNodes([...frozen, ...roots]).filter(pkg => !asked.has(pkg) && !own.has(pkg) && !isBuildVersion(pkg)));
+  /** The build of this collection, or else the version it forces, that
+   * stands for `pkg`, where another collection resolved it under that name. */
   const member = (pkg: Package): Package | undefined => {
-    const held = foreign.has(pkg) && !isBuildVersion(pkg) && !isPlainNode(pkg) ? collection.members.get(pkg.packageName) : undefined;
-    return held === undefined ? undefined : rooted(held);
+    const held =
+      foreign.has(pkg) && !isBuildVersion(pkg) && !isPlainNode(pkg)
+        ? (collection.members.get(pkg.packageName) ?? forced.get(pkg.packageName))
+        : undefined;
+    return held === undefined || held === pkg ? undefined : rooted(held);
   };
   /** A root that is one of the collection's builds, as the collection's requirement on it binds it. */
   const rooted = (pkg: Package): Package => (bind !== undefined && isBuildVersion(pkg) ? bind(undefined, pkg).package : pkg);
@@ -1832,7 +1858,7 @@ function gatherReferences(sources: Array<SourceRef | Unbuilt>): PackageRequest[]
  *   requirements;
  * - `own`: those of `locals` the sources hold outright;
  * - `pins`: the pins that requirements bound to a reader's selection make
- *   ({@link takenPins}).
+ *   ({@link takenPins}), but on a name the sources force with `!`.
  */
 function gatherRequirements(
   sources: Array<SourceRef | Unbuilt>,
@@ -1922,7 +1948,10 @@ function gatherRequirements(
     }
   }
   const requests = references.map((reference): PackageRequest => ({ reference, as: direct.has(reference) ? "package" : "carried" }));
-  return { requests, locals, own, pins, resolutions };
+  /* A name the collection forces with `!` is the forced version's, whatever
+   * another collection pinned it to. */
+  const forced = new Set([...direct].filter(reference => reference.override === "force").map(reference => reference.localName));
+  return { requests, locals, own, pins: pins.filter(pin => !forced.has(pin.selection.localName)), resolutions };
 }
 
 /**

@@ -18,6 +18,7 @@
  */
 
 import { spawnSync } from "child_process";
+import { createHash } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -608,6 +609,54 @@ describe("BuildCache", () => {
     );
     expect(rebuilt).to.equal(1);
     expect(await toPromise(again.readFile("meta.json"))).to.equal("{}");
+  });
+
+  it("keeps a file put in its socket cache, taking the file, and answers a get with it", async () => {
+    const cache = new BuildCache(root, NULL_LOG);
+    const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+    const written = path.join(root, "out.bin");
+    fs.writeFileSync(written, "kept");
+    const missing = await toPromise(cache.socketCache.get("tool", "k"));
+    const put = await toPromise(cache.socketCache.put("tool", "k", written, sha256("kept")));
+    const got = await toPromise(cache.socketCache.get("tool", "k"));
+    expect(missing).to.equal(undefined);
+    expect([put.hash, put.size, fs.readFileSync(put.path, "utf8")]).to.deep.equal([sha256("kept"), 4, "kept"]);
+    expect(got).to.deep.equal(put);
+    expect(fs.existsSync(written)).to.equal(false);
+    /* A put of different content replaces the entry. */
+    fs.writeFileSync(written, "changed");
+    const replaced = await toPromise(cache.socketCache.put("tool", "k", written, sha256("changed")));
+    expect(fs.readFileSync(replaced.path, "utf8")).to.equal("changed");
+    expect(await toPromise(cache.socketCache.get("tool", "k"))).to.deep.equal(replaced);
+    /* A put whose content is not the hash it states stores nothing. */
+    fs.writeFileSync(written, "mislabelled");
+    const refused = await toPromise(cache.socketCache.put("tool", "k", written, sha256("other"))).then(
+      () => undefined,
+      (err: Error) => err.message
+    );
+    expect(refused).to.contain("content is not");
+    expect(await toPromise(cache.socketCache.get("tool", "k"))).to.deep.equal(replaced);
+  });
+
+  it("looks a stored entry up without making one, and reads one whose blob is gone as absent, so it is made again", async () => {
+    const cache = new BuildCache(root, NULL_LOG);
+    expect(await toPromise(cache.getStored("looked up"))).to.equal(undefined);
+    const make = (): Computable<BuildResult> => produced(new FileSet(new Map([["output", MemoryFile.from("compiled")]])));
+    const stored = await toPromise(cache.getOrCreate("looked up", make));
+    const found = await toPromise(cache.getStored("looked up"));
+    expect(found?.getFile("output")?.getAbsPath()).to.equal(stored.getFile("output")!.getAbsPath());
+
+    fs.rmSync(stored.getFile("output")!.getAbsPath()!, { force: true });
+    expect(await toPromise(cache.getStored("looked up"))).to.equal(undefined);
+    let rebuilt = 0;
+    const again = await toPromise(
+      cache.getOrCreate("looked up", () => {
+        rebuilt++;
+        return make();
+      })
+    );
+    expect(rebuilt).to.equal(1);
+    expect(await toPromise(again.readFile("output"))).to.equal("compiled");
   });
 
   it("removes, with a damaged entry, every entry it has served whose blob is gone", async () => {

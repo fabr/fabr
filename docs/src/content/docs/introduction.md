@@ -6,7 +6,7 @@ description: What fabr is, what it does for your project, how it differs from th
 Fabr is a build tool. It replaces the configuration files and scripts that accumulate around a
 project with one description of what the project produces, and from that it builds, tests and runs
 everything. What it knows about each ecosystem comes from a plugin: fabr ships plugins for
-JavaScript and TypeScript, Java, OCI container images and AWS, and one project can use several
+JavaScript and TypeScript, Java, Go, OCI container images and AWS, and one project can use several
 together.
 
 Whatever the language, a repository tends to accumulate a configuration per tool per package. A
@@ -167,7 +167,7 @@ of that guarantee. See
 | **catalog** | A repository you declare yourself, listing dependency versions that are chosen once for every target that uses it: `@pkg:react`. |
 | **constraint** | A setting changed for one reference, written after it: `mylib<BUILD_TYPE=release>` is `mylib` built for release. |
 | **guard** | The same `<NAME=pattern>` notation after a property's name where the property is declared: the declaration applies only in builds whose setting matches, as in `srcs<TARGET=*-linux-*> = …`. |
-| **plugin** | A package that adds target types and rules for an ecosystem or service, such as `@fabr-build/js`, `@fabr-build/java`, `@fabr-build/container` or `@fabr-build/aws`. |
+| **plugin** | A package that adds target types and rules for an ecosystem or service, such as `@fabr-build/js`, `@fabr-build/java`, `@fabr-build/go`, `@fabr-build/container` or `@fabr-build/aws`. |
 
 [The conceptual model](/guides/concepts/) explains how these fit together.
 
@@ -177,6 +177,8 @@ of that guarantee. See
   package.
 - **[Quick start (Java)](/quickstart-java/)**: the same for a Java jar, with Maven dependencies and
   JUnit tests.
+- **[Quick start (Go)](/quickstart-go/)**: the same for a Go module, with modules from the Go
+  module mirror and `go test`.
 - **[Conceptual model](/guides/concepts/)**: file sets, properties, and building one target in
   several configurations.
 - **Guides**: [projects with several packages](/guides/multi-package/),
@@ -201,6 +203,9 @@ of that guarantee. See
   programs](/reference/java/running/), [packaging](/reference/java/packaging/),
   [publishing](/reference/java/publishing/) and [targets and
   configuration](/reference/java/targets/).
+- **Go reference**: [dependencies](/reference/go/dependencies/), [building and
+  running](/reference/go/building/), [testing](/reference/go/testing/) and [targets and
+  configuration](/reference/go/targets/).
 - **Container reference**: [building images](/reference/container/images/),
   [registries](/reference/container/registries/), [running
   containers](/reference/container/running/) and [targets and

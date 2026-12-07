@@ -281,7 +281,7 @@ export function getResolvedRequirements(node: ResolvedNode): ResolvedRequirement
 
 /** Make the provenance of the node of the target `context` names. */
 function targetOrigin(context: TargetContext): ITargetOrigin {
-  return { kind: TARGET_PROVENANCE, decl: context.getDeclaredContext().target };
+  return { kind: TARGET_PROVENANCE, decl: context.reportedDeclaration };
 }
 
 /** @return the name of the node of the target `context` names: the package its rule declares it builds, or the target's own. */

@@ -91,7 +91,7 @@ function runTests(action: BuildAction, ctx: ActionContext, report: ITaskReport):
       ...(index > 0 && measured ? [`--coverage=${coverageOf(index)}`] : []),
       ...(files ?? []).map(file => `--select-file=${file}`),
     ];
-    return execute(ctx.processLimit, findCommand(argv[0], ctx.workDir), invocation, ctx.workDir, env, {
+    return execute(ctx.processLimit, ctx.socket, findCommand(argv[0], ctx.workDir), invocation, ctx.workDir, env, {
       ...report,
       output: undefined,
     })

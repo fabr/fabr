@@ -72,7 +72,6 @@ import {
   SyntheticTarget,
   TARGET,
   TargetContext,
-  TargetRef,
   toJsonObject,
   toleratingFailure,
   urlJoin,
@@ -222,15 +221,11 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
     return this.context.name;
   }
 
-  /** Get the target the version `identity` is under `run`: the synthetic `npm_package` {@link getTarget} states. */
-  protected versionTarget(identity: string): TargetRef {
-    return this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)));
-  }
-
-  /** Get the target the version `name` is: an `npm_package` of the type's
-   * defaults, which makes a program of the version. */
-  public getTarget(name: string): SyntheticTarget {
-    return { type: "npm_package", name: `${this.context.name}:${name}`, properties: {} };
+  /** Get the target the version `name` is under `run`: an `npm_package` of
+   * the type's defaults, which makes a program of the version. Under any
+   * other operation it is none. */
+  public getTarget(name: string): SyntheticTarget | undefined {
+    return this.operation === "run" ? { type: "npm_package", name: `${this.context.name}:${name}`, properties: {} } : undefined;
   }
 
   /** List a package's published versions, from its packument read again.
@@ -712,15 +707,15 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
     });
   }
 
-  /** Resolve what `selection` is under this instance's operation: itself.
-   * Rejects under `doc` and `sources`, for which npm publishes nothing beside
-   * a package. */
+  /** Resolve what `selection` is under this instance's operation: its
+   * program under `run`, else itself. Rejects under `doc` and `sources`, for
+   * which npm publishes nothing beside a package. */
   public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
     const { operation } = this;
     if (operation === DOC_OPERATION || operation === SOURCES_OPERATION) {
       return Computable.reject(publishesNothingFor(this, selection.packageName, operation));
     }
-    return Computable.resolve(selection);
+    return this.context.resolveVersionTarget(this, selection);
   }
 
   public fetch(pkg: string, version: SemverVersion): Computable<PackageFileSet> {

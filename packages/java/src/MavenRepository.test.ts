@@ -35,8 +35,6 @@ import {
   SecureString,
   SILENT_REPORT,
   TargetContext,
-  TargetRef,
-  TargetSource,
 } from "@fabr-build/core";
 import { MavenPublishRef, packageClassifiedMember, packageMavenMember } from "./MavenPublish";
 import { markedRequirements, MavenPublishing, MavenRepository, publishingOf } from "./MavenRepository";
@@ -53,6 +51,8 @@ function repositoryContext(name = "@central", operation = "build"): TargetContex
   return {
     name,
     operation,
+    /* No version is a target here: these tests read none under `run`. */
+    resolveVersionTarget: (_reader: unknown, selection: unknown) => Computable.resolve(selection),
     execution: {
       getOrCreatePluginContext: (key: unknown, create: () => unknown) => {
         if (!plugins.has(key)) {
@@ -237,19 +237,34 @@ describe("MavenRepository.resolve", () => {
     expect(await nodeOf(repository.resolve(selection))).to.equal(selection);
   });
 
-  it("names a version under run as the target it is: a maven_package of no properties, named under the repository", () => {
-    const context = Object.assign(repositoryContext("@central", "run"), {
-      getTargetRef: (name: string) => new TargetRef({} as TargetSource, name),
-    });
-    const repository = repositoryUnder("run", context);
+  it("states a version is a maven_package of no properties under run alone, named under the repository", () => {
+    const repository = repositoryUnder("run");
     const [{ ref }] = repository.getPrefixMatches(Name.fromLiteral("com.example:app:1.0.0"));
-    expect(ref).to.be.instanceOf(TargetRef);
-    expect((ref as TargetRef).name).to.equal("@central:com.example/app:1.0.0");
+    expect(ref).to.be.instanceOf(ResolvableRef);
     expect(repository.getTarget("com.example/app:1.0.0")).to.deep.equal({
       type: "maven_package",
       name: "@central:com.example/app:1.0.0",
       properties: {},
     });
+    expect(repositoryUnder("build").getTarget("com.example/app:1.0.0")).to.equal(undefined);
+  });
+
+  it("resolves a version under run as the target it is", async () => {
+    const program = new ResolvedNode(
+      { key: "program", files: () => Computable.resolve(new FileSet(new Map())) },
+      "com.example/app",
+      "1.0.0"
+    );
+    const asked: unknown[] = [];
+    const context = Object.assign(repositoryContext("@central", "run"), {
+      resolveVersionTarget: (reader: unknown) => {
+        asked.push(reader);
+        return Computable.resolve(program);
+      },
+    });
+    const repository = repositoryUnder("run", context);
+    expect(await nodeOf(repository.resolve(selectionOf(repository, "com.example/app")))).to.equal(program);
+    expect(asked).to.deep.equal([repository]);
   });
 
   it("resolves a version under doc and sources to plain files of its classified jar, fetching nothing until asked", async () => {

@@ -27,6 +27,7 @@ import { FSFileSource } from "../core/FSFileSource";
 import { IndexedFileSource } from "../core/IndexedFileSource";
 import type { WatchController } from "../core/WatchController";
 import { activityCounter, ITaskReport } from "../support/Execute";
+import { FabrSocket } from "../support/FabrSocket";
 import { Log } from "../support/Log";
 import { Semaphore } from "../support/Semaphore";
 import type { ISlsaBuild } from "../support/Slsa";
@@ -187,6 +188,8 @@ export class ExecutionContext {
    * slot while acquiring another: that could deadlock. Cache hits take none.
    */
   public readonly processLimit: Semaphore;
+  /** The run's fabr socket, which serves the run's build-step processes further slots of {@link processLimit} and the build cache's socket cache. */
+  public readonly socket: FabrSocket;
   /** The per-run state plugins keep here, by {@link PluginKey}. */
   private readonly pluginContexts = new Map<PluginKey<unknown>, unknown>();
   /** The names of the directly requested targets that had tasks performed for
@@ -207,6 +210,7 @@ export class ExecutionContext {
     processSlots: number = availableParallelism()
   ) {
     this.processLimit = new Semaphore(processSlots);
+    this.socket = new FabrSocket(buildCache.socketCache);
     this.buildCache = buildCache;
     this.log = log;
     this.sourceFileSource = sourceFileSource;

@@ -12,6 +12,11 @@ together and share a version number.
 - Enumerable namespaces are now fully globbable.
 - BREAKING: fabr cp of a property now expands the property before copying.
 - Flags no longer have a targetdef, they're recognized directly as flags.
+- A version override marker may also follow a rename (`@npm:x:1.0.0 -> y!` is `@npm:x:1.0.0! -> y`).
+
+@fabr-build/go
+
+- New plugin
 
 ## Fabr 0.4.5
 

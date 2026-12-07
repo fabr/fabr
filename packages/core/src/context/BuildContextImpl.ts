@@ -17,6 +17,7 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import { versionName } from "../resolver/PackageResolver";
 import { ActionContext, ICreateOptions } from "../core/BuildCache";
 import { andThen, Computable, ComputableSource } from "../core/Computable";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
@@ -47,7 +48,7 @@ import {
   Unmaterialized,
 } from "./Collection";
 import { RunnableArgument, RunnableFileSet } from "../core/RunnableFileSet";
-import { Builds, Dependency, isPackage, ownRequirements, PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
+import { Builds, Dependency, isPackage, isSelection, ownRequirements, PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { BuildAction, BuildResult } from "../core/BuildAction";
 import {
   TargetRules,
@@ -1280,7 +1281,11 @@ export class BuildContextImpl implements InternalBuildContext {
     create: (ctx: ActionContext) => Computable<BuildResult>,
     options?: ICreateOptions
   ): Computable<FileSet> {
-    return this.execution.buildCache.getOrCreate(manifest, create, { processLimit: this.execution.processLimit, ...options });
+    return this.execution.buildCache.getOrCreate(manifest, create, {
+      processLimit: this.execution.processLimit,
+      socket: this.execution.socket,
+      ...options,
+    });
   }
 
   /**
@@ -2298,8 +2303,9 @@ export class BuildContextImpl implements InternalBuildContext {
    * of its type applies: the rule of the target it is made from, with a
    * context reading that target's properties and resolving itself as `target`
    * (see {@link contextAs}). The target it is made from is what the reference
-   * its one `extends` source was resolved for names when looked up again
-   * here. @return undefined where `target` is not a declared target, no rule
+   * its one `extends` source was resolved for names when looked up again here:
+   * where that source is a version a reader chose, the target the reader here
+   * states it is. @return undefined where `target` is not a declared target, no rule
    * of `type` applies under `build`, `extends` holds other than one source,
    * that source names no declaration or synthetic target here, or no rule of
    * that target's own type applies (default rules are not tried).
@@ -2321,10 +2327,24 @@ export class BuildContextImpl implements InternalBuildContext {
               .then(([self, ...rest]) => (rest.length === 0 && self instanceof TargetRef ? self.resolveTarget() : undefined))
               .then(self => {
                 const extended = self === undefined ? [] : (ownRequirements(self)?.entries.get(EXTENDS_KEY) ?? []);
-                const reference = extended.length === 1 ? extended[0].reference : undefined;
-                return reference === undefined ? [] : target.lookupReference(reference);
+                if (extended.length !== 1) {
+                  return undefined;
+                }
+                const [{ reference, source }] = extended;
+                return reference === undefined
+                  ? undefined
+                  : target.lookupReference(reference).then(sources => {
+                      const [here, ...others] = sources;
+                      if (others.length > 0) {
+                        return undefined;
+                      }
+                      /* A version a reader chose is the target the reader here states it is. */
+                      if (here instanceof ResolvableRef) {
+                        return isSelection(source) ? here.source.getTarget?.(versionName(source)) : undefined;
+                      }
+                      return here instanceof TargetRef ? this.getBase(here) : undefined;
+                    });
               })
-              .then(sources => (sources.length === 1 && sources[0] instanceof TargetRef ? this.getBase(sources[0]) : undefined))
               .then(base => {
                 if (base === undefined || base instanceof TargetRef) {
                   return undefined;
@@ -2872,7 +2892,11 @@ export class BuildContextImpl implements InternalBuildContext {
       execution.runTask(task, report => action.step.run(action, ctx, report));
     /* The cache derives the key (anchor or complete, by the action's shape),
      * the discoverable deps and the change tracking from the action itself. */
-    const outcome = execution.buildCache.getOrCreateAction(action, create, { ...options, processLimit: execution.processLimit });
+    const outcome = execution.buildCache.getOrCreateAction(action, create, {
+      ...options,
+      processLimit: execution.processLimit,
+      socket: execution.socket,
+    });
     const reshape = action.reshape;
     const delivered = (files: FileSet): Computable<FileSet> =>
       reshape === undefined ? Computable.resolve(files) : Computable.resolve(files).then(reshape);
@@ -3503,11 +3527,7 @@ class RuleScope {
 
   /** Resolve the matched target in the configuration of `constraints`, as `<param>` names it. A target a rule's code made rejects. */
   public resolveMatched(constraints: Constraints, stack?: IDependencyStack): Computable<SourceRef[]> {
-    const { matched } = this;
-    if (!(matched instanceof DeclaredTargetContext)) {
-      return Computable.reject(new FabrError(`'${this.param}' is a target a rule's code made, which a reference cannot name`));
-    }
-    return matched.resolveIn(constraints, stack);
+    return this.matched.resolveIn(constraints, stack);
   }
 
   /** @return the property of the parameter a value written as `name` reads in full (`pkg.args`), if it reads one. */

@@ -466,6 +466,8 @@ function fakeContext(
      * real resolution against the served metadata, uncached. */
     memoize: (_tag: string, _key: string, fn: () => Computable<FileSet>) => fn(),
     runTask: (_work: unknown, run: () => unknown) => run(),
+    /* No version is a target here: these tests read none under `run`. */
+    resolveVersionTarget: (_reader: unknown, selection: unknown) => Computable.resolve(selection),
     execution: fakeExecution(),
   } as unknown as TargetContext;
 }
@@ -1763,6 +1765,7 @@ function authCapturingContext(
           return url in served ? Computable.resolve(served[url]) : Computable.reject(new Error(`unexpected fetch: ${url}`));
         });
       }),
+    resolveVersionTarget: (_reader: unknown, selection: unknown) => Computable.resolve(selection),
     execution: fakeExecution(npmrc),
   } as unknown as TargetContext;
 }

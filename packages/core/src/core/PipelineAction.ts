@@ -134,7 +134,9 @@ export function runCommandList(
       return Computable.resolve({ captured: EMPTY_FILESET, written });
     }
     return stdinBytes(stdinInput(action, index))
-      .then(bytes => executePipeline(ctx.processLimit, pipelines[index], dir, () => ctx.createOutput(), bytes, report, env))
+      .then(bytes =>
+        executePipeline(ctx.processLimit, ctx.socket, pipelines[index], dir, () => ctx.createOutput(), bytes, report, env)
+      )
       .then(captured =>
         index === pipelines.length - 1
           ? { captured, written }

@@ -315,7 +315,7 @@ function runScheduledByRunner(action: BuildAction, ctx: ActionContext, report: I
       .then(() => {
         const tally = new RunTally(1, report.progress);
         const invocation = runnerInvocationOf(action, argv, testFiles);
-        return execute(ctx.processLimit, findCommand(argv[0], cwd), invocation, cwd, env, report)
+        return execute(ctx.processLimit, ctx.socket, findCommand(argv[0], cwd), invocation, cwd, env, report)
           .then(
             () => undefined,
             (err: Error) => err
@@ -474,6 +474,7 @@ class TestCoverage {
     fs.writeFileSync(join(this.ctx.workDir, document), JSON.stringify(options));
     return execute(
       this.ctx.processLimit,
+      this.ctx.socket,
       findCommand(this.argv[0], this.ctx.workDir),
       [...this.argv.slice(1), `${MANIFEST_FLAG}${document}`],
       this.ctx.workDir,
@@ -922,6 +923,7 @@ function runOneFile(
    * report carries the outcomes, and the capture backs the no-report failure. */
   return execute(
     ctx.processLimit,
+    ctx.socket,
     findCommand(argv[0], join(ctx.workDir, COMPILE_OUT_DIR)),
     invocation,
     join(ctx.workDir, COMPILE_OUT_DIR),

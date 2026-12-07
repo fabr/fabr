@@ -1811,22 +1811,36 @@ export class BuildParser {
   /**
    * Attach a `-> template` rename to `name`, the current token the ARROW. A
    * template with a `:`, or whose wildcards cannot be filled from `name`'s
-   * ({@link checkRenameWildcards}), is reported at the arrow.
+   * ({@link checkRenameWildcards}), is reported at the arrow. An override
+   * marker ending the template is the reference's, as one ending `name` is
+   * (`x -> y!` is `x! -> y`); both is an error.
    *
    * Keep these checks here: every rename is parsed through this, a CLI reference
    * (`fabr cat 'x:*.a -> *.b.*'`) included, which no Validate pass sees.
    */
   private withRename(name: Name): Name {
     const arrow = this.token.start;
-    const template = this.parseRenameTemplate();
+    const written = this.parseRenameTemplate();
+    const marker = written.getMarker();
+    if (marker !== undefined && name.getMarker() !== undefined) {
+      this.renameTemplateError("a reference takes one override marker, before its rename or after it", arrow);
+    }
+    const template = marker === undefined ? written : written.withoutMarker();
+    const marked =
+      marker === undefined
+        ? name
+        : name
+            .concat(Name.fromLiteral(marker === "force" ? "!" : "?"))
+            .withConstraints(name.getConstraints())
+            .withMarker();
     if (template.hasLevelSeparator()) {
       this.renameTemplateError("a rename template cannot contain ':'", arrow);
     }
-    const invalid = checkRenameWildcards(name, template);
+    const invalid = checkRenameWildcards(marked, template);
     if (invalid) {
       this.renameTemplateError(invalid, arrow);
     }
-    return name.withRenameTo(template);
+    return marked.withRenameTo(template);
   }
 
   /**

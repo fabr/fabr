@@ -136,6 +136,7 @@ export function runBuildCommand(
         .then(() =>
           execute(
             ctx.processLimit,
+            ctx.socket,
             build.engine,
             [
               "run",
@@ -185,6 +186,7 @@ function loadBase(
     return imageLayout(base, tag).then(layout =>
       executePipeline(
         ctx.processLimit,
+        ctx.socket,
         [{ argv: [engine, "load", "-q"] }],
         ctx.workDir,
         () => ctx.createOutput(),
@@ -211,6 +213,7 @@ function copyOut(
       ? Computable.resolve(undefined)
       : executePipeline(
           ctx.processLimit,
+          ctx.socket,
           [{ argv: [engine, "cp", `${container}:${archives[index].path}`, "-"], stdoutFile: archives[index].archive }],
           ctx.workDir,
           () => ctx.createOutput(),

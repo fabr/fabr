@@ -67,7 +67,6 @@ import {
   SOURCES_OPERATION,
   SyntheticTarget,
   TargetContext,
-  TargetRef,
   urlJoin,
   urlRoot,
   UsedFor,
@@ -304,15 +303,11 @@ export class MavenRepository extends DefaultRepository<MavenVersion, MavenConstr
     return this.context.operation;
   }
 
-  /** Get the target the version `identity` is under `run`: the synthetic `maven_package` {@link getTarget} states. */
-  protected versionTarget(identity: string): TargetRef {
-    return this.context.getTargetRef(`${this.context.name}:${identity}`, () => Computable.resolve(this.getTarget(identity)));
-  }
-
-  /** Get the target the version `name` is: a `maven_package` with no
-   * properties of its own, whose `run` rule makes a program of the version. */
-  public getTarget(name: string): SyntheticTarget {
-    return { type: "maven_package", name: `${this.context.name}:${name}`, properties: {} };
+  /** Get the target the version `name` is under `run`: a `maven_package`
+   * with no properties of its own, whose `run` rule makes a program of the
+   * version. Under any other operation it is none. */
+  public getTarget(name: string): SyntheticTarget | undefined {
+    return this.operation === "run" ? { type: "maven_package", name: `${this.context.name}:${name}`, properties: {} } : undefined;
   }
 
   /** List a package's published versions. A group, or the whole repository, cannot be listed. */
@@ -635,15 +630,15 @@ export class MavenRepository extends DefaultRepository<MavenVersion, MavenConstr
    * Resolve what `selection` is under this instance's operation: under `doc`
    * or `sources`, the contents of the version's `-javadoc` or `-sources` jar,
    * less the jar's own manifest, fetched when its files are first asked for
-   * (rejecting where the version publishes no such jar); under any other,
-   * itself. Rejects under `doc` or `sources` for a variant, which publishes no
-   * such jar of its own.
+   * (rejecting where the version publishes no such jar); under `run`, its
+   * program; under any other, itself. Rejects under `doc` or `sources` for a
+   * variant, which publishes no such jar of its own.
    */
   public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
     const { operation } = this;
     const classifier = CLASSIFIERS.get(operation);
     if (classifier === undefined) {
-      return Computable.resolve(selection);
+      return this.context.resolveVersionTarget(this, selection);
     }
     const exact = selection.content.selection;
     const name = exact?.name ?? selection.packageName;

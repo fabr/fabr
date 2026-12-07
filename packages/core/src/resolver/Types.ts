@@ -328,6 +328,15 @@ export interface RequirementSource<V> {
    * resolution.
    */
   lowestAvailable?(name: string, versionConstraint: string): Computable<V | undefined>;
+
+  /**
+   * @return true if the requirements `name` at `version` declares are its
+   * complete list, naming everything its content needs, otherwise false (Go:
+   * a go.mod declaring `go 1.17` or later). Where a resolution prunes, a
+   * package only such a list requires is selected without its own
+   * requirements being read. Optional: absent, no list is complete.
+   */
+  listsEveryRequirement?(name: string, version: V): Computable<boolean>;
 }
 
 /**
@@ -377,6 +386,12 @@ export interface ResolutionContext {
   /** The usage this collection resolves for: which of a rule's two
    * collections it is (see {@link UsedFor}). */
   readonly usage: UsedFor;
+  /** True where the requirements of a version whose requirements are its
+   * complete list ({@link RequirementSource.listsEveryRequirement}) are
+   * intransitive in the collection's resolutions: the versions they select
+   * have their own requirements left unread. Go's resolution for a main module
+   * at 1.17 or later. */
+  readonly intransitive?: boolean;
   /** Get the result of `create` from the build cache under `memo:<tag>
    *  <key>`, running it in a work directory only where it is not there. */
   memoize(tag: string, key: string, create: (targetDir: string) => Computable<FileSet>): Computable<FileSet>;

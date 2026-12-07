@@ -97,6 +97,7 @@ export * from "./resolver/Semver";
 export * from "./resolver/Types";
 export * from "./context/Description";
 export * from "./support/Execute";
+export type { ICachedFile, ISocketCache } from "./support/FabrSocket";
 export * from "./support/Semaphore";
 export * from "./support/JsonRpc";
 export * from "./support/Expand";

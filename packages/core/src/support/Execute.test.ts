@@ -75,9 +75,9 @@ function toPromise<T>(computable: Computable<T>): Promise<T> {
   return new Promise((resolve, reject) => computable.then(resolve, reject));
 }
 
-function runPipeline(stages: Parameters<typeof executePipeline>[1], stdin?: Uint8Array): Promise<FileSet> {
+function runPipeline(stages: Parameters<typeof executePipeline>[2], stdin?: Uint8Array): Promise<FileSet> {
   return new Promise((resolve, reject) =>
-    executePipeline(LIMIT, stages, CWD, memoryOutput, stdin, SILENT_REPORT).then(resolve, reject)
+    executePipeline(LIMIT, undefined, stages, CWD, memoryOutput, stdin, SILENT_REPORT).then(resolve, reject)
   );
 }
 
@@ -253,6 +253,7 @@ describe("execute", () => {
     const outcomes = await collectSettlements(
       execute(
         LIMIT,
+        undefined,
         NODE,
         ["-e", script],
         process.cwd(),
@@ -275,6 +276,7 @@ describe("execute", () => {
     const outcomes = await collectSettlements(
       execute(
         LIMIT,
+        undefined,
         NODE,
         ["-e", REASON_SCRIPT],
         process.cwd(),
@@ -298,6 +300,7 @@ describe("execute", () => {
     await collectSettlements(
       execute(
         LIMIT,
+        undefined,
         NODE,
         ["-e", script],
         process.cwd(),
@@ -315,7 +318,9 @@ describe("execute", () => {
   });
 
   it("captures output into the failure message when there is no sink", async () => {
-    const outcomes = await collectSettlements(execute(LIMIT, NODE, ["-e", REASON_SCRIPT], process.cwd(), {}, SILENT_REPORT));
+    const outcomes = await collectSettlements(
+      execute(LIMIT, undefined, NODE, ["-e", REASON_SCRIPT], process.cwd(), {}, SILENT_REPORT)
+    );
     expect(outcomes[0].err?.message).to.include(REASON);
   });
 
@@ -324,6 +329,7 @@ describe("execute", () => {
     await collectSettlements(
       execute(
         LIMIT,
+        undefined,
         NODE,
         ["-e", "process.stderr.write('no newline here')"],
         process.cwd(),
@@ -338,12 +344,16 @@ describe("execute", () => {
   });
 
   it("resolves on a zero exit", async () => {
-    const outcomes = await collectSettlements(execute(LIMIT, NODE, ["-e", "process.exit(0)"], process.cwd(), {}, SILENT_REPORT));
+    const outcomes = await collectSettlements(
+      execute(LIMIT, undefined, NODE, ["-e", "process.exit(0)"], process.cwd(), {}, SILENT_REPORT)
+    );
     expect(outcomes).to.deep.equal([{ ok: true, value: undefined }]);
   });
 
   it("rejects on a non-zero exit, reporting the code", async () => {
-    const outcomes = await collectSettlements(execute(LIMIT, NODE, ["-e", "process.exit(3)"], process.cwd(), {}, SILENT_REPORT));
+    const outcomes = await collectSettlements(
+      execute(LIMIT, undefined, NODE, ["-e", "process.exit(3)"], process.cwd(), {}, SILENT_REPORT)
+    );
     expect(outcomes).to.have.length(1);
     expect(outcomes[0].ok).to.equal(false);
     expect(outcomes[0].err?.message).to.include("exited with error code 3");
@@ -352,7 +362,7 @@ describe("execute", () => {
   it("reports a spawn failure exactly once, with the exec error (not a bogus exit code)", async () => {
     /* Node fires 'error' (ENOENT) then 'close' (code -2); the informative error
      * must win and the 'close' must not settle a second time. */
-    const outcomes = await collectSettlements(execute(LIMIT, MISSING, [], process.cwd(), {}, SILENT_REPORT));
+    const outcomes = await collectSettlements(execute(LIMIT, undefined, MISSING, [], process.cwd(), {}, SILENT_REPORT));
     expect(outcomes).to.have.length(1);
     expect(outcomes[0].ok).to.equal(false);
     expect(outcomes[0].err?.message).to.include("unable to execute");
@@ -364,7 +374,7 @@ describe("execute", () => {
      * empty at once. Were stdin the default open pipe the parent holds, it would
      * block forever — so bound the wait and fail loudly on a hang. */
     const settled = collectSettlements(
-      execute(LIMIT, NODE, ["-e", "require('fs').readFileSync(0); process.exit(0)"], process.cwd(), {}, SILENT_REPORT)
+      execute(LIMIT, undefined, NODE, ["-e", "require('fs').readFileSync(0); process.exit(0)"], process.cwd(), {}, SILENT_REPORT)
     );
     const outcomes = await Promise.race([
       settled,
@@ -387,7 +397,7 @@ describe("execute", () => {
         'const c = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });' +
         'require("fs").writeFileSync(process.argv[1], String(c.pid));' +
         "c.unref();"; /* unref so the step's own process exits at once */
-      const outcomes = await collectSettlements(execute(LIMIT, NODE, ["-e", script, pidFile], dir, {}, SILENT_REPORT));
+      const outcomes = await collectSettlements(execute(LIMIT, undefined, NODE, ["-e", script, pidFile], dir, {}, SILENT_REPORT));
       expect(outcomes).to.deep.equal([{ ok: true, value: undefined }]);
       expect(await processGone(Number(fs.readFileSync(pidFile, "utf8")), 15000)).to.equal(true);
     } finally {
@@ -470,6 +480,7 @@ describe("executePipeline", () => {
     await new Promise((resolve, reject) =>
       executePipeline(
         LIMIT,
+        undefined,
         [{ argv: [NODE, "-e", "process.stderr.write('E\\n')"], mergedTo: "out" as const }],
         CWD,
         memoryOutput,
@@ -489,6 +500,7 @@ describe("executePipeline", () => {
     await new Promise((resolve, reject) =>
       executePipeline(
         LIMIT,
+        undefined,
         [
           { argv: [NODE, "-e", "process.stdout.write('OUT\\n');process.stderr.write('ERR\\n')"], mergedTo: "out" as const },
           {
@@ -518,6 +530,7 @@ describe("executePipeline", () => {
     await new Promise((resolve, reject) =>
       executePipeline(
         LIMIT,
+        undefined,
         [
           { argv: [NODE, "-e", "process.stdout.write('OUT\\n');process.stderr.write('ERR\\n')"], mergedTo: "err" as const },
           {
@@ -548,6 +561,7 @@ describe("executePipeline", () => {
     const outcomes = await collectSettlements(
       executePipeline(
         LIMIT,
+        undefined,
         [{ argv: [NODE, "-e", "process.stdout.write('DIAG-ON-STDOUT\\n');process.exit(3)"], mergedTo: "err" as const }],
         CWD,
         memoryOutput,
@@ -576,6 +590,7 @@ describe("executePipeline", () => {
     const outcomes = await collectSettlements(
       executePipeline(
         LIMIT,
+        undefined,
         [{ argv: [NODE, "-e", "process.stdout.write('x'.repeat(1 << 20))"], stdout: "out" }],
         CWD,
         failingOutput,
@@ -591,7 +606,7 @@ describe("executePipeline", () => {
     const stage = { argv: [NODE, "-e", "console.log('STAGE-OUT');console.error('STAGE-ERR');process.exit(3)"] };
     for (const output of [undefined, { line: () => undefined }]) {
       const outcomes = await collectSettlements(
-        executePipeline(LIMIT, [stage], CWD, memoryOutput, undefined, { ...SILENT_REPORT, output })
+        executePipeline(LIMIT, undefined, [stage], CWD, memoryOutput, undefined, { ...SILENT_REPORT, output })
       );
       expect(outcomes[0].err?.message).to.include("STAGE-OUT").and.include("STAGE-ERR").and.include("exited with error code 3");
     }
@@ -599,7 +614,7 @@ describe("executePipeline", () => {
 
   it("fails on the first non-zero stage (pipefail), settling exactly once", async () => {
     const outcomes = await collectSettlements(
-      executePipeline(LIMIT, [{ argv: [NODE, "-e", "process.exit(4)"] }], CWD, memoryOutput, undefined, SILENT_REPORT)
+      executePipeline(LIMIT, undefined, [{ argv: [NODE, "-e", "process.exit(4)"] }], CWD, memoryOutput, undefined, SILENT_REPORT)
     );
     expect(outcomes).to.have.length(1);
     expect(outcomes[0].ok).to.equal(false);
@@ -613,6 +628,7 @@ describe("executePipeline", () => {
       const files = await toPromise(
         executePipeline(
           LIMIT,
+          undefined,
           [{ argv: [NODE, "-e", "process.stdout.write('to the file')"], stdoutFile: "out.bin" }],
           dir,
           memoryOutput,
@@ -635,6 +651,7 @@ describe("executePipeline", () => {
     void one.run(() => Computable.from<void>(resolve => (release = resolve)));
     const fed = executePipeline(
       one,
+      undefined,
       [{ argv: [NODE, "-e", "process.stdin.pipe(process.stdout)"], stdout: "out" }],
       CWD,
       memoryOutput,
@@ -651,6 +668,7 @@ describe("executePipeline", () => {
     const failing = await collectSettlements(
       executePipeline(
         LIMIT,
+        undefined,
         [{ argv: [NODE, "-e", "process.stdin.resume()"] }],
         CWD,
         memoryOutput,
@@ -674,6 +692,7 @@ describe("executePipeline", () => {
     const settled = collectSettlements(
       executePipeline(
         LIMIT,
+        undefined,
         [
           { argv: [NODE, "-e", "process.stdout.write(Buffer.alloc(4*1024*1024, 65))"] },
           { argv: [NODE, "-e", "process.exit(0)"], stdout: "out" },
@@ -693,7 +712,7 @@ describe("executePipeline", () => {
 
   it("reports a stage spawn failure once, with the exec error", async () => {
     const outcomes = await collectSettlements(
-      executePipeline(LIMIT, [{ argv: [MISSING] }], CWD, memoryOutput, undefined, SILENT_REPORT)
+      executePipeline(LIMIT, undefined, [{ argv: [MISSING] }], CWD, memoryOutput, undefined, SILENT_REPORT)
     );
     expect(outcomes).to.have.length(1);
     expect(outcomes[0].ok).to.equal(false);
@@ -714,7 +733,7 @@ describe("executePipeline", () => {
         "c.unref();" +
         "process.exit(1);";
       const outcomes = await collectSettlements(
-        executePipeline(LIMIT, [{ argv: [NODE, "-e", script, pidFile] }], dir, memoryOutput, undefined, SILENT_REPORT)
+        executePipeline(LIMIT, undefined, [{ argv: [NODE, "-e", script, pidFile] }], dir, memoryOutput, undefined, SILENT_REPORT)
       );
       expect(outcomes).to.have.length(1);
       expect(outcomes[0].ok).to.equal(false);
