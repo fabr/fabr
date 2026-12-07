@@ -42,7 +42,7 @@ import { Name } from "../core/Name";
 import { compareText } from "../support/Functional";
 import { Reference } from "../core/Reference";
 import { RequiredSources, ResolutionSpec, ResolvedRequirements, TargetContext, Unmaterialized } from "../context/index";
-import { BUILD_OVERRIDE, isContentOperation } from "../model/Constraints";
+import { BUILD_OVERRIDE } from "../model/Constraints";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 
 /**
@@ -90,7 +90,11 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
     private readonly omitted: ReadonlyMap<string, Error>
   ) {
     super();
+    /* The declaration, which builds every member, under `build` alone. */
+    this.rootTarget = context.operation === "build" ? new TargetRef(context.ownConfiguration, context.name) : undefined;
   }
+
+  public readonly rootTarget: TargetRef | undefined;
 
   private get catalogName(): string {
     return this.context.name;
@@ -100,7 +104,7 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
    * target the member is, named `<catalog>:<address>` in this configuration
    * (see {@link memberTarget}); else to the member, a target of the catalog. */
   private memberRef(address: string): TargetRef {
-    return this.context.operation === "run"
+    return membersArePrograms(this.context)
       ? this.context.getTargetRef(`${this.catalogName}:${address}`, () => this.memberTarget(address))
       : new TargetRef(this, address);
   }
@@ -157,12 +161,8 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
     return this.sides.get("build")!.entries.has(address) ? this.memberRef(address) : undefined;
   }
 
-  /** Get the catalog's members' addresses, in code-unit order; none under an
-   *  operation whose children are not content. */
+  /** Get the catalog's members' addresses, in code-unit order: the entries with an answer under its operation. */
   protected override getNames(): string[] {
-    if (!isContentOperation(this.context.operation)) {
-      return [];
-    }
     return [...this.sides.get("build")!.entries.keys()].sort(compareText);
   }
 
@@ -234,6 +234,15 @@ const SIDE_REQUIREMENTS = new Map<UsedFor, string>([
 ]);
 
 /**
+ * @return true if the catalog made in `context` reads its members as programs
+ * (under `run`): its `deps` then read under `build`, and each member the
+ * target its entry names, run over the member as bound. Otherwise false.
+ */
+function membersArePrograms(context: TargetContext): boolean {
+  return context.operation === "run";
+}
+
+/**
  * State the catalog's requirements: its `deps`, read under the operation of
  * its configuration, or under `build` where that is `run` (a member is then
  * the target its entry names, over the member as bound under `build`), each
@@ -242,7 +251,7 @@ const SIDE_REQUIREMENTS = new Map<UsedFor, string>([
  * requirement its repository has no entry for) is left out, kept with why.
  */
 function catalogRequirements(context: TargetContext): ResolutionSpec {
-  const deps = context.getPackageProperty("deps", context.operation === "run" ? BUILD_OVERRIDE : undefined).then(read => {
+  const deps = context.getPackageProperty("deps", membersArePrograms(context) ? BUILD_OVERRIDE : undefined).then(read => {
     checkEntries(context, read.sources);
     return read;
   });

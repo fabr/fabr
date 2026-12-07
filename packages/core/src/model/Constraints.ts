@@ -157,24 +157,6 @@ export const SOURCES_OPERATION = "sources";
  */
 export const COMPATIBILITY_OPERATION = "compatibility";
 
-/**
- * @return true if a reader's reference under `operation` is answered with
- * files alone (`files`, `doc`, `sources`): its version read alone, as the
- * reader resolves it under the operation, otherwise false.
- */
-export function isFilesOperation(operation: string | undefined): boolean {
-  return operation === FILES_OPERATION || operation === DOC_OPERATION || operation === SOURCES_OPERATION;
-}
-
-/**
- * @return true if `operation` takes content as it is held (`build`, or a files
- * operation), otherwise false. A repository whose children are content, and
- * not targets with rules of their own, answers them under these alone.
- */
-export function isContentOperation(operation: string): boolean {
-  return operation === "build" || isFilesOperation(operation);
-}
-
 /** Get the operation a configuration of `constraints` is under: the
  * `BUILD_OPERATION` it was given, or `build`, as STD.fabr defaults it. */
 export function operationOf(constraints: Constraints): string {

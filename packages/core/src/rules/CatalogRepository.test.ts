@@ -327,7 +327,7 @@ describe("CatalogRepository (through the model)", () => {
       const { operation } = this;
       const { packageName: pkg, version } = selection;
       if (operation === "sources" && withoutSources.has(pkg)) {
-        return Computable.reject(publishesNothingFor(this, pkg, operation));
+        return Computable.reject(publishesNothingFor({}, pkg, operation));
       }
       if (operation === "doc") {
         const page = (): Computable<FileSet> => {
@@ -1046,6 +1046,47 @@ describe("CatalogRepository (through the model)", () => {
     await model.getConfig(Constraints.of({ BUILD_OPERATION: "files" }), execution).materialize(writtenOnCommandLine("a"));
     /* foo's requirement raises bar to 1.2.0, and the member is read at that version alone. */
     expect(backings.get("@backing")!.fetched).to.deep.equal(["bar@1.2.0"]);
+  });
+
+  it("hands on a version with its closure where its reader answers a package under the operation, and alone where it answers files", async () => {
+    const source = "package_repo @backing { }\n" + "test_deps a { deps = @backing:foo; }\n";
+    let model = build(source);
+    requirementTable.set("foo@1.0.0", [{ name: "bar", versionConstraint: "1.0.0" }]);
+    await model.getConfig(Constraints.of({ BUILD_OPERATION: "sources" }), execution).materialize(writtenOnCommandLine("a"));
+    /* The reader answers `sources` with the version itself: a package, its closure bound. */
+    expect(lastDepSets[0]).to.be.instanceOf(PackageFileSet);
+    expect((lastDepSets[0] as PackageFileSet).packages.map(pkg => pkg.packageId)).to.deep.equal(["bar@1.0.0"]);
+    model = build(source);
+    requirementTable.set("foo@1.0.0", [{ name: "bar", versionConstraint: "1.0.0" }]);
+    await model.getConfig(Constraints.of({ BUILD_OPERATION: "doc" }), execution).materialize(writtenOnCommandLine("a"));
+    /* It answers `doc` with a page: files, read alone. */
+    expect(lastDepSets[0]).to.not.be.instanceOf(PackageFileSet);
+    expect(backings.get("@backing")!.fetched).to.deep.equal(["foo@1.0.0 doc"]);
+  });
+
+  it("is, named whole, the target that builds its members under build, and a directory otherwise", async () => {
+    const model = build("package_repo @backing { }\ncatalog @cat { deps = @backing:foo; }\n");
+    const rootUnder = async (operation: string): Promise<boolean> => {
+      /* Named whole, a namespace with a target of its own is taken as that target. */
+      const [ref] = await model
+        .getConfig(Constraints.of({ [BUILD_OPERATION]: operation }), execution)
+        .lookUp(writtenOnCommandLine("@cat"));
+      return ref instanceof TargetRef;
+    };
+    expect(await rootUnder("build")).to.equal(true);
+    expect(await rootUnder("test")).to.equal(false);
+    expect(await rootUnder("files")).to.equal(false);
+    expect(await rootUnder("sources")).to.equal(false);
+    expect(await rootUnder("run")).to.equal(false);
+  });
+
+  it("builds each version named at the top level by itself, never resolved with the others named", async () => {
+    /* `a` requires `b` at 1.2.0, which a joint resolution would select for `b:^1.0.0`. */
+    const model = build("package_repo @backing { }\nNAMES = @backing:a @backing:b:^1.0.0;\n");
+    requirementTable.set("a@1.0.0", [{ name: "b", versionConstraint: "1.2.0" }]);
+    const built = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("NAMES"));
+    expect(built.map(each => (each as PackageFileSet).packageId).sort()).to.deep.equal(["a@1.0.0", "b@1.0.0"]);
+    expect(backings.get("@backing")!.fetched.sort()).to.deep.equal(["a@1.0.0", "b@1.0.0"]);
   });
 
   it("reads a renamed entry for its files under the files operation, at the catalog's version", async () => {

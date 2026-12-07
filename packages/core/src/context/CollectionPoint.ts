@@ -61,8 +61,8 @@ import { Materialized, SourceRef } from "../core/Namespace";
 import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { PackageRequest, Pin, ResolutionContext, ResolvedCollection } from "../resolver/Types";
-import { packageRequest, Resolution } from "../resolver/PackageResolver";
-import { isFilesOperation } from "../model/Constraints";
+import { Resolution } from "../resolver/PackageResolver";
+import { FILES_OPERATION } from "../model/Constraints";
 import { Conflicts, findConflicts, NO_CONFLICTS, ResolvedBatch } from "../resolver/StrictCollection";
 import { constraintOf } from "../resolver/Requirement";
 import type { Requirement } from "../resolver/Types";
@@ -299,11 +299,10 @@ export function materializeLists(
  * `requests`. Its package requests are resolved jointly
  * ({@link resolvePackages}, then {@link packageClosure}), each answered with
  * the node of the version chosen for it, or an empty set where the
- * resolution selects nothing for it. Under a `files`, `doc` or `sources`
- * {@link RepositoryReader.operation operation} each is instead answered with
- * the version chosen for it read alone, as the reader resolves it under that
- * operation ({@link resolveAlone}, {@link resolveSelection}), so that only
- * that version's own files are fetched.
+ * resolution selects nothing for it, as the reader answers that version under
+ * its {@link RepositoryReader.operation operation} ({@link readAnswer}): read
+ * alone, only its own files fetched, under `files` and where the reader
+ * answers with plain files.
  *
  * An instance request is answered by {@link instantiatePackage}, and a
  * request for files with its version read alone at its lower bound, joining
@@ -326,18 +325,15 @@ function resolveBatch(
   /* One joint resolution of the batch, which runs only when a request
    * among it is answered. */
   const closures = joint.length > 0 ? assembleClosures(context, source, joint, resolution) : undefined;
-  const alone = isFilesOperation(source.operation);
   /* The joint answers, made once from the batch's closures. */
   const answered =
     closures === undefined
       ? Computable.resolve<Array<FileSet | ResolvedNode | NoEntryError>>([])
       : closures().then(assembled =>
-          alone
-            ? Computable.forAll(
-                assembled.map((pkg, index) => readAlone(source, joint[index].reference, pkg)),
-                (...read: Array<FileSet | ResolvedNode | NoEntryError>) => read
-              )
-            : assembled.map((pkg): FileSet | ResolvedNode => pkg ?? EMPTY_FILESET)
+          Computable.forAll(
+            assembled.map((pkg, index) => readAnswer(source, joint[index].reference, pkg)),
+            (...read: Array<FileSet | ResolvedNode | NoEntryError>) => read
+          )
         );
   const apart = requests.filter(request => !position.has(request));
   return Computable.forAll(
@@ -346,10 +342,13 @@ function resolveBatch(
       ...apart.map((request): Computable<FileSet | ResolvedNode | NoEntryError> => {
         const { reference } = request;
         if (request.as === "instance") {
-          return attributedTo(reference, () => instantiatePackage(source, reference));
+          /* The package itself, as the reader answers it under its operation. */
+          return attributedTo(reference, () =>
+            instantiatePackage(source, reference).then(node => readerAnswer(source, reference, node))
+          );
         }
         /* The version at its lower bound. */
-        return attributedTo(reference, () => readVersionAlone(source, reference, resolveAlone(source, reference)));
+        return attributedTo(reference, () => readerAnswer(source, reference, resolveAlone(source, reference)));
       }),
     ] as const,
     (joint, ...resolved) => {
@@ -360,27 +359,32 @@ function resolveBatch(
 }
 
 /**
- * Read `pkg`, what a joint resolution answered `reference` with, alone: where
- * it is a version `reader` chose, that version's own files, as the reader
- * resolves it under its operation, named as the resolution named it; nothing
- * where the resolution answered nothing; anything else as it stands.
+ * Read `pkg`, what a joint resolution answered `reference` with, as `reader`
+ * answers the version chosen under its operation, named as the resolution
+ * named it: under `files`, the version alone, its own files; otherwise as its
+ * `resolve` answers, alone where that is plain files (what npm or Maven
+ * publishes for `doc` or `sources`) and with its closure where it is a
+ * package. Nothing where the resolution answered nothing; anything else as it
+ * stands, as plain files under `files`.
  */
-function readAlone(
+function readAnswer(
   reader: RefSource,
   reference: ResolvableRef,
   pkg: Package | undefined
 ): Computable<FileSet | ResolvedNode | NoEntryError> {
+  const files = reader.operation === FILES_OPERATION;
   if (pkg === undefined) {
     return Computable.resolve(EMPTY_FILESET);
   }
   if (!isSelection(pkg)) {
-    return Computable.resolve(pkg instanceof ResolvedNode ? pkg : new FileSet(pkg, pkg.origin));
+    return Computable.resolve(files && !(pkg instanceof ResolvedNode) ? new FileSet(pkg, pkg.origin) : pkg);
   }
   return attributedTo(reference, () => {
-    /* The version chosen, keeping how the resolution chose it. */
-    const read = resolveAlone(reader, pkg.content.selection!);
-    return readVersionAlone(reader, reference, pkg.origin === undefined ? read : read.withOrigin(pkg.origin)).then(resolved =>
-      resolved instanceof NoEntryError ? resolved : resolved.withPackageName(pkg.packageName)
+    /* Under `files`, the version chosen alone, keeping how the resolution chose it. */
+    const alone = files ? resolveAlone(reader, pkg.content.selection!) : undefined;
+    const asked = alone === undefined ? pkg : pkg.origin === undefined ? alone : alone.withOrigin(pkg.origin);
+    return readerAnswer(reader, reference, asked).then(answer =>
+      answer instanceof NoEntryError || (!files && answer.content.plain !== true) ? answer : answer.withPackageName(pkg.packageName)
     );
   });
 }
@@ -388,17 +392,16 @@ function readAlone(
 /**
  * Resolve `version`, a version `reader` publishes, as the reader resolves it
  * under its operation (what it publishes for `doc` or `sources`), a failure to
- * have its files attributed to `reference`; or to the {@link NoEntryError}
- * where the reader has nothing for it in this configuration.
+ * have its files attributed to `reference`: `version` itself where the reader
+ * answers with it unchanged; or the {@link NoEntryError} where the reader has
+ * nothing for it in this configuration.
  */
-function readVersionAlone(
-  reader: RefSource,
-  reference: ResolvableRef,
-  version: ResolvedNode
-): Computable<ResolvedNode | NoEntryError> {
+function readerAnswer(reader: RefSource, reference: ResolvableRef, version: ResolvedNode): Computable<ResolvedNode | NoEntryError> {
   return resolveSelection(reader, version).then(
     (resolved): ResolvedNode | NoEntryError =>
-      resolved.withContent({ ...resolved.content, files: () => attributedTo(reference, () => resolved.content.files()) }),
+      resolved === version
+        ? version
+        : resolved.withContent({ ...resolved.content, files: () => attributedTo(reference, () => resolved.content.files()) }),
     (err: Error): NoEntryError => {
       if (err instanceof NoEntryError) {
         return err;
@@ -1018,20 +1021,16 @@ function mergeResolutions(
 
 /**
  * Materialize what a name on the command line denotes, for
- * `BuildContext.materialize` (`fabr ls`/`cat`/`cp`/`run`): build each target
- * among `sources`, and resolve and fetch only the references among what they
- * hold, never those a package among them carries. Other sources pass through
- * untouched. A projected source comes back as a pending {@link FileSetRef} for
- * the caller to finish. Rejects where a source is an incomplete reference,
- * and where versions conflict among the references unless `options` is
- * permissive.
+ * `BuildContext.materialize` (`fabr build`/`ls`/`cat`/`cp`/`run`): build each
+ * target among `sources`, and fetch each reference among what they hold by
+ * itself, never resolved with the others: its version at its lower bound, as
+ * its reader answers it under its operation; never what a package among them
+ * carries. Other sources pass through untouched. A projected source comes back
+ * as a pending {@link FileSetRef} for the caller to finish. Rejects where a
+ * source is an incomplete reference.
  */
-export function materializeShallow(
-  context: ResolutionContext,
-  sources: Array<SourceRef | FileSetRef>,
-  options?: ResolutionOptions
-): Computable<Materialized[]> {
-  return materializeTargets(context, sources).then(built => materializeBuilt(context, built, options));
+export function materializeShallow(context: ResolutionContext, sources: Array<SourceRef | FileSetRef>): Computable<Materialized[]> {
+  return materializeTargets(context, sources).then(built => materializeBuilt(context, built));
 }
 
 /**
@@ -1042,21 +1041,16 @@ export function materializeShallow(
  */
 export function materializeShallowEach(
   context: ResolutionContext,
-  sources: Array<SourceRef | FileSetRef>,
-  options?: ResolutionOptions
+  sources: Array<SourceRef | FileSetRef>
 ): Computable<{ materialized: Materialized[]; failures: Error[] }> {
   return materializeEachTarget(context, sources).then(({ sources: built, failures }) =>
-    materializeBuilt(context, built, options).then(materialized => ({ materialized, failures }))
+    materializeBuilt(context, built).then(materialized => ({ materialized, failures }))
   );
 }
 
 /** Materialize `built`, the sources a name denotes with its targets built, for
  * {@link materializeShallow}. */
-function materializeBuilt(
-  context: ResolutionContext,
-  built: Array<SourceRef | FileSetRef>,
-  options?: ResolutionOptions
-): Computable<Materialized[]> {
+function materializeBuilt(context: ResolutionContext, built: Array<SourceRef | FileSetRef>): Computable<Materialized[]> {
   const held = (built as Array<Exclude<SourceRef | FileSetRef, TargetRef>>).map(source => {
     if (source instanceof Reference && source.namesNamespace()) {
       throw source.refused();
@@ -1078,16 +1072,15 @@ function materializeBuilt(
   if (references.length === 0) {
     return Computable.resolve(finish(new Map()).map(({ resolved }) => resolved) as Materialized[]);
   }
-  /* A name read for its files alone: its version read at its lower bound, joining no resolution. */
-  const files = new Set(references.filter(reference => isFilesOperation(reference.source.operation)));
-  const collection = resolveCollection(context, references, files);
-  const requests = references.map((reference): PackageRequest =>
-    files.has(reference) ? { reference, as: "files" } : packageRequest(reference)
-  );
-  return resolveRequests(context, requests, collection).then(({ finished, unanswered }) =>
+  /* Each name is what it names by itself, never resolved with the others: its version at its
+   * lower bound, as the reader answers it under its operation, joining no resolution — read for
+   * its files under `files`, and otherwise the package itself. */
+  const requests = references.map((reference): PackageRequest => ({
+    reference,
+    as: reference.source.operation === FILES_OPERATION ? "files" : "instance",
+  }));
+  return resolveRequests(context, requests, { resolutions: new Map() }).then(({ finished, unanswered }) =>
     refuseUnanswered(unanswered, new Set())
-      .then(() => conflictsOf(context, collection, finished, [...finished.values()]))
-      .then(conflicts => checked(conflicts, options?.resolutionMode === "permissive"))
       .then(() => {
         const entries = finish(finished);
         return materializeLists(context, [entries.map(({ resolved, reference }) => ({ source: resolved, reference }))]);

@@ -1581,14 +1581,9 @@ export function resolveSelection<V, C>(reader: RepositoryReader<V, C>, selection
     : Computable.resolve(selection);
 }
 
-/** Make the error refusing `name` (a package, or `the variant <name>`) under `operation`, for a reader that publishes nothing for it: no entry in this configuration, with `help` where given. */
-export function publishesNothingFor<V, C>(
-  reader: RepositoryReader<V, C>,
-  name: string,
-  operation: string,
-  help?: string
-): NoEntryError {
-  const reason = new FabrError(`${reader.name ?? "its repository"} publishes nothing for '${operation}' beside ${name}`);
+/** Make the error refusing `name` (a package, `the variant <name>`, or what a repository holds) under `operation`, for a repository, `source`, that publishes nothing for it: no entry in this configuration, with `help` where given. */
+export function publishesNothingFor(source: { readonly name?: string }, name: string, operation: string, help?: string): NoEntryError {
+  const reason = new FabrError(`${source.name ?? "its repository"} publishes nothing for '${operation}' beside ${name}`);
   return new NoEntryError(help === undefined ? reason : reason.withHelp(help));
 }
 
@@ -1598,13 +1593,18 @@ export function publishesNothingFor<V, C>(
  * as an unbound reference to `reader`, each edge marked as provided, and as
  * for one usage only (`usage`), where the version declares it so. Nothing it requires is resolved: the collection point that
  * takes the instance resolves what it carries, as it does for a build. Its
- * files are fetched once, when first demanded.
+ * files are fetched once, when first demanded. A variant of the package
+ * (`g:a/classifier:v`) is that variant read alone ({@link resolveAlone}).
  *
  * Throws where the reference states no lower bound. Rejects where the
  * reader fails to answer, or the version was never published (with help
  * as {@link resolveAlone} gives).
  */
 export function instantiatePackage<V, C>(reader: RepositoryReader<V, C>, reference: ResolvableRef): Computable<ResolvedNode> {
+  if (reference.variant !== undefined) {
+    /* A variant (a classified jar) is a file of its package, requiring nothing of its own: itself, read alone. */
+    return Computable.resolve(resolveAlone(reader, reference));
+  }
   const { format } = reader;
   const { req, version, origin, unpublished } = lowerBound(reader, reference);
   return reader
@@ -1653,8 +1653,8 @@ function lowerBound<V, C>(
   const constraint = constraintOf(format, stated);
   if (stated === undefined || format.isFloorless(constraint)) {
     throw new FabrError(
-      `Cannot resolve the files of '${req.name}' without a version lower bound (${versionConstraintText(stated)}): ` +
-        "pin a version or range to project into a package"
+      `Cannot read '${req.name}' by itself without a version lower bound (${versionConstraintText(stated)}): ` +
+        "pin a version or a range"
     );
   }
   const version = format.minimumOf(constraint);
@@ -1861,11 +1861,6 @@ function validatedResolutionDoc<V, C>(
     const doc = stored(serializeResolutionDoc(roots, result, domain.versionToString));
     return new FileSet(new Map([[RESOLUTION_FILE, MemoryFile.from(JSON.stringify(doc, undefined, 2))]]));
   });
-}
-
-/** Make a request for the package `reference` names. */
-export function packageRequest(reference: ResolvableRef): PackageRequest {
-  return { reference, as: "package" };
 }
 
 /** Make the origin of the package `name` that `reader` publishes at

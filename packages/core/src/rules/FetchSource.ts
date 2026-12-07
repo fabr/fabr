@@ -18,7 +18,8 @@
  */
 
 import crypto from "crypto";
-import { isContentOperation } from "../model/Constraints";
+import { FILES_OPERATION } from "../model/Constraints";
+import { publishesNothingFor } from "../resolver/PackageResolver";
 import { Computable } from "../core/Computable";
 import { FabrError, IntegrityError } from "../core/Errors";
 import { EMPTY_FILESET, FileSet, FileSource, IFile } from "../core/FileSet";
@@ -36,6 +37,9 @@ import { fetchFile } from "../support/FetchDocument";
 import { TargetContext } from "../context/index";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 import { compareText, mapComputable } from "../support/Functional";
+
+/** The operations fetched files are answered under: built with, and read for their files. */
+const FETCH_OPERATIONS = new Set(["build", FILES_OPERATION]);
 
 /**
  * The namespace a `fetch` declaration is: a table of downloads, each a name,
@@ -78,8 +82,7 @@ class FetchSource implements Namespace, TargetSource {
   /** List the table's members by path, in code-unit order, downloading
    *  nothing. Rejects for any namespace but the whole table. */
   public children(within: string): Computable<Map<string, Reference>> {
-    /* Its children are content: under another operation it has none. */
-    if (!isContentOperation(this.context.operation)) {
+    if (!FETCH_OPERATIONS.has(this.context.operation)) {
       return Computable.resolve(new Map<string, Reference>());
     }
     if (within !== "") {
@@ -102,6 +105,10 @@ class FetchSource implements Namespace, TargetSource {
   public resolvedTarget(name: string): Computable<ResolvedNode> {
     if (name !== TABLE) {
       return Computable.reject(new FabrError(`internal: ${this.declaredName} has no target '${name}'`));
+    }
+    const { operation } = this.context;
+    if (!FETCH_OPERATIONS.has(operation)) {
+      return Computable.reject(publishesNothingFor({ name: this.declaredName }, "its members", operation));
     }
     return this.context.resolvedTarget(`${this.declaredName}:${TABLE}`, () => {
       const members: FileSource = { find: (pattern, prefix) => this.findMembers(pattern, prefix), get: path => this.getMember(path) };

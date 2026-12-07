@@ -34,7 +34,7 @@ import {
 
 import { SourceRef } from "../core/Namespace";
 import { TargetRef } from "../core/TargetRef";
-import { BUILD_OPERATION, isFilesOperation, shownConstraints } from "../model/Constraints";
+import { BUILD_OPERATION, FILES_OPERATION, shownConstraints } from "../model/Constraints";
 import { ITargetOrigin, TARGET_PROVENANCE } from "../model/Target";
 import {
   COMPILE_KEY,
@@ -304,9 +304,9 @@ export function getConfigurationKey(context: TargetContext): string {
 
 /**
  * Make the content of the node of the target `context` names, in its
- * configuration: what `built` builds, told whether the target is read for its
- * files alone, and what its rule declares it builds (`declared`), where it
- * does. A target read for its files, or declared to build files, is plain.
+ * configuration: what `built` builds, told whether it is plain, and what its
+ * rule declares it builds (`declared`), where it does. A target declared to
+ * build files is plain, and so is one read under `files`, for its files alone.
  */
 function targetContent(
   context: NodeContext,
@@ -318,7 +318,7 @@ function targetContent(
   const constraints = context.taskDescription().constraints;
   /* One target under two configurations is two nodes. */
   const configuration = getConfigurationKey(context);
-  const plain = isFilesOperation(constraints.get(BUILD_OPERATION));
+  const plain = declared === "files" || constraints.get(BUILD_OPERATION) === FILES_OPERATION;
   const shown = shownConstraints(constraints)
     .map(([key, value]) => `${key}=${value}`)
     .sort()
@@ -328,7 +328,7 @@ function targetContent(
     files: () => built(plain),
     builds: context.name,
     configuration: shown,
-    ...(plain || declared === "files" ? { plain: true as const } : {}),
+    ...(plain ? { plain: true as const } : {}),
     ...(declared === undefined || declared === "files"
       ? {}
       : { declared: declared.format === undefined ? {} : { format: declared.format } }),

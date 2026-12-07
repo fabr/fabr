@@ -18,7 +18,7 @@
  */
 
 import { Computable } from "../core/Computable";
-import { FabrError, cacheDamageIn, helpOf, toError } from "../core/Errors";
+import { FabrError, NoEntryError, cacheDamageIn, helpOf, toError } from "../core/Errors";
 import { FileSet } from "../core/FileSet";
 import { Name, NAME_COMPONENT_SEPARATOR } from "../core/Name";
 import type { Namespace } from "../core/Namespace";
@@ -33,7 +33,7 @@ import { soleWholeTarget, TargetRef, TargetSource } from "../core/TargetRef";
 import { RequiredSources, TargetContext, Unmaterialized } from "../context/index";
 import { SyncSources } from "../context/Collection";
 import { getConfigurationKey } from "../context/ResolvedTarget";
-import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, isContentOperation } from "../model/Constraints";
+import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, DOC_OPERATION, FILES_OPERATION, SOURCES_OPERATION } from "../model/Constraints";
 import { declPosn, IPropertyDecl } from "../model/AST";
 import { DependencyFailedError, NameResolutionError } from "../model/Errors";
 import { ITaskReport } from "../support/Execute";
@@ -213,6 +213,9 @@ export function publishBatchTo(batch: readonly PublishableFileSet[], report: ITa
     : writer.publish(batch[0], report).then(status => [status]);
 }
 
+/** The operations a release has members under: packaged under `build`, and read for their files. */
+const SYNC_OPERATIONS = new Set(["build", FILES_OPERATION, DOC_OPERATION, SOURCES_OPERATION]);
+
 /**
  * A release as a namespace: its targets are its members, each named by its
  * coordinate as written (`@npm:x:1.0.0`, `@aws:s3:site:v3/`), whose build is
@@ -229,29 +232,31 @@ export class SyncRepository extends DefaultNamespace implements TargetSource {
     private readonly content: Unmaterialized<Record<string, RequiredSources>>
   ) {
     super();
+    /* The declaration, which packages every member, under `build` alone. */
+    this.rootTarget = context.operation === "build" ? new TargetRef(context.ownConfiguration, context.name) : undefined;
   }
+
+  public readonly rootTarget: TargetRef | undefined;
 
   /**
    * Look up the member whose coordinate is `name` (a directory's coordinate
    * with or without its `/`, its levels written with `:` or `/`), or
-   * undefined where none is. Under an operation other than `build` and the
-   * files operations it has no members.
+   * undefined where none is. A release's members are packaged under `build`
+   * and read for their files (`files`, `doc`, `sources`); under any other
+   * operation it has none: no entry in this configuration.
    */
   protected lookup(name: string): TargetRef | undefined {
-    if (!isContentOperation(this.context.operation)) {
-      throw new FabrError(`${this.context.name} has no members under '${this.context.operation}'`);
+    if (!SYNC_OPERATIONS.has(this.context.operation)) {
+      throw new NoEntryError(new FabrError(`${this.context.name} has no members under '${this.context.operation}'`));
     }
     const path = childPath(name);
     const coordinate = [...this.table.keys()].find(key => childPath(key) === path);
     return coordinate === undefined ? undefined : this.memberRef(coordinate);
   }
 
-  /** Get the release's members' coordinates, in declaration order; none under an operation whose children are not content. */
+  /** Get the release's members' coordinates, in declaration order; none under an operation it has no members under. */
   protected override getNames(): string[] {
-    if (!isContentOperation(this.context.operation)) {
-      return [];
-    }
-    return [...this.table.keys()];
+    return SYNC_OPERATIONS.has(this.context.operation) ? [...this.table.keys()] : [];
   }
 
   /** Make the error for a name that reaches no member, listing the members. */

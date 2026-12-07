@@ -43,15 +43,16 @@ export class NamespaceRef extends Reference {
     public readonly namespace: Namespace,
     /** The namespace's name as written (`@aws`, `@aws:111122223333`). */
     public readonly name: string,
-    fields: ReferenceFields = NO_REFERENCE_FIELDS,
-    /** The target a name naming this namespace's root whole stands for: the
-     *  declaration's node, where the project declares it with a type that
-     *  builds something (a `catalog`, a `sync` release) and the configuration
-     *  is under `build`. Building it builds that; resolving it reads what the
-     *  declaration requires. */
-    public readonly rootTarget?: TargetRef
+    fields: ReferenceFields = NO_REFERENCE_FIELDS
   ) {
     super(fields);
+  }
+
+  /** The target a name naming this namespace whole stands for, where the
+   *  namespace says it has one ({@link Namespace.rootTarget}): building it
+   *  builds that; resolving it reads what the declaration requires. */
+  public get rootTarget(): TargetRef | undefined {
+    return this.namespace.rootTarget;
   }
 
   /**
@@ -119,7 +120,7 @@ export class NamespaceRef extends Reference {
 
   /** Get this reference named `name`. */
   public withName(name: string): NamespaceRef {
-    return new NamespaceRef(this.namespace, name, this.fields, this.rootTarget);
+    return new NamespaceRef(this.namespace, name, this.fields);
   }
 
   public toString(): string {
@@ -160,7 +161,7 @@ export class NamespaceRef extends Reference {
   }
 
   protected withFields(fields: ReferenceFields): this {
-    return new NamespaceRef(this.namespace, this.name, fields, this.rootTarget) as this;
+    return new NamespaceRef(this.namespace, this.name, fields) as this;
   }
 }
 

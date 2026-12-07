@@ -86,12 +86,14 @@ export interface BuildContext {
    * such as `@npm:glob`) has no content and comes back as it stands: a caller
    * wanting content refuses it ({@link refuseNamespaces}), and one listing
    * names lists its children. A namespace with a root target
-   * ({@link NamespaceRef.rootTarget}: a `catalog` or `sync` under `build`)
-   * is built, and what that builds comes back. Under `BUILD_OPERATION=run` the name is a program to launch,
-   * and what it requires is resolved permissively; otherwise the references
-   * it names are one strict collection. Rejects where a target fails to
-   * build, a reference fails to resolve or fetch, or a strict collection's
-   * versions conflict.
+   * ({@link NamespaceRef.rootTarget}: a `catalog` or `sync` release under `build`)
+   * is built, and what that builds comes back. Each thing named is built by
+   * itself, never resolved with the others: a target by its own rule (under
+   * `BUILD_OPERATION=run`, a program, which collects what it requires
+   * permissively), and a reader's reference as its version at its lower bound,
+   * as its reader answers it under the operation. Rejects where a target fails
+   * to build, or a reference fails to resolve or fetch. A marker (`?`, `!`)
+   * on a name has no collection to apply to here: it is read and has no effect.
    */
   materialize(ref: INameValue): Computable<Array<FileSource | IncompleteRef | NamespaceRef>>;
 

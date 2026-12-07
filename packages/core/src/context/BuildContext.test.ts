@@ -82,7 +82,6 @@ import { BuildContext, InternalBuildContext } from "./BuildContext";
 import { ResolvedRequirements, unmaterialized } from "./Collection";
 import { isWords, mapEntryOrigin, PropertyMap, PropertyMapValue } from "./PropertyMap";
 import {
-  isContentOperation,
   BUILD_OPERATION,
   BUILD_OVERRIDE,
   Constraints,
@@ -918,11 +917,8 @@ class TestNamespaceRepo extends TestTargets {
     return Computable.resolve(new PackageFileSet(new Map([["from-fallback", MemoryFile.from("")]]), name, "1.0.0"));
   }
 
-  /** Get a scope's packages, `tool` and `other`, as `fabr_home` does: content, so none under an operation other than `build` and the files operations. */
+  /** Get a scope's packages, `tool` and `other`, as `fabr_home` lists them: under any operation. */
   public children(within: string): Computable<Map<string, Reference>> {
-    if (!isContentOperation(this.operation)) {
-      return Computable.resolve(new Map<string, Reference>());
-    }
     return Computable.resolve(
       new Map(["tool", "other"].map((child): [string, Reference] => [child, new TargetRef(this, `${within}/${child}`)]))
     );
@@ -4808,11 +4804,11 @@ describe("a namespace's fallback property", () => {
 
   it("is materialized as the children the configuration's operation applies to", async () => {
     const { model } = load("default @ns = @root:@ns;\ntest_package @ns/tool { }\ntest_carrier @ns/lib { }\n");
-    /* Under `test`, `lib`'s type has no rule for it, and the fallback's packages are content: neither is a child. */
-    expect((await childrenOf(model, "test")).map(([name]) => name)).to.deep.equal(["tool"]);
+    /* Under `test`, `lib`'s type has no rule for it, so is no child; the fallback lists its packages under any operation. */
+    expect((await childrenOf(model, "test")).map(([name]) => name)).to.deep.equal(["tool", "other"]);
     const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "test" }), execution);
     const [ns] = await config.materialize(writtenOnCommandLine("@ns"));
-    expect((await config.materializeChildren(ns as NamespaceRef)).map(child => child.name)).to.deep.equal(["tool"]);
+    expect((await config.materializeChildren(ns as NamespaceRef)).map(child => child.name)).to.deep.equal(["tool", "other"]);
   });
 
   it("has as its children the names that resolve under each operation", async () => {
@@ -4822,8 +4818,8 @@ describe("a namespace's fallback property", () => {
     const expected = new Map([
       ["build", ["tool", "lib", "repo", "other"]],
       ["files", ["tool", "lib", "repo", "other"]],
-      /* `lib`'s type has no rule for `test`, and the fallback's packages are content. */
-      ["test", ["tool", "repo"]],
+      /* `lib`'s type has no rule for `test`; the fallback lists its packages under any operation. */
+      ["test", ["tool", "repo", "other"]],
     ]);
     for (const [operation, names] of expected) {
       const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: operation }), execution);
@@ -6379,6 +6375,18 @@ describe("rules written in .fabr", () => {
     } finally {
       readerRequirements.delete("app@1.0.0");
     }
+  });
+
+  it("builds a variant named at the top level as that variant, by itself", async () => {
+    const model = modelOf("targetdef test_reader { }\ntest_reader @reg { }\n");
+    const [built] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@reg:native/linux:1.0.0"));
+    expect([...(built as FileSet)].map(([name]) => name)).to.deep.equal(["native-linux.txt"]);
+  });
+
+  it("builds a marked name at the top level as the name, the marker having no collection to apply to", async () => {
+    const model = modelOf("targetdef test_reader { }\ntest_reader @reg { }\n");
+    const [built] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@reg:app:1.0.0?"));
+    expect((built as PackageFileSet).packageName).to.equal("app");
   });
 
   it("makes a reader's variant a node of a selection of the variant, not a build", async () => {

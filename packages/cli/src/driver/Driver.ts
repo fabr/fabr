@@ -752,8 +752,8 @@ function runProgram(
   markForced(model, options, execution, [target]);
   const key = programKey(site, options, target);
   const supervisor = watch ? supervisors.of(execution, key, target, args) : undefined;
-  /* The name is the program (`fabr run @npm:http-server:14.1.1`), so under
-   * `run` materialize resolves its closure permissively, as a rule's `tool` is. */
+  /* The name is the program (`fabr run @npm:http-server:14.1.1`): under `run` a
+   * version is a target, whose `run` rule collects its closure permissively. */
   return config.materialize(options.commandLine.refFor(target, site)).then<void | Takeover>(materialized => {
     const sources = refuseNamespacesHere(materialized);
     /* A projected runnable (`fabr run pkg:tsc`) arrives with its projection

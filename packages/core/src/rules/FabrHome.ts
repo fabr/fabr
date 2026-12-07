@@ -31,7 +31,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isContentOperation } from "../model/Constraints";
+import { FILES_OPERATION } from "../model/Constraints";
+import { publishesNothingFor } from "../resolver/PackageResolver";
 import { Computable } from "../core/Computable";
 import { FabrError, toError } from "../core/Errors";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
@@ -46,6 +47,9 @@ import { isJsonObject, readJsonFile, toJsonObject } from "../support/Json";
 import type { TargetContext } from "../context/index";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 import { toPosix } from "../support/Paths";
+
+/** The operations an installed package is answered under: built against, run, and read for its files. */
+const FABR_HOME_OPERATIONS = new Set(["build", "run", FILES_OPERATION]);
 
 /** The directory lookups of the packages installed with fabr start from:
  *  fabr's own code, where the plugin loader starts too. */
@@ -255,11 +259,11 @@ export class FabrHomeRepository extends DefaultNamespace implements TargetSource
   }
 
   /** Get the names of the packages installed in the scope `within`, found as
-   *  {@link locate} finds each, in code-unit order; none under an operation
-   *  whose children are not content. Fabr's whole installation cannot be
-   *  listed. */
+   *  {@link locate} finds each, in code-unit order; none under an operation it
+   *  answers nothing for ({@link FABR_HOME_OPERATIONS}). Fabr's whole
+   *  installation cannot be listed. */
   protected override getNames(within: string): string[] | Computable<string[]> {
-    if (!isContentOperation(this.context.operation)) {
+    if (!FABR_HOME_OPERATIONS.has(this.context.operation)) {
       return [];
     }
     if (within === "") {
@@ -279,6 +283,10 @@ export class FabrHomeRepository extends DefaultNamespace implements TargetSource
   /** Get the node of the installed package the target `name` is, read the
    *  first time it is asked for. Rejects where it is not installed. */
   public resolvedTarget(name: string): Computable<ResolvedNode> {
+    const { operation } = this.context;
+    if (!FABR_HOME_OPERATIONS.has(operation)) {
+      return Computable.reject(publishesNothingFor(this.context, name, operation));
+    }
     return this.context.resolvedTarget(`${this.context.name}:${name}`, () => {
       const directory = locate(name, this.resolveFrom);
       if (directory === undefined) {

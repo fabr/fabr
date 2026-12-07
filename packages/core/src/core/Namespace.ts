@@ -114,6 +114,15 @@ export interface Namespace {
    * takes no projection. Absent, the namespace is no publish destination.
    */
   getPublishRef?(name: Name): RepositoryPublishRef | Computable<RepositoryPublishRef>;
+
+  /**
+   * The target that is this namespace whole in the configuration it was made
+   * in, where it has one (a catalog's or a release's declaration, which builds
+   * what it holds): what a name naming the namespace whole is built as, and
+   * read for its requirements as. Absent, a name naming it whole names a
+   * namespace only.
+   */
+  readonly rootTarget?: TargetRef;
 }
 
 /**

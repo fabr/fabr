@@ -26,7 +26,6 @@ import { isRepositoryReader } from "../core/RepositoryReader";
 import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import { renamedAs, ResolvableRef } from "../core/ResolvableRef";
 import { ResolutionContext } from "../resolver/Types";
-import { PERMISSIVE_RESOLUTION } from "./CollectionPoint";
 import { materializeShallow, materializeShallowEach, resolveLists } from "./CollectionPoint";
 import { FileSetRef } from "../core/FileSetRef";
 import { soleWholeTarget, TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
@@ -61,7 +60,7 @@ import {
 } from "../rules/Types";
 import { compatibilityReader } from "../resolver/Compatibility";
 import {
-  isFilesOperation,
+  FILES_OPERATION,
   COMPATIBILITY_OPERATION,
   Constraints,
   COVERAGE,
@@ -618,7 +617,7 @@ export class BuildContextImpl implements InternalBuildContext {
       const nothing =
         pattern &&
         match.ref.namesNamespace() &&
-        !isFilesOperation(this.operation) &&
+        this.operation !== FILES_OPERATION &&
         !(match.ref instanceof NamespaceRef && match.ref.rootTarget !== undefined);
       if (nothing) {
         return Computable.resolve([]);
@@ -1686,8 +1685,8 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   public materialize(ref: INameValue, stack?: IDependencyStack): Computable<Array<FileSource | IncompleteRef | NamespaceRef>> {
-    return this.materializeWith(ref, stack, (context, sources, options) =>
-      materializeShallow(context, sources, options).then(materialized => ({ materialized, failures: [] }))
+    return this.materializeWith(ref, stack, (context, sources) =>
+      materializeShallow(context, sources).then(materialized => ({ materialized, failures: [] }))
     ).then(({ sources }) => sources);
   }
 
@@ -1738,15 +1737,12 @@ export class BuildContextImpl implements InternalBuildContext {
     sources: SourceRef[],
     shallow: typeof materializeShallowEach
   ): Computable<{ sources: Array<FileSource | IncompleteRef | NamespaceRef>; failures: Error[] }> {
-    /* Under `run` the name is a program, whose closure is collected permissively. */
-    const options = this.operation === "run" ? PERMISSIVE_RESOLUTION : undefined;
     const incomplete = sources.filter(
       (source): source is IncompleteRef | NamespaceRef => source instanceof Reference && source.namesNamespace()
     );
     return shallow(
       this.resolutionContext(),
-      sources.filter(source => !(source instanceof Reference && source.namesNamespace())),
-      options
+      sources.filter(source => !(source instanceof Reference && source.namesNamespace()))
     ).then(({ materialized, failures }) =>
       this.applyProjections(materialized).then(content => ({
         sources: [...content, ...incomplete] as Array<FileSource | IncompleteRef | NamespaceRef>,
@@ -2462,17 +2458,12 @@ export class BuildContextImpl implements InternalBuildContext {
           repositoryNode(this, context, resolved, made, repository)
         )
       );
-      /* Under `build`, a repository whose type builds something is, named whole, its declaration's node. */
-      return Computable.forAll([repository, implementation] as const, (made, type): SourceRef[] => [
-        new NamespaceRef(
-          made,
-          context.name,
-          undefined,
-          type.build !== undefined && this.operation === "build" ? new TargetRef(this, declName(target)) : undefined
-        ),
-      ]).catch(err => {
-        throw new DependencyFailedError(target, err);
-      });
+      /* A repository named whole is the target it says it is in this configuration, where it has one. */
+      return repository
+        .then((made): SourceRef[] => [new NamespaceRef(made, context.name)])
+        .catch(err => {
+          throw new DependencyFailedError(target, err);
+        });
     }
     return this.resolveDeclaredTarget(target, stack);
   }

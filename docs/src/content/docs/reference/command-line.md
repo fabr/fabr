@@ -69,6 +69,10 @@ files (`mylib:dist/*.js`, `./src`) is an error, and so is one that matches nothi
 particular files, use `ls`, `cat` or `cp`. fabr looks
 every name up before it starts, so if any of them is wrong, nothing is built.
 
+Each name is built by itself: names given together, or matched by one pattern, are never resolved
+against each other. A package from a repository is built at exactly the version written, and a range
+(`@npm:lodash:^4.17.0`) names its lowest version.
+
 A namespace of your own targets is built by naming what is in it: `fabr build '@acme/*'` builds
 each target in `@acme`, such as `@acme/core` and `@acme/cli`, and `fabr build @acme` alone is an
 error. A namespace inside it that the pattern matches, such as `@acme/tools`, is left out: name it
