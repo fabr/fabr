@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+import { copiedFile, runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
 
 /* A plugin a project builds itself: a `fabr_plugin` of its code, the
  * `js_package` it extends. The stub compiler copies sources verbatim, so the rule module is
@@ -48,6 +48,7 @@ function project(extra = ""): Record<string, string> {
   };
 }
 
+/** @return the file `name` a `cp` copied, failing with the run's stderr where it copied none. */
 describe("e2e: a plugin built in the project", () => {
   it("builds the plugin's code when its rule is first used, and builds a target with it", () => {
     const result = runFabr(project(), ["cat", "hello:greeting.txt"]);
@@ -86,10 +87,16 @@ describe("e2e: a plugin built in the project", () => {
   });
 
   it("packages the plugin as its code with its .fabr files, its package.json naming it a plugin", () => {
-    const listed = runFabr(project(), ["ls", "greeter"]);
-    expect(listed.status).to.equal(0);
-    expect(listed.stdout.split("\n")).to.include.members(["plugin/lib/GREET.fabr", "rules/Greeting.js", "package.json"]);
-    const manifest = JSON.parse(runFabr(project(), ["cat", "greeter:package.json"]).stdout);
+    const copied = runFabr(
+      project(),
+      ["cp", "greeter", "out"],
+      ["out/greeter/plugin/lib/GREET.fabr", "out/greeter/rules/Greeting.js", "out/greeter/package.json"]
+    );
+    for (const name of ["plugin/lib/GREET.fabr", "rules/Greeting.js", "package.json"]) {
+      copiedFile(copied, `out/greeter/${name}`);
+    }
+    expect(copied.status).to.equal(0);
+    const manifest = JSON.parse(copiedFile(copied, "out/greeter/package.json"));
     expect(manifest.name).to.equal("greeter");
     expect(manifest["@fabr-build/plugin"]).to.deep.equal({ libs: ["plugin/lib/GREET.fabr"] });
   });
@@ -103,14 +110,14 @@ describe("e2e: a plugin built in the project", () => {
     files["plugin/lib/opt/farewell.fabr"] = "targetdef farewell {\n  text = STRING;\n}\n\nrule farewell f = greeter:rules/Greeting;\n";
     /* Not valid fabr: the project would fail to load if it were read. */
     files["plugin/lib/opt/unused.fabr"] = "{ not fabr\n";
-    const manifest = JSON.parse(runFabr(files, ["cat", "greeter:package.json"]).stdout);
+    const result = runFabr(files, ["cp", "greeter", "bye", "out"], ["out/greeter/package.json", "out/bye/greeting.txt"]);
+    const manifest = JSON.parse(copiedFile(result, "out/greeter/package.json"));
     expect(manifest["@fabr-build/plugin"]).to.deep.equal({
       libs: ["plugin/lib/GREET.fabr"],
       optional_libs: ["plugin/lib/opt/farewell.fabr", "plugin/lib/opt/unused.fabr"],
     });
-    const result = runFabr(files, ["cat", "bye:greeting.txt"]);
     expect(result.stderr).to.not.match(/^error/m);
-    expect(result.stdout).to.equal("Goodbye\n");
+    expect(copiedFile(result, "out/bye/greeting.txt")).to.equal("Goodbye\n");
   });
 
   it("lists each type with the plugin it comes from, and an optional lib's with its include, where asked to read them", () => {

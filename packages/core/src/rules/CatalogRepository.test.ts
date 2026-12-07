@@ -869,7 +869,7 @@ describe("CatalogRepository (through the model)", () => {
     "targetdef test_drift { deps = PACKAGES; }\n" +
     "targetdef patched { srcs = REQUIRED PACKAGES; patches = FILES; run = COMMAND; env = MAP; fixes = STRING; }\n";
 
-  function build(source: string): BuildModel {
+  function build(source: string, tree: FileSet = EMPTY_FILESET): BuildModel {
     backings.clear();
     sidedEnvironments = false;
     requirementTable.clear();
@@ -888,7 +888,7 @@ describe("CatalogRepository (through the model)", () => {
     lastTool = undefined;
     const errors: string[] = [];
     const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
-    const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", preamble + source, logger)], logger, contributions);
+    const model = toBuildModel([parseBuildString(tree, "TEST.fabr", preamble + source, logger)], logger, contributions);
     expect(errors).to.deep.equal([]);
     return model;
   }
@@ -3449,6 +3449,37 @@ describe("CatalogRepository (through the model)", () => {
       expect([...foo].map(([name]) => name).sort()).to.deep.equal(["foo/new.txt", "log.txt"]);
       expect(await text(foo, "foo/new.txt")).to.equal("foo, edited");
       expect(await text(foo, "log.txt")).to.equal("foo\n");
+    });
+
+    it("collects plain files as its commands leave them, a later command reading what an earlier one captured", async () => {
+      const model = build(
+        "test_node edit { }\n" +
+          "test_node shout { }\n" +
+          "patched changed { srcs = data:**; run = edit > seen.txt && shout seen.txt > loud.txt; }\n",
+        new FileSet(
+          new Map([
+            ["data/a.txt", MemoryFile.from("hello\n")],
+            ["data/b.txt", MemoryFile.from("gone\n")],
+          ])
+        )
+      );
+      scriptTexts.set(
+        "edit",
+        'const fs = require("fs");\n' +
+          'fs.writeFileSync("a.txt", fs.readFileSync("a.txt", "utf8").toUpperCase());\n' +
+          'fs.rmSync("b.txt");\n' +
+          'fs.writeFileSync("c.txt", "made\\n");\n' +
+          LIST_DIRECTORY
+      );
+      scriptTexts.set("shout", 'process.stdout.write(require("fs").readFileSync(process.argv[2], "utf8").toUpperCase());\n');
+      const changed = FileSet.unionAll(
+        ...((await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("changed"))) as FileSet[])
+      );
+      expect([...changed].map(([name]) => name).sort()).to.deep.equal(["a.txt", "c.txt", "loud.txt", "seen.txt"]);
+      expect(await text(changed, "a.txt")).to.equal("HELLO\n");
+      /* The directory it ran in held the files alone, not its own install. */
+      expect(await text(changed, "seen.txt")).to.equal("a.txt\nc.txt\n");
+      expect(await text(changed, "loud.txt")).to.equal("A.TXT\nC.TXT\n");
     });
 
     it("runs its command over the files its patches leave", async () => {

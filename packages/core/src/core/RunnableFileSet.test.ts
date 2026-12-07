@@ -298,6 +298,34 @@ describe("toRunnable", () => {
     expect(toRunnable(files)).to.equal(undefined);
   });
 
+  it("selects the one entry a path or pattern matches, and refuses a pattern matching several, naming them", () => {
+    /* An npm-style surface of two bins: each by command, and by its path in the package. */
+    const one = MemoryFile.from("1");
+    const two = MemoryFile.from("2");
+    const runnable = new RunnableFileSet(
+      new Map([
+        ["node_modules/multi/bin/one.js", one],
+        ["node_modules/multi/bin/two.js", two],
+      ]),
+      [],
+      NODE,
+      "node_modules/multi",
+      new FileSet(
+        new Map<string, IFile>([
+          ["one", new SymlinkFile("node_modules/multi/bin/one.js")],
+          ["two", new SymlinkFile("node_modules/multi/bin/two.js")],
+          ["bin/one.js", one],
+          ["bin/two.js", two],
+        ])
+      )
+    );
+    const selected = (pattern: string): string[] =>
+      argvText(toRunnable(new FileSetRef(runnable, [{ pattern: parseName(pattern), prefix: "" }]))!.toCommandLine());
+    expect(selected("bin/two.js")).to.deep.equal(["/opt/node/bin/node", "node_modules/multi/bin/two.js"]);
+    expect(selected("bin/o*.js")).to.deep.equal(["/opt/node/bin/node", "node_modules/multi/bin/one.js"]);
+    expect(() => selected("bin/*.js")).to.throw(/2 candidate entries \(bin\/one\.js, bin\/two\.js\)/);
+  });
+
   it("composes: a further find matches the previous step's output", () => {
     /* The second step names "renamed" — which only the first step produces. */
     const ref = new FileSetRef(runnableWithBin(), [{ pattern: renameToolTo("renamed"), prefix: "" }]).find(

@@ -30,38 +30,7 @@ describe("e2e: js_package exports", () => {
     "src/index.ts": "export const x = 1;\n",
     "src/internal.ts": "export const secret = 2;\n",
     "src/api/v1.ts": "export const v = 1;\n",
-    "src/notes.txt": "not a module\n",
   };
-  const projectWith = (properties: string): Record<string, string> => ({
-    ...base,
-    "PROJECT.fabr": "plugin @fabr-build/js;\n\n" + STUB_TSC_CONFIG + `\njs_package thing { srcs = src:**/*.ts; ${properties} }\n`,
-  });
-
-  const manifestOf = (properties: string): { status: number | null; stdout: string; stderr: string } =>
-    runFabr(projectWith(properties), ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
-
-  it("publishes no exports map for a package declaring no entry points", () => {
-    const result = manifestOf("");
-    expect(result.status).to.equal(0);
-    const pkg = JSON.parse(result.stdout);
-    expect(pkg).to.not.have.property("exports");
-    expect(pkg.main).to.equal("index.js");
-  });
-
-  it("publishes each declared entry point at its emitted file's subpath", () => {
-    const result = manifestOf("exports = src:index.ts src:api/v1.ts;");
-    expect(result.status).to.equal(0);
-    const pkg = JSON.parse(result.stdout);
-    expect(pkg.exports).to.deep.equal({
-      ".": { types: "./index.d.ts", default: "./index.js" },
-      "./api/v1": { types: "./api/v1.d.ts", default: "./api/v1.js" },
-      "./package.json": "./package.json",
-    });
-    /* `internal.ts` still ships — the map decides what is REACHABLE, not what is
-     * built — and main/types stay by convention for whatever reads a manifest
-     * without resolving one. */
-    expect(pkg.main).to.equal("index.js");
-  });
 
   it("compiles an entry point that srcs does not cover", () => {
     /* `exports` is a compile input in its own right (js_bundle's `entry` has the
@@ -76,33 +45,14 @@ describe("e2e: js_package exports", () => {
     };
     const listed = runFabr(project, ["-DJS_TARGET=es2020", "ls", "thing"]);
     expect(listed.status).to.equal(0);
-    expect(listed.stdout.split("\n")).to.contain("api/v1.js");
-    expect(listed.stdout.split("\n")).to.not.contain("internal.js");
+    const files = listed.stdout.split("\n");
+    expect(files).to.contain("api/v1.js");
+    expect(files).to.not.contain("internal.js");
+    /* A single-format build ships one format: nothing of a dual build's. */
+    expect(files).to.contain("index.js");
+    expect(files.filter(name => name.endsWith(".mjs"))).to.have.length(0);
 
     const pkg = JSON.parse(runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]).stdout);
     expect(Object.keys(pkg.exports)).to.deep.equal([".", "./api/v1", "./package.json"]);
-  });
-
-  it("publishes delivered non-module content at its own name", () => {
-    /* An asset no step consumes is reachable only under its own name, so its
-     * subpath maps to itself. */
-    const result = manifestOf("resources = src:notes.txt; exports = src:index.ts src:notes.txt;");
-    expect(result.status).to.equal(0);
-    const pkg = JSON.parse(result.stdout);
-    expect((pkg.exports as Record<string, unknown>)["./notes.txt"]).to.equal("./notes.txt");
-  });
-
-  it("rejects an entry point nothing importable answers", () => {
-    /* A hand-written declaration ships, but publishes as a module's `types`,
-     * never as a subpath of its own. */
-    const project = {
-      ...base,
-      "src/decls.d.ts": "declare const d: number;\n",
-      "PROJECT.fabr":
-        "plugin @fabr-build/js;\n\n" + STUB_TSC_CONFIG + "\njs_package thing { srcs = src:index.ts; exports = src:decls.d.ts; }\n",
-    };
-    const result = runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
-    expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.contain("'decls.d.ts' is named in exports, but produces nothing importable");
   });
 });

@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+import { FabrResult, runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
 
 /* `fabr deps` prints the dependency tree of what each name denotes. A target's
  * tree is read from what its rule says it requires, so it follows whichever
@@ -56,28 +56,81 @@ const FILES = {
   "onvendored/index.ts": 'exports.onvendored = "deps e2e onvendored";\n',
 };
 
-function deps(...names: string[]): { stdout: string; stderr: string; status: number } {
-  return runFabr({ "PROJECT.fabr": PROJECT, ...FILES }, ["-DJS_TARGET=es2020", "deps", ...names]);
+/* The names whose trees are asked for together, in one `fabr deps`. */
+const ASKED = [
+  "deps_app",
+  "deps_onvendored",
+  "deps_app<BUILD_OPERATION=test>",
+  "deps_lib<BUILD_OPERATION=run>",
+  "deps_tool",
+  "deps_base",
+  "deps_files",
+  "deps_bundle",
+  "deps_viacat",
+  "DEPS_ALL",
+  "@deps_cat",
+];
+
+/**
+ * Get the trees of `names`, consecutive among `asked`, from the output of one
+ * `fabr deps` of every name in `asked`: from the line naming the first to the
+ * end of the last's tree, as `fabr deps` of those names alone prints them.
+ */
+function treesOf(stdout: string, asked: string[], names: string[]): string {
+  const starts: number[] = [];
+  for (const name of asked) {
+    const leading = starts.length === 0 && stdout.startsWith(`${name}\n`);
+    const line = leading ? -1 : stdout.indexOf(`\n${name}\n`, starts[starts.length - 1] ?? 0);
+    expect(leading || line >= 0, `the tree of ${name} in:\n${stdout}`).to.equal(true);
+    starts.push(line + 1);
+  }
+  const first = asked.indexOf(names[0]);
+  const last = first + names.length - 1;
+  expect(asked.slice(first, last + 1)).to.deep.equal(names);
+  if (last === asked.length - 1) {
+    return stdout.slice(starts[first]);
+  }
+  const trees = stdout.slice(starts[first], starts[last + 1]);
+  expect(trees.endsWith("\n\n"), `the blank line after ${names[names.length - 1]}`).to.equal(true);
+  return trees.slice(0, -1);
 }
 
 describe("e2e: fabr deps", () => {
+  let asked: FabrResult;
+  beforeAll(() => {
+    asked = runFabr(
+      {
+        "PROJECT.fabr": PROJECT + "script deps_files { entry = ./tool.sh; deps = deps_lib:**; }\n",
+        ...FILES,
+        "tool.sh": "echo tool\n",
+      },
+      ["-DJS_TARGET=es2020", "deps", ...ASKED]
+    );
+  });
+
+  /** @return the trees of `names`, consecutive in {@link ASKED}, as the one `fabr deps` printed them. */
+  function askedTrees(...names: string[]): string {
+    expect(asked.status, asked.stderr).to.equal(0);
+    return treesOf(asked.stdout, ASKED, names);
+  }
+
   it("shows each catalog a name names with what it pins, one or several", () => {
     const catalogs = {
       ...FILES,
       "PROJECT.fabr": `${PROJECT}catalog cats/c { deps = deps_lib; }\ncatalog cats/d { deps = deps_helper; }\nCATS = cats/c cats/d;\n`,
     };
-    for (const name of ["cats/*", "CATS"]) {
-      const result = runFabr(catalogs, ["deps", name]);
-      expect(result.status, result.stderr).to.equal(0);
-      expect(result.stdout, name).to.match(/cats\/c\n│ +└── deps_lib/);
-      expect(result.stdout, name).to.match(/cats\/d\n +└── deps_helper/);
+    const names = ["cats/*", "CATS"];
+    const result = runFabr(catalogs, ["deps", ...names]);
+    expect(result.status, result.stderr).to.equal(0);
+    for (const name of names) {
+      const tree = treesOf(result.stdout, names, [name]);
+      expect(tree, name).to.match(/cats\/c\n│ +└── deps_lib/);
+      expect(tree, name).to.match(/cats\/d\n +└── deps_helper/);
     }
   });
 
   it("prints a target's dependency tree without building the target", () => {
-    const result = deps("deps_app");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+    expect(askedTrees("deps_app")).to.equal(
       /* A build reads `test_deps` for its loose files alone, so it resolves none
        * of the packages they name. Those are the test's (see the next case). */
       [
@@ -89,21 +142,17 @@ describe("e2e: fabr deps", () => {
         "",
       ].join("\n")
     );
-    expect(result.stderr, "nothing is compiled, the packages it depends on included").to.not.contain("Compiling");
+    expect(asked.stderr, "nothing is compiled, the packages it depends on included").to.not.contain("Compiling");
   });
 
   it("shows a package made from its files as requiring what is written for it, not what its manifest says", () => {
-    const result = deps("deps_onvendored");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+    expect(askedTrees("deps_onvendored")).to.equal(
       ["deps_onvendored", "deps", "└── deps_vendored<JS_TARGET=es2020>", "    └── deps_base<JS_TARGET=es2020>", ""].join("\n")
     );
   });
 
   it("asks under the configuration a name requires", () => {
-    const result = deps("deps_app<BUILD_OPERATION=test>");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+    expect(askedTrees("deps_app<BUILD_OPERATION=test>")).to.equal(
       [
         "deps_app<BUILD_OPERATION=test>",
         "deps",
@@ -115,21 +164,19 @@ describe("e2e: fabr deps", () => {
         "",
       ].join("\n")
     );
-    expect(result.stderr, "no test is run").to.not.contain("Testing deps_app");
-    expect(result.stderr).to.not.contain("Compiling");
+    expect(asked.stderr, "no test is run").to.not.contain("Testing deps_app");
+    expect(asked.stderr).to.not.contain("Compiling");
   });
 
   it("shows a target whose rule requires it under another operation by what it requires there", () => {
-    const result = deps("deps_lib<BUILD_OPERATION=run>");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(["deps_lib<BUILD_OPERATION=run>", "deps", "└── deps_base<JS_TARGET=es2020>", ""].join("\n"));
-    expect(result.stderr).to.not.contain("Compiling");
+    expect(askedTrees("deps_lib<BUILD_OPERATION=run>")).to.equal(
+      ["deps_lib<BUILD_OPERATION=run>", "deps", "└── deps_base<JS_TARGET=es2020>", ""].join("\n")
+    );
+    expect(asked.stderr).to.not.contain("Compiling");
   });
 
   it("asks a target with no build rule under the operation it has", () => {
-    const result = deps("deps_tool", "deps_base");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+    expect(askedTrees("deps_tool", "deps_base")).to.equal(
       [
         "deps_tool",
         "deps",
@@ -144,25 +191,14 @@ describe("e2e: fabr deps", () => {
   });
 
   it("shows a target another reads for its files as part of it, with everything it requires", () => {
-    const result = runFabr(
-      {
-        "PROJECT.fabr": PROJECT + "script deps_files { entry = ./tool.sh; deps = deps_lib:**; }\n",
-        ...FILES,
-        "tool.sh": "echo tool\n",
-      },
-      ["-DJS_TARGET=es2020", "deps", "deps_files"]
-    );
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+    expect(askedTrees("deps_files")).to.equal(
       ["deps_files", "deps", "└── deps_lib<JS_TARGET=es2020>", "    └── deps_base<JS_TARGET=es2020>", ""].join("\n")
     );
-    expect(result.stderr).to.not.contain("Compiling");
+    expect(asked.stderr).to.not.contain("Compiling");
   });
 
   it("shows a target a rule written in .fabr builds by the target's properties and the rule", () => {
-    const result = deps("deps_bundle");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+    expect(askedTrees("deps_bundle")).to.equal(
       [
         "deps_bundle",
         "deps",
@@ -173,13 +209,11 @@ describe("e2e: fabr deps", () => {
         "",
       ].join("\n")
     );
-    expect(result.stderr).to.not.contain("Compiling");
+    expect(asked.stderr).to.not.contain("Compiling");
   });
 
-  it("reads through a catalog and a global, still building nothing", () => {
-    const result = deps("deps_viacat", "DEPS_ALL");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
+  it("reads through a catalog and a global, and shows a catalog by its requirements, still building nothing", () => {
+    expect(askedTrees("deps_viacat", "DEPS_ALL", "@deps_cat")).to.equal(
       [
         "deps_viacat",
         "deps",
@@ -191,18 +225,14 @@ describe("e2e: fabr deps", () => {
         "│   └── deps_base<JS_TARGET=es2020>",
         "└── deps_helper<JS_TARGET=es2020>",
         "",
+        "@deps_cat",
+        "deps",
+        "└── deps_lib<JS_TARGET=es2020>",
+        "    └── deps_base<JS_TARGET=es2020>",
+        "",
       ].join("\n")
     );
-    expect(result.stderr).to.not.contain("Compiling");
-  });
-
-  it("shows a catalog by its requirements, building nothing", () => {
-    const result = deps("@deps_cat");
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal(
-      ["@deps_cat", "deps", "└── deps_lib<JS_TARGET=es2020>", "    └── deps_base<JS_TARGET=es2020>", ""].join("\n")
-    );
-    expect(result.stderr).to.not.contain("Compiling");
+    expect(asked.stderr).to.not.contain("Compiling");
   });
 
   it("marks the versions that conflict, without failing, where a build refuses them", () => {
@@ -292,18 +322,12 @@ describe("e2e: fabr deps", () => {
     expect(hops).to.deep.equal(["deps_one deps", "deps_two deps", "deps_three deps"]);
   });
 
-  it("refuses a projection, which names files rather than a target", () => {
-    const result = deps("deps_app:index.js");
-    expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.contain("'deps_app:index.js' selects files of 'deps_app'");
-  });
-
   it("refuses a path, which names files rather than a target, and a pattern matching nothing", () => {
     for (const [name, message] of [
       ["./app", "'./app' names files, not a target or a package"],
       ["deps_*", "'deps_*' matched nothing"],
     ]) {
-      const result = deps(name);
+      const result = runFabr({ "PROJECT.fabr": PROJECT, ...FILES }, ["-DJS_TARGET=es2020", "deps", name]);
       expect(result.status).to.not.equal(0);
       expect(result.stderr).to.contain(message);
       expect(result.stdout).to.not.contain("No dependencies");

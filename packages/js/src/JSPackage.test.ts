@@ -23,16 +23,19 @@ import {
   ConflictError,
   dependenciesOn,
   FileSet,
+  FileSetRef,
   Flag,
   IFile,
   MemoryFile,
   PackageFileSet,
   PackageGraphBuilder,
+  parseName,
   TargetContext,
   RunnableArgument,
   RunnableFileSet,
   SymlinkFile,
   toArgv,
+  toRunnable,
   TREE_MOUNT,
 } from "@fabr-build/core";
 import {
@@ -448,6 +451,23 @@ describe("makeNpmRunnable", () => {
     const link = new Map(runnable.surface).get("tsc");
     expect(link).to.be.instanceOf(SymlinkFile);
     expect((link as SymlinkFile).target).to.equal("node_modules/typescript/bin/tsc");
+  });
+
+  it("puts the package's own files in the surface beside its bins, so an entry is selected by its path", async () => {
+    const json = JSON.stringify({ name: "multi", version: "1.0.0", bin: { one: "bin/one.js", two: "bin/two.js" } });
+    const pkg = new PackageFileSet(
+      new Map<string, IFile>([
+        ["package.json", MemoryFile.from(json)],
+        ["bin/one.js", MemoryFile.from("#!/usr/bin/env node\n")],
+        ["bin/two.js", MemoryFile.from("#!/usr/bin/env node\n")],
+      ]),
+      "multi",
+      "1.0.0"
+    );
+    const runnable = await settle(makeNpmRunnable(NODE_CONTEXT, pkg));
+    expect([...new Map(runnable.surface).keys()].sort()).to.deep.equal(["bin/one.js", "bin/two.js", "one", "package.json", "two"]);
+    const selected = toRunnable(new FileSetRef(runnable, [{ pattern: parseName("bin/two.js"), prefix: "" }]));
+    expect(argvText(selected!.toCommandLine([], { base: "multi" }))[1]).to.equal("multi/node_modules/multi/bin/two.js");
   });
 
   it("launches the package through the program NODE names, reached through the tree pool", async () => {

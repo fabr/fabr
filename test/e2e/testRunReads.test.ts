@@ -1,0 +1,205 @@
+/*
+ * Copyright (c) 2026 Nathan Keynes <nkeynes@deadcoderemoval.net>
+ *
+ * This file is part of Fabr.
+ *
+ * Fabr is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * Fabr is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU General Public License along with
+ * Fabr. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+import { expect } from "chai";
+import { runFabr, runMarker, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+
+/* `fabr test` runs again only the test files whose reads changed: each run's
+ * sources are unique to it, so its first run is a miss, and each test records
+ * that it ran in a marker file outside the project. */
+
+/* jest caps each test at `testTimeout` (30s); the fabr runner bounds tests
+ * itself. Called as a BARE `jest`: under real jest the object is injected into
+ * MODULE scope and is not on globalThis. `@types/jest` rides the e2e target's
+ * deps, so the bare name type-checks under the fabr compile too. */
+jest.setTimeout(90000);
+
+describe("e2e: fabr test reruns the files whose reads changed", () => {
+  it("runs again only the test files a change reaches", () => {
+    /* Each test records that it ran in a file outside the project, which the
+     * runs share; the sources are unique to this run, so the first is a miss. */
+    const { marker, ran } = runMarker();
+    const unique = `${process.pid}-${Date.now()}`;
+    const files = (a: string, b: string): Record<string, string> => ({
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        `\njs_package thing {\n  srcs = src:**/*.ts;\n  tests = src:**/*.test.ts;\n  test_env = { MARKER = '${marker}'; }\n}\n`,
+      "src/a.ts": `exports.a = "${a}";\n`,
+      "src/b.ts": `exports.b = "${b}";\n`,
+      "src/a.test.ts":
+        'const { a } = require("./a");\nrequire("fs").appendFileSync(process.env.MARKER, "a\\n");\ndescribe("a", () => { it("is", () => {}); });\n',
+      /* What a node process it starts reads is recorded with it: b is loaded
+       * there alone. */
+      "src/c.test.ts":
+        'require("child_process").execFileSync(process.execPath, ["-e", "require(" + JSON.stringify(require.resolve("./b")) + ")"]);\n' +
+        'require("fs").appendFileSync(process.env.MARKER, "c\\n");\ndescribe("c", () => { it("is", () => {}); });\n',
+      /* What a node process it starts with an environment of its own (no
+       * recorder) reads is beyond any record, so it runs on every change. */
+      "src/d.test.ts":
+        'require("child_process").execFileSync(process.execPath, ["-e", ""], { env: {} });\nrequire("fs").appendFileSync(process.env.MARKER, "d\\n");\ndescribe("d", () => { it("is", () => {}); });\n',
+    });
+
+    const first = runFabr(files(unique, unique), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(first.status, first.stderr).to.equal(0);
+    expect(ran()).to.deep.equal(["a", "c", "d"]);
+
+    const editedA = runFabr(files(`${unique}-edited`, unique), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(editedA.status, editedA.stderr).to.equal(0);
+    expect(editedA.stderr, "the report covers every file").to.contain("3 tests passed");
+    expect(ran(), "the test that loads the edited source, and the one whose reads are unknown").to.deep.equal(["a", "d"]);
+
+    const editedB = runFabr(files(`${unique}-edited`, `${unique}-edited`), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(editedB.status, editedB.stderr).to.equal(0);
+    expect(ran(), "the test whose child loads the edited source, and the one whose reads are unknown").to.deep.equal(["c", "d"]);
+
+    const again = runFabr(files(`${unique}-edited`, `${unique}-edited`), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(again.status).to.equal(0);
+    expect(ran(), "an unchanged run runs nothing").to.deep.equal([]);
+  });
+
+  it("runs again under layout/pnp only the test file that read a changed package", () => {
+    const { marker, ran } = runMarker();
+    const unique = `${process.pid}-${Date.now()}`;
+    const files = (greeting: string): Record<string, string> => ({
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_package lib { srcs = libsrc:**/*.ts; }\n" +
+        `js_package thing {\n  srcs = src:**/*.ts;\n  tests = src:**/*.test.ts;\n  deps = lib;\n  test_deps = layout/pnp;\n  test_env = { MARKER = '${marker}'; }\n}\n`,
+      "libsrc/index.ts": `exports.greeting = "${greeting}";\n`,
+      "src/a.test.ts":
+        'require("lib");\nrequire("fs").appendFileSync(process.env.MARKER, "a\\n");\ndescribe("a", () => { it("is", () => {}); });\n',
+      "src/b.test.ts": 'require("fs").appendFileSync(process.env.MARKER, "b\\n");\ndescribe("b", () => { it("is", () => {}); });\n',
+    });
+    expect(runFabr(files(unique), ["-DJS_TARGET=es2020", "test", "thing"]).status).to.equal(0);
+    expect(ran()).to.deep.equal(["a", "b"]);
+    const changed = runFabr(files(`${unique}-changed`), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(changed.status, changed.stderr).to.equal(0);
+    /* `b` never loaded `lib`: the packages are keyed on what each file read,
+     * under a PnP table as under a node_modules tree. */
+    expect(ran(), "the file that read the changed package").to.deep.equal(["a"]);
+  });
+
+  it("runs again a test that probed the tree for a package, once the package is there (layout/node_modules)", () => {
+    const { marker, ran } = runMarker();
+    const unique = `${process.pid}-${Date.now()}`;
+    const files = (withOpt: boolean): Record<string, string> => ({
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_package lib { srcs = libsrc:**/*.ts; }\n" +
+        (withOpt ? "js_package opt { srcs = optsrc:**/*.ts; }\n" : "") +
+        `js_package thing {\n  srcs = src:**/*.ts;\n  tests = src:**/*.test.ts;\n  deps = lib${withOpt ? " opt" : ""};\n  test_env = { MARKER = '${marker}'; }\n}\n`,
+      "libsrc/index.ts": `exports.greeting = "${unique}";\n`,
+      "optsrc/index.ts": 'exports.v = "opt";\n',
+      "src/a.test.ts":
+        'const fs = require("fs"); const path = require("path");\n' +
+        'const dir = path.join(__dirname, "..", "node_modules", "opt");\n' +
+        'const present = fs.existsSync(dir) + ":" + fs.existsSync(path.join(dir, "package.json"));\n' +
+        'fs.appendFileSync(process.env.MARKER, "a:" + present + "\\n");\ndescribe("a", () => { it("is", () => {}); });\n',
+    });
+    expect(runFabr(files(false), ["-DJS_TARGET=es2020", "test", "thing"]).status).to.equal(0);
+    expect(ran()).to.deep.equal(["a:false:false"]);
+    /* The probe of the package's directory and of its manifest are both the
+     * package's presence, a row the package's appearance flips. */
+    const added = runFabr(files(true), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(added.status, added.stderr).to.equal(0);
+    expect(ran(), "the test probed for the package").to.deep.equal(["a:true:true"]);
+  });
+
+  it("keys a test on the whole input where a package it loaded was found through the tree's hidden links (layout/node_modules)", () => {
+    /* `lib` requires `other` without declaring it: the tree's hidden links
+     * answer from the whole closure, which no row can pin, so the run is keyed
+     * on everything and a change nothing read still reruns it. */
+    const { marker, ran } = runMarker();
+    const unique = `${process.pid}-${Date.now()}`;
+    const files = (unread: string): Record<string, string> => ({
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_package other { srcs = othersrc:**/*.ts; }\n" +
+        "js_package mid { srcs = midsrc:**/*.ts; deps = other; }\n" +
+        "js_package lib { srcs = libsrc:**/*.ts; deps = mid; }\n" +
+        `js_package thing {\n  srcs = src:**/*.ts;\n  tests = src:**/*.test.ts;\n  deps = lib;\n  test_env = { MARKER = '${marker}'; }\n}\n`,
+      "othersrc/index.ts": `exports.v = "${unique}";\n`,
+      "othersrc/unread.ts": `exports.unread = "${unread}";\n`,
+      "midsrc/index.ts": 'exports.v = require("other").v;\n',
+      "libsrc/index.ts": 'exports.v = require("other").v;\n',
+      "src/a.test.ts":
+        'require("lib");\nrequire("fs").appendFileSync(process.env.MARKER, "a\\n");\ndescribe("a", () => { it("is", () => {}); });\n',
+    });
+    expect(runFabr(files(unique), ["-DJS_TARGET=es2020", "test", "thing"]).status).to.equal(0);
+    expect(ran()).to.deep.equal(["a"]);
+    const changed = runFabr(files(`${unique}-changed`), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(changed.status, changed.stderr).to.equal(0);
+    expect(ran(), "keyed on the whole input").to.deep.equal(["a"]);
+  });
+
+  it("runs again under layout/pnp a test whose own file changed, where a package has a file of its name", () => {
+    /* `lib` ships a `build/index.js` and a `package.json`, names the install
+     * of the package under test holds too: neither may stand in for the
+     * other's in what changed. */
+    const { marker, ran } = runMarker();
+    const unique = `${process.pid}-${Date.now()}`;
+    const files = (own: string): Record<string, string> => ({
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_package lib { srcs = libsrc:**/*.ts; }\n" +
+        `js_package thing {\n  srcs = src:**/*.ts;\n  tests = src:**/*.test.ts;\n  deps = lib;\n  test_deps = layout/pnp;\n  test_env = { MARKER = '${marker}'; }\n}\n`,
+      "libsrc/build/index.ts": `exports.lib = "${unique}";\n`,
+      "src/index.ts": `exports.own = "${own}";\n`,
+      "src/a.test.ts":
+        'require("./index");\nrequire("fs").appendFileSync(process.env.MARKER, "a\\n");\ndescribe("a", () => { it("is", () => {}); });\n',
+    });
+    expect(runFabr(files(unique), ["-DJS_TARGET=es2020", "test", "thing"]).status).to.equal(0);
+    expect(ran()).to.deep.equal(["a"]);
+    const edited = runFabr(files(`${unique}-edited`), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(edited.status, edited.stderr).to.equal(0);
+    expect(ran(), "the test that loads the edited file").to.deep.equal(["a"]);
+  });
+
+  it("runs again a test that loads a dependency whose package.json alone changed", () => {
+    /* `lib` stops exporting `./a`, a file it still ships: node reads the
+     * `exports` of a `package.json` through no `fs` function. */
+    const unique = `${process.pid}-${Date.now()}`;
+    const files = (exported: string): Record<string, string> => ({
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        `\njs_package lib { srcs = libsrc:**/*.ts; exports = libsrc:${exported}.ts; }\n` +
+        "js_package thing {\n  srcs = src:**/*.ts;\n  tests = src:**/*.test.ts;\n  deps = lib;\n}\n",
+      "libsrc/a.ts": `exports.v = "${unique}";\n`,
+      "libsrc/b.ts": "exports.v = 2;\n",
+      "src/a.test.ts": `const assert = require("node:assert");\ndescribe("a", () => { it("loads lib/a", () => { assert.equal(require("lib/a").v, "${unique}"); }); });\n`,
+    });
+    const first = runFabr(files("a"), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(first.status, first.stderr).to.equal(0);
+    const unexported = runFabr(files("b"), ["-DJS_TARGET=es2020", "test", "thing"]);
+    expect(unexported.status, "lib/a is no longer exported").to.not.equal(0);
+    expect(unexported.stderr).to.contain("loads lib/a");
+  });
+});

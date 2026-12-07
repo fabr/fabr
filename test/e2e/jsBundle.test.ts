@@ -18,8 +18,9 @@
  */
 
 import { expect } from "chai";
-import { runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+import { copiedFile, FabrResult, runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
 
+/** @return the file `name` a `cp` copied, failing with the run's stderr where it copied none. */
 /* `js_bundle` resolves its bundler through the `JS_BUNDLER` global as a
  * runnable (fabr's own esbuild driver by default, declared in JS.fabr), so
  * overriding the global swaps the whole driver — exercised here with a
@@ -207,6 +208,8 @@ for (const entry of opts.entries) {
 }
 `;
 
+  /* Two bundles over packages of their own, copied out by one `cp`: each case
+   * reads only the report its own bundle wrote. */
   const staging = {
     ...STUB_TSC,
     "PROJECT.fabr": [
@@ -218,6 +221,10 @@ for (const entry of opts.entries) {
       "js_package simple { version = 2.0.0; srcs = simplepkg/src:**; }",
       "js_bundle app { entry = ./main.js; srcs = @scope/thing simple; deps = @scope/absent; }",
       "js_package @scope/absent { version = 3.0.0; srcs = absent/src:**; }",
+      "js_package @other/shared { version = 1.0.0; srcs = othershared/src:**; }",
+      "js_package @other/thing { version = 1.0.0; srcs = otherpkg/src:**; deps = @other/shared; }",
+      "js_package @other/absent { version = 3.0.0; srcs = otherabsent/src:**; deps = @other/shared; }",
+      "js_bundle shared_app { entry = @other/thing:index.js; deps = @other/absent; }",
       "",
     ].join("\n"),
     "inspect-bundler.js": inspectingBundler,
@@ -225,49 +232,38 @@ for (const entry of opts.entries) {
     "pkg/src/index.ts": 'export const hello = "world";\n',
     "simplepkg/src/index.ts": "export const simple = 1;\n",
     "absent/src/index.ts": "export const absent = 1;\n",
+    "othershared/src/index.ts": "export const shared = 1;\n",
+    "otherpkg/src/index.ts": 'export const hello = "world";\n',
+    "otherabsent/src/index.ts": "export const absent = 1;\n",
   };
+  let staged: FabrResult;
+  beforeAll(() => {
+    staged = runFabr(staging, ["cp", "app", "shared_app", "out"], ["out/app/main-HASH.js", "out/shared_app/index-HASH.js"]);
+  });
 
   it("stages a resolvable manifest and the tree-pool mount, and no node_modules at all", () => {
-    const result = runFabr(staging, ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
+    const report = copiedFile(staged, "out/app/main-HASH.js");
+    expect(staged.status, staged.stderr).to.equal(0);
     /* The table replaces the tree: every package the bundle inlines has a row,
      * and every row's location resolves — through the one pool link staged
      * beside it. A scoped name and a plain one alike. */
-    expect(result.stdout).to.contain("manifest=true");
-    expect(result.stdout).to.contain("node_modules=false");
-    expect(result.stdout).to.contain("row=@scope/thing resolves=true");
-    expect(result.stdout).to.contain("row=simple resolves=true");
+    expect(report).to.contain("manifest=true");
+    expect(report).to.contain("node_modules=false");
+    expect(report).to.contain("row=@scope/thing resolves=true");
+    expect(report).to.contain("row=simple resolves=true");
     /* A declared dep is externalized, never resolved — so it is not in the
      * table, and its import survives the bundle. */
-    expect(result.stdout).to.not.contain("row=@scope/absent");
-    expect(result.stdout).to.contain('external=["@scope/absent"]');
+    expect(report).to.not.contain("row=@scope/absent");
+    expect(report).to.contain('external=["@scope/absent"]');
   });
 
   it("bundles what the entry's package requires even where a dep requires it too", () => {
-    /* @scope/shared reaches the bundle through the entry's package and through
+    /* @other/shared reaches the bundle through the entry's package and through
      * the dep alike, so only the dep itself is left external. */
-    const project = {
-      ...STUB_TSC,
-      "PROJECT.fabr": [
-        "plugin @fabr-build/js;",
-        STUB_TSC_CONFIG,
-        "js_script my_bundler { entry = ./inspect-bundler.js; }",
-        "JS_BUNDLER = my_bundler;",
-        "js_package @scope/shared { version = 1.0.0; srcs = shared/src:**; }",
-        "js_package @scope/thing { version = 1.0.0; srcs = pkg/src:**; deps = @scope/shared; }",
-        "js_package @scope/absent { version = 3.0.0; srcs = absent/src:**; deps = @scope/shared; }",
-        "js_bundle app { entry = @scope/thing:index.js; deps = @scope/absent; }",
-        "",
-      ].join("\n"),
-      "inspect-bundler.js": inspectingBundler,
-      "shared/src/index.ts": "export const shared = 1;\n",
-      "pkg/src/index.ts": 'export const hello = "world";\n',
-      "absent/src/index.ts": "export const absent = 1;\n",
-    };
-    const result = runFabr(project, ["cat", "app:index-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain('external=["@scope/absent"]');
-    expect(result.stdout).to.contain("row=@scope/shared resolves=true");
+    const report = copiedFile(staged, "out/shared_app/index-HASH.js");
+    expect(staged.status, staged.stderr).to.equal(0);
+    expect(report).to.contain('external=["@other/absent"]');
+    expect(report).to.contain("row=@other/shared resolves=true");
   });
 
   /* `js/node_globals` is a source fact the BUNDLE acts on: it reports what fabr
@@ -293,68 +289,92 @@ for (const entry of opts.entries) {
 }
 `;
 
-  const nodeGlobals = (target: string, bundle: string): Record<string, string> => ({
+  /** A project of `bundles`, all built for `target`. */
+  const nodeGlobals = (target: string, bundles: string[]): Record<string, string> => ({
     "PROJECT.fabr": [
       "plugin @fabr-build/js;",
       `JS_TARGET = ${target};`,
       "js_script my_bundler { entry = ./globals-bundler.js; }",
       "JS_BUNDLER = my_bundler;",
-      bundle,
+      ...bundles,
       "",
     ].join("\n"),
     "globals-bundler.js": globalsBundler,
     "main.js": 'console.log("hello");\n',
   });
 
-  const FLAGGED = "js_bundle app { entry = ./main.js; srcs = js/node_globals; }";
+  /** @return a bundle `name` carrying the node-globals flag. */
+  const flagged = (name: string): string => `js_bundle ${name} { entry = ./main.js; srcs = js/node_globals; }`;
+  /** @return a bundle `name` carrying no flag. */
+  const bare = (name: string): string => `js_bundle ${name} { entry = ./main.js; }`;
+
+  /** @return the bundles `names` of `project`, built by one `cp`, each read under its own name. */
+  const copyBundles = (project: Record<string, string>, names: string[]): FabrResult =>
+    runFabr(
+      project,
+      ["cp", ...names, "out"],
+      names.map(name => `out/${name}/main-HASH.js`)
+    );
+
+  let browser: FabrResult;
+  let esmNode: FabrResult;
+  let cjsNode: FabrResult;
+  beforeAll(() => {
+    browser = copyBundles(
+      nodeGlobals("es2021-esm-browser", [
+        flagged("flagged"),
+        "js_bundle declared { entry = ./main.js; srcs = js/node_globals; defines = { global = window; } }",
+        bare("bare"),
+      ]),
+      ["flagged", "declared", "bare"]
+    );
+    esmNode = copyBundles(nodeGlobals("es2021-esm-node", [flagged("flagged"), bare("bare")]), ["flagged", "bare"]);
+    cjsNode = copyBundles(nodeGlobals("es2021-commonjs-node", [bare("bare")]), ["bare"]);
+  });
 
   it("stages the node-globals glue and asks for it, for a browser bundle", () => {
-    const result = runFabr(nodeGlobals("es2021-esm-browser", FLAGGED), ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain('inject=[".fabr-node-globals.js"]');
+    const report = copiedFile(browser, "out/flagged/main-HASH.js");
+    expect(browser.status, browser.stderr).to.equal(0);
+    expect(report).to.contain('inject=[".fabr-node-globals.js"]');
     /* The glue must EXPORT the names: an injected module that only imports its
      * shims binds nothing while still costing every byte of them. */
-    expect(result.stdout).to.contain('glue<<export { Buffer } from "buffer"; export { default as process } from "process"; >>');
+    expect(report).to.contain('glue<<export { Buffer } from "buffer"; export { default as process } from "process"; >>');
     /* `global` needs no package, so it rides the define instead. */
-    expect(result.stdout).to.contain("global=globalThis");
+    expect(report).to.contain("global=globalThis");
   });
 
   it("does nothing for a node bundle, which is already given them", () => {
-    const result = runFabr(nodeGlobals("es2021-esm-node", FLAGGED), ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain("inject=[]");
-    expect(result.stdout).to.contain("global=(unset)");
+    const report = copiedFile(esmNode, "out/flagged/main-HASH.js");
+    expect(esmNode.status, esmNode.stderr).to.equal(0);
+    expect(report).to.contain("inject=[]");
+    expect(report).to.contain("global=(unset)");
   });
 
   it("leaves an explicitly declared `global` define alone", () => {
-    const declared = "js_bundle app { entry = ./main.js; srcs = js/node_globals; defines = { global = window; } }";
-    const result = runFabr(nodeGlobals("es2021-esm-browser", declared), ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain("global=window");
+    const report = copiedFile(browser, "out/declared/main-HASH.js");
+    expect(browser.status, browser.stderr).to.equal(0);
+    expect(report).to.contain("global=window");
   });
 
   it("gives import.meta its CommonJS equivalents in a cjs bundle for node", () => {
-    const bare = "js_bundle app { entry = ./main.js; }";
-    const result = runFabr(nodeGlobals("es2021-commonjs-node", bare), ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain('inject=[".fabr-import-meta.js"]');
-    expect(result.stdout).to.contain('glue<<export const import_meta_url = require("url").pathToFileURL(__filename).href; >>');
-    expect(result.stdout).to.contain("dirname=__dirname");
+    const report = copiedFile(cjsNode, "out/bare/main-HASH.js");
+    expect(cjsNode.status, cjsNode.stderr).to.equal(0);
+    expect(report).to.contain('inject=[".fabr-import-meta.js"]');
+    expect(report).to.contain('glue<<export const import_meta_url = require("url").pathToFileURL(__filename).href; >>');
+    expect(report).to.contain("dirname=__dirname");
   });
 
   it("leaves import.meta alone in an ES module bundle", () => {
-    const bare = "js_bundle app { entry = ./main.js; }";
-    const result = runFabr(nodeGlobals("es2021-esm-node", bare), ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain("inject=[]");
-    expect(result.stdout).to.contain("dirname=(unset)");
+    const report = copiedFile(esmNode, "out/bare/main-HASH.js");
+    expect(esmNode.status, esmNode.stderr).to.equal(0);
+    expect(report).to.contain("inject=[]");
+    expect(report).to.contain("dirname=(unset)");
   });
 
   it("injects nothing when the flag is absent", () => {
-    const bare = "js_bundle app { entry = ./main.js; }";
-    const result = runFabr(nodeGlobals("es2021-esm-browser", bare), ["cat", "app:main-HASH.js"]);
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.contain("inject=[]");
-    expect(result.stdout).to.contain("global=(unset)");
+    const report = copiedFile(browser, "out/bare/main-HASH.js");
+    expect(browser.status, browser.stderr).to.equal(0);
+    expect(report).to.contain("inject=[]");
+    expect(report).to.contain("global=(unset)");
   });
 });

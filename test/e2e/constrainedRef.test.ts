@@ -21,10 +21,8 @@ import { expect } from "chai";
 import { runFabr } from "./harness";
 
 /* A constrained reference (`target<KEY=VALUE>`) applies a build-config delta to
- * just that reference's build. It works in a build script and, per these tests,
- * on the command line for the target-taking verbs (build/shell/…) exactly as it
- * does for ls/cat — the reference is parsed identically everywhere. `${MSG}` in
- * the run command makes the applied constraint observable in the output. */
+ * just that reference's build; on the command line a target-taking verb takes
+ * one as ls/cat do, the reference parsed identically everywhere. */
 const project = {
   "PROJECT.fabr":
     "plugin @fabr-build/js;\n" +
@@ -35,20 +33,10 @@ const project = {
 };
 
 describe("e2e: constrained references on the command line", () => {
-  it("applies the constraint delta when building via a constrained reference", () => {
-    const result = runFabr(project, ["cat", "out<MSG=world>:result.txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("got:world\n");
-  });
-
-  it("leaves the ambient config in place for a plain reference", () => {
-    const result = runFabr(project, ["cat", "out:result.txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("got:hello\n");
-  });
-
-  it("accepts a constrained reference on the bare `build` verb", () => {
+  it("accepts a constrained reference on the bare `build` verb, applying its constraint", () => {
     const result = runFabr(project, ["build", "out<MSG=world>"]);
     expect(result.status).to.equal(0);
+    const cat = runFabr(project, ["cat", "out<MSG=world>:result.txt"]);
+    expect(cat.stdout).to.equal("got:world\n");
   });
 });

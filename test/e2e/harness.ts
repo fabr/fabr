@@ -32,6 +32,7 @@
  * so fixture "TypeScript" must be type-annotation-free (valid JS).
  */
 
+import { expect } from "chai";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -116,6 +117,27 @@ export function removeTree(dir: string): void {
 const CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fabr-e2e-cache-"));
 afterAll(() => removeTree(CACHE_DIR));
 
+/* The directory of the file's run markers, made on first use and removed when
+ * the file's tests are done. */
+let markers: string | undefined;
+afterAll(() => markers !== undefined && fs.rmSync(markers, { recursive: true, force: true }));
+
+/** Make a file outside any project for each test to record that it ran in,
+ * which the runs share, and how to read it: the names recorded since the last
+ * read, sorted. */
+export function runMarker(): { marker: string; ran(): string[] } {
+  markers ??= fs.mkdtempSync(path.join(os.tmpdir(), "fabr-e2e-marker-"));
+  const marker = path.join(fs.mkdtempSync(path.join(markers, "run-")), "ran");
+  return {
+    marker,
+    ran: () => {
+      const lines = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split("\n").filter(Boolean).sort() : [];
+      fs.rmSync(marker, { force: true });
+      return lines;
+    },
+  };
+}
+
 /** How long {@link WatchSession.stop} gives the child to exit on its signal
  * before SIGKILLing it. Longer than fabr's own SHUTDOWN_GRACE_MS deadline, so
  * the clean (and the deadline-forced) exits win whenever fabr is responsive. */
@@ -163,6 +185,13 @@ export interface FabrResult {
    * is cleaned up, so a verb that writes into the project (e.g. `fabr cp`) can be
    * asserted on. Undefined when no `readback` was requested. */
   files?: Record<string, string>;
+}
+
+/** @return the text of `name` among the files `result` read back, failing the test with its stderr where there is none. */
+export function copiedFile(result: FabrResult, name: string): string {
+  const content = result.files?.[name];
+  expect(content, `${name} was not copied:\n${result.stderr}`).to.be.a("string");
+  return content as string;
 }
 
 /**

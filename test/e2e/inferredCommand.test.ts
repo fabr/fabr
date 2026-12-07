@@ -29,24 +29,12 @@ describe("e2e: the command inferred from what a target supports", () => {
     "src/hello.js": 'console.log("hello " + process.argv.slice(2).join(" "));\n',
   };
 
-  it("runs a target whose type only runs", () => {
-    const result = runFabr(SCRIPT_PROJECT, ["prog"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("hello \n");
-  });
-
-  it("hands a run-only target the rest of the command line, fabr options included", () => {
+  it("runs a target whose type only runs, taking fabr's options before it and handing it the rest of the line", () => {
     /* `--json` means something to fabr and nothing here: past the target, the
      * line belongs to the program. */
-    const result = runFabr(SCRIPT_PROJECT, ["prog", "--json", "Ada"]);
+    const result = runFabr(SCRIPT_PROJECT, ["-q", "prog", "--json", "Ada"]);
     expect(result.status).to.equal(0);
     expect(result.stdout).to.equal("hello --json Ada\n");
-  });
-
-  it("still takes fabr's own options before the target", () => {
-    const result = runFabr(SCRIPT_PROJECT, ["-q", "prog", "Ada"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("hello Ada\n");
   });
 
   it("suggests the command that would work when one is written explicitly", () => {

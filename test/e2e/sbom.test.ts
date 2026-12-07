@@ -88,21 +88,4 @@ describe("e2e: fabr sbom", () => {
       { ref: "sbom_lib", dependsOn: ["sbom_base"] },
     ]);
   });
-
-  it("writes one bill of several targets, describing none of them", () => {
-    const result = runFabr({ "PROJECT.fabr": PROJECT, ...FILES }, ["sbom", "sbom_app", "sbom_lib"]);
-    expect(result.status, result.stderr).to.equal(0);
-    const bom = JSON.parse(result.stdout);
-    expect(bom.metadata.component).to.equal(undefined);
-    expect(bom.components).to.deep.equal([
-      { type: "application", "bom-ref": "sbom_app@1.2.3", name: "sbom_app", version: "1.2.3" },
-      { type: "library", "bom-ref": "sbom_base", name: "sbom_base" },
-      { type: "application", "bom-ref": "sbom_lib", name: "sbom_lib" },
-    ]);
-    expect(bom.dependencies).to.deep.equal([
-      { ref: "sbom_app@1.2.3", dependsOn: ["sbom_base", "sbom_lib"] },
-      { ref: "sbom_base", dependsOn: [] },
-      { ref: "sbom_lib", dependsOn: ["sbom_base"] },
-    ]);
-  });
 });

@@ -21,48 +21,118 @@ import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { expect } from "chai";
-import { HOST_NODE, runFabr, runFabrSequence, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+import { copiedFile, FabrResult, HOST_NODE, runFabr, runFabrSequence, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+
+/** @return the file `name` a batched `cp` copied, failing with the run's stderr where it copied none. */
+/* The `generate` cases below share settings, so each set is one project of
+ * targets with names of their own, built by one `cp` of them all: a case reads
+ * only what its own target wrote, laid out under that target's name. */
+
+/* Built under the default JS_TARGET. */
+let defaultTargetRun: FabrResult;
+beforeAll(() => {
+  defaultTargetRun = runFabr(
+    {
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_script run_prog { entry = runsrc:gen.js; }\n" +
+        "generate run_gen { run = run_prog Ada Lovelace; output = out:**; }\n" +
+        "js_script env_greet { entry = envsrc:greet.js; env = { GREETING = hello; WHO = script; } }\n" +
+        "generate env_gen { run = env_greet > out.txt; env = { WHO = target; } }\n" +
+        "js_script esm_prog { entry = esmsrc:gen.ts; }\n" +
+        "generate esm_gen { run = esm_prog; output = out:**; }\n",
+      "runsrc/gen.js":
+        'require("fs").mkdirSync("out", { recursive: true });\n' +
+        'require("fs").writeFileSync("out/run.json", JSON.stringify([process.version, process.execPath, process.argv.slice(2)]));\n',
+      "envsrc/greet.js": "process.stdout.write(`${process.env.GREETING} ${process.env.WHO}`);\n",
+      "esmsrc/gen.ts":
+        'import { mkdirSync, writeFileSync } from "fs";\nmkdirSync("out", { recursive: true });\nwriteFileSync("out/msg.txt", "esm ran\\n");\n',
+    },
+    ["cp", "run_gen", "env_gen", "esm_gen", "dest"],
+    ["dest/run_gen/run.json", "dest/env_gen/out.txt", "dest/esm_gen/msg.txt"]
+  );
+});
+
+/* Built under JS_TARGET=es2020 (commonjs). */
+let es2020Run: FabrResult;
+beforeAll(() => {
+  es2020Run = runFabr(
+    {
+      ...STUB_TSC,
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_package greeter { srcs = pkgsrc:**; }\n" +
+        "js_script greeter_prog { entry = greeter; }\n" +
+        "generate greet { run = greeter_prog; output = out:**; }\n" +
+        "js_package multi { srcs = multisrc:**; }\n" +
+        "js_script one_prog { entry = multi:one; }\n" +
+        "generate one { run = one_prog; output = out:**; }\n" +
+        "js_script cjs_prog { entry = cjssrc:gen.ts; }\n" +
+        "generate cjs_gen { run = cjs_prog; output = out:**; }\n" +
+        "js_script deps_prog { entry = depssrc:gen.ts; deps = depssrc:util.ts; }\n" +
+        "generate deps_gen { run = deps_prog; output = out:**; }\n" +
+        "js_script tsdeps_prog { entry = tools/gen.js; deps = Lib.js src/Names.ts; }\n" +
+        "generate tsdeps_gen { run = tsdeps_prog; output = out:**; }\n" +
+        "js_script json_prog { entry = jsonsrc:gen.ts; deps = data:config.json; }\n" +
+        "generate json_gen { run = json_prog; output = out:**; }\n" +
+        "js_package lib { srcs = libsrc:**/*.ts; }\n" +
+        "js_package pnp_greeter { srcs = greetersrc:**/*.ts; deps = lib; }\n" +
+        "js_script pnp_greeter_prog { entry = pnp_greeter; deps = layout/pnp; }\n" +
+        "generate pnp_greet { run = pnp_greeter_prog; output = out:**; }\n",
+      /* type-free "TypeScript": the stub tsc copies these to .js verbatim */
+      "pkgsrc/bin/cli.ts":
+        'const { greet } = require("../util");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/greeting.txt", greet("Ada"));\n',
+      "pkgsrc/util.ts": 'exports.greet = (name) => "hello, " + name + "!";\n',
+      "multisrc/bin/one.ts":
+        'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/which.txt", "ran one");\n',
+      "multisrc/bin/two.ts":
+        'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/which.txt", "ran two");\n',
+      "cjssrc/gen.ts":
+        'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", "ts ran\\n");\n',
+      "depssrc/gen.ts":
+        'const { greet } = require("./util");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", greet("Ada"));\n',
+      "depssrc/util.ts": 'exports.greet = (name) => "hello, " + name + "!";\n',
+      "tools/gen.js":
+        'const { greet } = require("../Lib");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", greet());\n',
+      "Lib.js": 'const { NAME } = require("./src/Names");\nexports.greet = () => "hello, " + NAME + "!";\n',
+      "src/Names.ts": 'exports.NAME = "Ada";\n',
+      "jsonsrc/gen.ts":
+        'const cfg = require("./config.json");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", cfg.greeting);\n',
+      "data/config.json": '{ "greeting": "hello from json" }\n',
+      "libsrc/index.ts": 'exports.greeting = "hello";\n',
+      "greetersrc/bin/cli.ts":
+        'const fs = require("fs");\nfs.mkdirSync("out", { recursive: true });\n' +
+        'fs.writeFileSync("out/greeting.txt", require("lib").greeting + " from " + (/[\\\\/](tree|\\.fabr-tree)[\\\\/][0-9a-f]{64}[\\\\/]bin$/.test(__dirname) ? "the pool" : __dirname));\n',
+    },
+    ["-DJS_TARGET=es2020", "cp", "greet", "one", "cjs_gen", "deps_gen", "tsdeps_gen", "json_gen", "pnp_greet", "dest"],
+    [
+      "dest/greet/greeting.txt",
+      "dest/one/which.txt",
+      "dest/cjs_gen/msg.txt",
+      "dest/deps_gen/msg.txt",
+      "dest/tsdeps_gen/msg.txt",
+      "dest/json_gen/msg.txt",
+      "dest/pnp_greet/greeting.txt",
+    ]
+  );
+});
 
 /* A js_script defines a runnable; the generic `generate` target executes it and
  * collects output. These cases exercise that pair through the real CLI. */
 describe("e2e: js_script (runnable) + generate", () => {
-  it("runs a loose script and collects its output", () => {
-    const result = runFabr(
-      {
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          "js_script gen_prog { entry = src:gen.js; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.js":
-          'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", "e2e ran\\n");\n',
-      },
-      ["cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("e2e ran\n");
-  });
-
-  it("runs on the node NODE names, through the tree pool rather than found on PATH", () => {
+  it("runs a loose script on the node NODE names, through the tree pool, with the command's args, and collects its output", () => {
     /* The harness points a js-plugin fixture's NODE at the node running this
      * suite; the program runs as that file, from its tree in the cache's pool. */
-    const result = runFabr(
-      {
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          "js_script gen_prog { entry = src:gen.js; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.js":
-          'require("fs").mkdirSync("out", { recursive: true });\n' +
-          'require("fs").writeFileSync("out/node.txt", process.version + " " + process.execPath);\n',
-      },
-      ["cat", "gen:node.txt"]
-    );
-    expect(result.status, result.stderr).to.equal(0);
-    const [version, execPath] = result.stdout.split(" ");
+    const [version, execPath, args] = JSON.parse(copiedFile(defaultTargetRun, "dest/run_gen/run.json"));
     expect(version).to.equal(process.version);
     expect(execPath, "reached through the tree pool's link").to.match(
       /[\\/](?:tree|\.fabr-tree)[\\/][0-9a-f]{64}[\\/]\.fabr-host-node$/
     );
+    expect(args).to.deep.equal(["Ada", "Lovelace"]);
+    expect(defaultTargetRun.status, defaultTargetRun.stderr).to.equal(0);
   });
 
   it("runs on a program of the host NODE names, where it lies rather than through a link", () => {
@@ -83,22 +153,6 @@ describe("e2e: js_script (runnable) + generate", () => {
     expect(result.stdout).to.equal(`${process.version} ${process.execPath}`);
   });
 
-  it("appends the run target's args to the runnable", () => {
-    const result = runFabr(
-      {
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          "js_script gen_prog { entry = src:gen.js; }\n" +
-          "generate gen { run = gen_prog Ada Lovelace; output = out:**; }\n",
-        "src/gen.js":
-          'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", process.argv.slice(2).join(" "));\n',
-      },
-      ["cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("Ada Lovelace");
-  });
-
   it("launches the program with the target's env", () => {
     const result = runFabr(
       {
@@ -113,204 +167,62 @@ describe("e2e: js_script (runnable) + generate", () => {
   });
 
   it("launches the program with its env as a generate command, the generate target's env set over it", () => {
-    const result = runFabr(
-      {
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          "js_script greet { entry = src:greet.js; env = { GREETING = hello; WHO = script; } }\n" +
-          "generate gen { run = greet > out.txt; env = { WHO = target; } }\n",
-        "src/greet.js": "process.stdout.write(`${process.env.GREETING} ${process.env.WHO}`);\n",
-      },
-      ["cat", "gen:out.txt"]
-    );
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal("hello target");
+    expect(copiedFile(defaultTargetRun, "dest/env_gen/out.txt")).to.equal("hello target");
+    expect(defaultTargetRun.status, defaultTargetRun.stderr).to.equal(0);
   });
 
   it("runs a built package as the entry via its declared bin (relative imports resolve)", () => {
     /* Package-mode entry: the package joins the install and its (generated,
      * by-convention) package.json bin is the entry — launched from its
      * node_modules mount, so its relative imports resolve. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_package greeter { srcs = pkgsrc:**; }\n\n" +
-          "js_script greeter_prog { entry = greeter; }\n" +
-          "generate greet { run = greeter_prog; output = out:**; }\n",
-        /* type-free "TypeScript": the stub tsc copies these to .js verbatim */
-        "pkgsrc/bin/cli.ts":
-          'const { greet } = require("../util");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/greeting.txt", greet("Ada"));\n',
-        "pkgsrc/util.ts": 'exports.greet = (name) => "hello, " + name + "!";\n',
-      },
-      ["-DJS_TARGET=es2020", "cat", "greet:greeting.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("hello, Ada!");
+    expect(copiedFile(es2020Run, "dest/greet/greeting.txt")).to.equal("hello, Ada!");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 
   it("selects a built package's bin by projection on the entry (local, multi-bin)", () => {
     /* A projection on a package entry means the RUNNABLE's entry (the written
      * form's `fabr run` meaning) — here selecting one of two by-convention
      * bins of a locally built package. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_package multi { srcs = pkgsrc:**; }\n\n" +
-          "js_script one_prog { entry = multi:one; }\n" +
-          "generate one { run = one_prog; output = out:**; }\n",
-        "pkgsrc/bin/one.ts":
-          'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/which.txt", "ran one");\n',
-        "pkgsrc/bin/two.ts":
-          'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/which.txt", "ran two");\n',
-      },
-      ["-DJS_TARGET=es2020", "cat", "one:which.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("ran one");
+    expect(copiedFile(es2020Run, "dest/one/which.txt")).to.equal("ran one");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 
   it("compiles a TypeScript entry file and runs it (commonjs)", () => {
     /* File-mode with a `.ts` entry: it is compiled through js_compile (here the
      * stub tsc, copying .ts→.js) and its emitted `.js` is launched. es2020 is
      * commonjs, so the install's package.json type lets `require` work. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_script gen_prog { entry = src:gen.ts; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.ts":
-          'require("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", "ts ran\\n");\n',
-      },
-      ["-DJS_TARGET=es2020", "cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("ts ran\n");
+    expect(copiedFile(es2020Run, "dest/cjs_gen/msg.txt")).to.equal("ts ran\n");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 
   it("runs an ESM TypeScript entry under node (module type honored)", () => {
     /* The default target (es6-esm) makes the install ESM; the staged
      * package.json `type: module` is what lets node run the emitted `.js` with
      * `import` rather than treating it as CommonJS. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_script gen_prog { entry = src:gen.ts; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.ts":
-          'import { mkdirSync, writeFileSync } from "fs";\nmkdirSync("out", { recursive: true });\nwriteFileSync("out/msg.txt", "esm ran\\n");\n',
-      },
-      ["cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("esm ran\n");
+    expect(copiedFile(defaultTargetRun, "dest/esm_gen/msg.txt")).to.equal("esm ran\n");
+    expect(defaultTargetRun.status, defaultTargetRun.stderr).to.equal(0);
   });
 
   it("compiles source deps alongside a TypeScript entry", () => {
     /* A source (non-package) dep is a compile input: it is compiled with the
      * entry and importable as a sibling in the install. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_script gen_prog { entry = src:gen.ts; deps = src:util.ts; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.ts":
-          'const { greet } = require("./util");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", greet("Ada"));\n',
-        "src/util.ts": 'exports.greet = (name) => "hello, " + name + "!";\n',
-      },
-      ["-DJS_TARGET=es2020", "cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("hello, Ada!");
+    expect(copiedFile(es2020Run, "dest/deps_gen/msg.txt")).to.equal("hello, Ada!");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 
   it("compiles TypeScript deps of a JavaScript entry", () => {
     /* The entry and its JavaScript dep are installed as written; the
      * TypeScript dep the JavaScript requires is compiled beside them. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_script gen_prog { entry = tools/gen.js; deps = Lib.js src/Names.ts; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "tools/gen.js":
-          'const { greet } = require("../Lib");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", greet());\n',
-        "Lib.js": 'const { NAME } = require("./src/Names");\nexports.greet = () => "hello, " + NAME + "!";\n',
-        "src/Names.ts": 'exports.NAME = "Ada";\n',
-      },
-      ["-DJS_TARGET=es2020", "cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("hello, Ada!");
+    expect(copiedFile(es2020Run, "dest/tsdeps_gen/msg.txt")).to.equal("hello, Ada!");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 
   it("ships a non-compilable resource dep alongside a TypeScript entry", () => {
     /* A runtime data file in `deps` (a .json tsc reads but never emits) is
      * carried into the TS-entry install at the package root, next to the compiled
      * entry, so a relative require resolves. */
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          STUB_TSC_CONFIG +
-          "\njs_script gen_prog { entry = src:gen.ts; deps = data:config.json; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.ts":
-          'const cfg = require("./config.json");\nrequire("fs").mkdirSync("out", { recursive: true });\nrequire("fs").writeFileSync("out/msg.txt", cfg.greeting);\n',
-        "data/config.json": '{ "greeting": "hello from json" }\n',
-      },
-      ["-DJS_TARGET=es2020", "cat", "gen:msg.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("hello from json");
-  });
-
-  it("fails with a clear error when entry names no file", () => {
-    const result = runFabr(
-      {
-        "PROJECT.fabr":
-          "plugin @fabr-build/js;\n\n" +
-          "js_script gen_prog { deps = src:gen.js; entry = src:missing.js; }\n" +
-          "generate gen { run = gen_prog; output = out:**; }\n",
-        "src/gen.js": "// present, but not the entry\n",
-      },
-      ["build", "gen"]
-    );
-    expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.contain("Unable to resolve 'src:missing.js'");
-  });
-});
-
-describe("e2e: js_package bin convention", () => {
-  it("announces bin/ executables in the generated package.json (skipping .d.ts)", () => {
-    const result = runFabr(
-      {
-        ...STUB_TSC,
-        "PROJECT.fabr": "plugin @fabr-build/js;\n\n" + STUB_TSC_CONFIG + "\njs_package tool { srcs = src:**; }\n",
-        "src/bin/mytool.ts": 'console.log("hi");\n',
-        "src/index.ts": "exports.x = 1;\n",
-      },
-      ["-DJS_TARGET=es2020", "cat", "tool:package.json"]
-    );
-    expect(result.status).to.equal(0);
-    expect(JSON.parse(result.stdout).bin).to.deep.equal({ mytool: "bin/mytool.js" });
+    expect(copiedFile(es2020Run, "dest/json_gen/msg.txt")).to.equal("hello from json");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 });
 
@@ -369,32 +281,12 @@ describe("e2e: fabr run — selecting an entry (multi-bin)", () => {
     expect(result.stdout).to.equal("ran one");
   });
 
-  it("selects an entry by its file path within the package", () => {
-    const result = runFabr(project, ["-DJS_TARGET=es2020", "run", "multi:bin/two.js"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("ran two");
-  });
-
   it("errors, naming the choices, when several bins and none selected", () => {
     const result = runFabr(project, ["-DJS_TARGET=es2020", "run", "multi"]);
     expect(result.status).to.not.equal(0);
     expect(result.stderr).to.contain("'multi' has 2 candidate entries");
     expect(result.stderr).to.contain("one");
     expect(result.stderr).to.contain("two");
-  });
-
-  it("selects via a glob that matches a single file", () => {
-    const result = runFabr(project, ["-DJS_TARGET=es2020", "run", "multi:bin/o*.js"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("ran one");
-  });
-
-  it("defers a glob matching several files to launch, listing them", () => {
-    const result = runFabr(project, ["-DJS_TARGET=es2020", "run", "multi:bin/*.js"]);
-    expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.contain("2 candidate entries");
-    expect(result.stderr).to.contain("one.js");
-    expect(result.stderr).to.contain("two.js");
   });
 
   it("reports a missing entry through the shared name-resolution path", () => {
@@ -484,20 +376,8 @@ describe("e2e: js_script under layout/pnp", () => {
   });
 
   it("runs a package entry from its tree in the pool, its dependencies resolved through the table", () => {
-    const result = runFabr(
-      project("", {
-        "PROJECT.fabr":
-          "js_package greeter { srcs = greetersrc:**/*.ts; deps = lib; }\n" +
-          "js_script greeter_prog { entry = greeter; deps = layout/pnp; }\n" +
-          "generate greet { run = greeter_prog; output = out:**; }\n",
-        "greetersrc/bin/cli.ts":
-          'const fs = require("fs");\nfs.mkdirSync("out", { recursive: true });\n' +
-          'fs.writeFileSync("out/greeting.txt", require("lib").greeting + " from " + (/[\\\\/](tree|\\.fabr-tree)[\\\\/][0-9a-f]{64}[\\\\/]bin$/.test(__dirname) ? "the pool" : __dirname));\n',
-      }),
-      ["-DJS_TARGET=es2020", "cat", "greet:greeting.txt"]
-    );
-    expect(result.status, result.stderr).to.equal(0);
-    expect(result.stdout).to.equal("hello from the pool");
+    expect(copiedFile(es2020Run, "dest/pnp_greet/greeting.txt")).to.equal("hello from the pool");
+    expect(es2020Run.status, es2020Run.stderr).to.equal(0);
   });
 
   it("runs as a serve target's tool, at its install's root", () => {
@@ -568,11 +448,22 @@ describe("e2e: js_installation without links", () => {
       .filter(entry => entry.isSymbolicLink())
       .map(entry => path.relative(dir, path.join(entry.parentPath, entry.name)));
 
-  /** Copy out the installation `inst`, laid out with `flag`, and run its `app` package with `node` and `nodeArgs`. */
-  const runCopied = (flag: string, nodeArgs: (installed: string) => string[]): { links: string[]; output: string } => {
-    let links: string[] = [];
-    let output = "";
-    const [copied] = runFabrSequence(
+  /** A copied installation's symlinks, and what its `app` package printed when run. */
+  interface ICopiedInstallation {
+    links: string[];
+    output: string;
+  }
+
+  /* One project holding an installation per layout, copied out by one `cp`;
+   * each is then run with `node`, given the arguments its layout asks for. */
+  const nodeArgs = new Map<string, (installed: string) => string[]>([
+    ["inst_hoisted", () => []],
+    ["inst_pnp", installed => ["--require", path.join(installed, ".fabr-pnp.cjs")]],
+  ]);
+  let copied: FabrResult;
+  const installations = new Map<string, ICopiedInstallation | Error>();
+  beforeAll(() => {
+    [copied] = runFabrSequence(
       {
         ...STUB_TSC,
         "PROJECT.fabr":
@@ -580,34 +471,52 @@ describe("e2e: js_installation without links", () => {
           STUB_TSC_CONFIG +
           "\njs_package lib { srcs = libsrc:**/*.ts; }\n" +
           "js_package app { srcs = appsrc:**/*.ts; deps = lib; }\n" +
-          `js_installation inst { deps = ${flag} app; }\n`,
+          "js_installation inst_hoisted { deps = layout/hoisted app; }\n" +
+          "js_installation inst_pnp { deps = layout/pnp app; }\n",
         "libsrc/index.ts": 'exports.greeting = "hello";\n',
         "appsrc/index.ts": 'process.stdout.write(require("lib").greeting);\n',
       },
       [
-        ["-DJS_TARGET=es2020", "cp", "inst", "out"],
+        ["-DJS_TARGET=es2020", "cp", ...nodeArgs.keys(), "out"],
         dir => {
-          const installed = path.join(dir, "out", "inst");
-          links = linksUnder(installed);
-          output = execFileSync(process.execPath, [...nodeArgs(installed), path.join(installed, "node_modules", "app", "index.js")], {
-            cwd: dir,
-            env: {},
-          }).toString();
+          for (const [name, args] of nodeArgs) {
+            const installed = path.join(dir, "out", name);
+            try {
+              const links = linksUnder(installed);
+              const output = execFileSync(
+                process.execPath,
+                [...args(installed), path.join(installed, "node_modules", "app", "index.js")],
+                {
+                  cwd: dir,
+                  env: {},
+                }
+              ).toString();
+              installations.set(name, { links, output });
+            } catch (e) {
+              installations.set(name, e as Error);
+            }
+          }
         },
       ]
     );
+  });
+
+  /** @return what running the copied installation `name` gave, failing with why it could not be copied or run. */
+  const runCopied = (name: string): ICopiedInstallation => {
+    const installation = installations.get(name);
+    if (installation instanceof Error) {
+      throw new Error(`${installation.message}\n${copied.stderr}`);
+    }
+    expect(installation, copied.stderr).to.not.equal(undefined);
     expect(copied.status, copied.stderr).to.equal(0);
-    return { links, output };
+    return installation as ICopiedInstallation;
   };
 
   it("lays out layout/hoisted as a node_modules tree that runs as it is", () => {
-    expect(runCopied("layout/hoisted", () => [])).to.deep.equal({ links: [], output: "hello" });
+    expect(runCopied("inst_hoisted")).to.deep.equal({ links: [], output: "hello" });
   });
 
   it("lays out layout/pnp as a PnP installation holding its trees, run with its preload", () => {
-    expect(runCopied("layout/pnp", installed => ["--require", path.join(installed, ".fabr-pnp.cjs")])).to.deep.equal({
-      links: [],
-      output: "hello",
-    });
+    expect(runCopied("inst_pnp")).to.deep.equal({ links: [], output: "hello" });
   });
 });

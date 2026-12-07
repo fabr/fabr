@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { runFabr } from "./harness";
+import { FabrResult, runFabr } from "./harness";
 
 /* `fabr list-targets`: the model-query verb that prints the targets declared in
  * the project (name, type and the operations its type has rules for),
@@ -37,8 +37,24 @@ describe("e2e: list-targets", () => {
     ].join("\n"),
   };
 
+  /* System-contributed targets (declared in core's / a plugin's lib files —
+   * e.g. fabr's own driver tools in JS.fabr) are origin-filtered from the
+   * default listing: it shows *your* targets. `--all` lifts the filter, and an
+   * explicitly-named system target always shows (naming it is explicit
+   * interest). */
+  const withPlugin = {
+    "PROJECT.fabr": "plugin @fabr-build/js;\nzip only { srcs = x; }\n",
+  };
+
+  /* The listing with no filter, of both projects above as one, which the
+   * first tests below read. */
+  let listed: FabrResult;
+  beforeAll(() => {
+    listed = runFabr({ "PROJECT.fabr": withPlugin["PROJECT.fabr"] + project["PROJECT.fabr"] }, ["list-targets"]);
+  });
+
   it("lists declared targets with their types and operations, sub-namespaces qualified", () => {
-    const result = runFabr(project, ["list-targets"]);
+    const result = listed;
     expect(result.status).to.equal(0);
     expect(result.stdout).to.match(/^hello\s+zip\s+\[build\]$/m);
     expect(result.stdout).to.match(/^world\s+zip\s+\[build\]$/m);
@@ -55,10 +71,7 @@ describe("e2e: list-targets", () => {
     /* Declaring the js plugin brings in its `npm_repository @npm` — a repository
      * instance, which shares the target-decl shape but is not a build target, so
      * it must not appear in the target listing. */
-    const withPlugin = {
-      "PROJECT.fabr": "plugin @fabr-build/js;\nzip only { srcs = x; }\n",
-    };
-    const result = runFabr(withPlugin, ["list-targets"]);
+    const result = listed;
     expect(result.status).to.equal(0);
     expect(result.stdout).to.match(/^only\s+zip\s+\[build\]$/m);
     expect(result.stdout).not.to.match(/@npm/);
@@ -116,17 +129,8 @@ describe("e2e: list-targets", () => {
     expect(none.stdout).to.equal("");
   });
 
-  /* System-contributed targets (declared in core's / a plugin's lib files —
-   * e.g. fabr's own driver tools in JS.fabr) are origin-filtered from the
-   * default listing: it shows *your* targets. `--all` lifts the filter, and an
-   * explicitly-named system target always shows (naming it is explicit
-   * interest). */
-  const withPlugin = {
-    "PROJECT.fabr": "plugin @fabr-build/js;\nzip only { srcs = x; }\n",
-  };
-
   it("hides system-contributed targets by default and shows them under --all", () => {
-    const hidden = runFabr(withPlugin, ["list-targets"]);
+    const hidden = listed;
     expect(hidden.status).to.equal(0);
     expect(hidden.stdout).to.match(/^only\s+zip\s+\[build\]$/m);
     expect(hidden.stdout).not.to.match(/POSTCSS_DRIVER|ts\/nostrict/);

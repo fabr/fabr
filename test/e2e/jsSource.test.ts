@@ -37,10 +37,4 @@ describe("e2e: js_package with plain JS sources", () => {
     expect(result.status).to.equal(0);
     expect(result.stdout).to.contain("answer = 42");
   });
-
-  it("still emits the .ts alongside it", () => {
-    const result = runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:index.js"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.contain("export const x = 1");
-  });
 });

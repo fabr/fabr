@@ -262,6 +262,12 @@ describe("Command", () => {
     expect(capture(["ls", "-w", "foo"]).err.join("\n")).to.match(/'-w' is not valid for the 'ls'/);
   });
 
+  it("refuses cp without a destination as well as a source", () => {
+    const { exit, err } = capture(["cp", "files:a.txt"]);
+    expect(exit).to.equal(1);
+    expect(err.join("\n")).to.match(/cp requires .* destination/);
+  });
+
   it("turns coverage on with --coverage, writing to coverage/ or the directory given", () => {
     const plain = parseCommandLine(["node", "fabr", "test", "--coverage", "foo"]);
     expect(plain.properties.get("COVERAGE")).to.equal("on");

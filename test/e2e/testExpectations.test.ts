@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { runFabr, startFabrWatch, started, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+import { FabrResult, runFabr, startFabrWatch, started, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
 
 /** Start lines only — see {@link started}. */
 const TESTING_THING = started("Testing thing");
@@ -102,6 +102,52 @@ function reportOf(failed) {
 
   const SNAP = "src/__snapshots__/thing.test.ts.snap";
 
+  /** @return the declaration of a package `name` like `thing`, over the sources under `dir`. */
+  const packageOf = (name: string, dir: string): string =>
+    `js_package ${name} {\n  srcs = ${dir}:**/*.ts;\n  tests = ${dir}:**/*.test.ts;\n  test_expectations = ${dir}:**/__snapshots__/*.snap;\n}\n`;
+  /** @return where the record of package `name` of {@link packages} lies. */
+  const snapOf = (name: string): string => `src/${name}/__snapshots__/thing.test.ts.snap`;
+  /**
+   * Get a project of a package per entry of `values`, each named for it, whose
+   * test is `src/<name>/thing.test.ts` with the entry's value and is recorded
+   * as `records` holds for its name, tested with `header`'s runner.
+   */
+  const packages = (header: string, values: Record<string, string>, records: Record<string, string> = {}): Record<string, string> => ({
+    ...STUB_TSC,
+    "PROJECT.fabr":
+      header +
+      Object.keys(values)
+        .map(name => packageOf(name, `src/${name}`))
+        .join(""),
+    ...Object.fromEntries(Object.entries(values).map(([name, value]) => [`src/${name}/thing.test.ts`, value])),
+    ...Object.fromEntries(Object.entries(records).map(([name, record]) => [snapOf(name), record])),
+  });
+  /** @return a project of {@link packages} tested with the fixture runner, each test exporting its value. */
+  const fixturePackages = (values: Record<string, string>, records: Record<string, string> = {}): Record<string, string> => ({
+    ...packages(
+      "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "js_script fixture_runner { deps = runner:**; entry = runner:run.js; }\n" +
+        "JS_NODE_TEST_RUNNER = fixture_runner;\n",
+      Object.fromEntries(Object.entries(values).map(([name, value]) => [name, `exports.value = ${JSON.stringify(value)};\n`])),
+      records
+    ),
+    "runner/run.js": RUNNER,
+  });
+
+  /* Both of these run `thing` against a stale record without -u. */
+  let stale: FabrResult;
+  /* These two are updated together. */
+  let updated: FabrResult;
+  beforeAll(() => {
+    stale = runFabr(project("two", { [SNAP]: "recorded: one\n" }), ["-DJS_TARGET=es2020", "test", "thing"], [SNAP]);
+    updated = runFabr(
+      fixturePackages({ changed: "two", fresh: "fresh" }, { changed: "recorded: one\n" }),
+      ["-DJS_TARGET=es2020", "test", "-u", "changed", "fresh"],
+      [snapOf("changed"), snapOf("fresh")]
+    );
+  });
+
   it("runs the runner its framework's global names", () => {
     /* JS_NODE_TEST_RUNNER, replaced by the fixture: were it ignored, fabr's own
      * runner would run the file and report no tests. */
@@ -111,27 +157,24 @@ function reportOf(failed) {
   });
 
   it("fails when the recorded expectation no longer matches", () => {
-    const result = runFabr(project("two", { [SNAP]: "recorded: one\n" }), ["-DJS_TARGET=es2020", "test", "thing"]);
-    expect(result.status).to.not.equal(0);
+    expect(stale.status).to.not.equal(0);
     /* Rendered as a test outcome, like any other red run */
-    expect(result.stderr).to.contain("1 of 1 test failed");
-    expect(result.stderr).to.contain("records a value");
+    expect(stale.stderr).to.contain("1 of 1 test failed");
+    expect(stale.stderr).to.contain("records a value");
   });
 
   it("writes nothing back to the source tree without -u", () => {
     /* Double-gated: a check run neither asks the runner to update nor collects
      * anything to write, so the stale record survives a failed run untouched. */
-    const result = runFabr(project("two", { [SNAP]: "recorded: one\n" }), ["-DJS_TARGET=es2020", "test", "thing"], [SNAP]);
-    expect(result.status).to.not.equal(0);
-    expect(result.files?.[SNAP]).to.equal("recorded: one\n");
+    expect(stale.status).to.not.equal(0);
+    expect(stale.files?.[SNAP]).to.equal("recorded: one\n");
   });
 
   it("updates the recorded expectation in the source tree under -u", () => {
-    const result = runFabr(project("two", { [SNAP]: "recorded: one\n" }), ["-DJS_TARGET=es2020", "test", "-u", "thing"], [SNAP]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.[SNAP]).to.equal("recorded: two\n");
+    expect(updated.status, updated.stderr).to.equal(0);
+    expect(updated.files?.[snapOf("changed")]).to.equal("recorded: two\n");
     /* Reported per file, project-relative */
-    expect(result.stderr).to.contain(`Updated ${SNAP}`);
+    expect(updated.stderr).to.contain(`Updated ${snapOf("changed")}`);
   });
 
   it("honours a DECLARED `TEST_EXPECTATIONS = update;` the same as -u", () => {
@@ -152,9 +195,8 @@ function reportOf(failed) {
     /* The runner works in compiled names (`thing.test.js`) and necessarily emits
      * a new record under one; the write-back mapping — which is the side that
      * knows about sources — puts it back as `thing.test.ts.snap`. */
-    const result = runFabr(project("fresh"), ["-DJS_TARGET=es2020", "test", "-u", "thing"], [SNAP]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.[SNAP]).to.equal("recorded: fresh\n");
+    expect(updated.status, updated.stderr).to.equal(0);
+    expect(updated.files?.[snapOf("fresh")]).to.equal("recorded: fresh\n");
   });
 
   it("reports nothing when an update run changes no bytes", () => {
@@ -193,6 +235,41 @@ function reportOf(failed) {
       ...extra,
     });
     const recorded = (value: string): string => `exports[\`records a value 1\`] = \`\n{\n  "value": "${value}"\n}\n\`;\n`;
+    /** @return a project of {@link packages} tested with fabr's own runner, each test recording its value. */
+    const nativePackages = (values: Record<string, string>, records: Record<string, string>): Record<string, string> =>
+      packages(
+        "plugin @fabr-build/js;\n\n" + STUB_TSC_CONFIG,
+        Object.fromEntries(
+          Object.entries(values).map(([name, value]) => [
+            name,
+            `it("records a value", t => { t.assert.snapshot({ value: ${JSON.stringify(value)} }); });\n`,
+          ])
+        ),
+        records
+      );
+
+    /* Unique to this run, so the first run of `edited` is a miss whatever the shared cache holds. */
+    const value = `${process.pid}-${Date.now()}`;
+    /* `matching` and `edited` pass; then `unrecorded` and `edited`, its record edited, fail. */
+    let passing: FabrResult;
+    let failing: FabrResult;
+    beforeAll(() => {
+      if (snapshots === it.skip) {
+        return;
+      }
+      passing = runFabr(nativePackages({ matching: "one", edited: value }, { matching: recorded("one"), edited: recorded(value) }), [
+        "-DJS_TARGET=es2020",
+        "test",
+        "matching",
+        "edited",
+      ]);
+      failing = runFabr(nativePackages({ unrecorded: "one", edited: value }, { edited: recorded(`${value}-edited`) }), [
+        "-DJS_TARGET=es2020",
+        "test",
+        "unrecorded",
+        "edited",
+      ]);
+    });
 
     snapshots("records a snapshot under -u, named for the source file", () => {
       const result = runFabr(native("one"), ["-DJS_TARGET=es2020", "test", "-u", "thing"], [SNAP]);
@@ -202,34 +279,26 @@ function reportOf(failed) {
     });
 
     snapshots("passes against a matching record", () => {
-      const result = runFabr(native("one", { [SNAP]: recorded("one") }), ["-DJS_TARGET=es2020", "test", "thing"]);
-      expect(result.status).to.equal(0);
-      expect(result.stderr).to.contain("1 test passed");
-    });
-
-    snapshots("reports a mismatch as a diff, naming fabr's own remedy", () => {
-      const result = runFabr(native("two", { [SNAP]: recorded("one") }), ["-DJS_TARGET=es2020", "test", "thing"]);
-      expect(result.status).to.not.equal(0);
-      expect(result.stderr).to.contain("does not match its recorded snapshot. Run 'fabr test -u'");
-      expect(result.stderr).to.contain('-   "value": "one"');
-      expect(result.stderr).to.contain('+   "value": "two"');
+      expect(passing.status, passing.stderr).to.equal(0);
+      expect(passing.stderr).to.contain("matching: 1 test passed");
     });
 
     snapshots("runs a passing test again when its record is edited", () => {
-      /* Unique to this run, so the first run is a miss whatever the shared cache holds. */
-      const value = `${process.pid}-${Date.now()}`;
-      const first = runFabr(native(value, { [SNAP]: recorded(value) }), ["-DJS_TARGET=es2020", "test", "thing"]);
-      expect(first.status, first.stderr).to.equal(0);
-      const edited = runFabr(native(value, { [SNAP]: recorded(`${value}-edited`) }), ["-DJS_TARGET=es2020", "test", "thing"]);
-      expect(edited.status, "the edited record no longer matches").to.not.equal(0);
-      expect(edited.stderr).to.contain("does not match its recorded snapshot");
+      expect(passing.status, passing.stderr).to.equal(0);
+      expect(passing.stderr).to.contain("edited: 1 test passed");
+      expect(failing.status, "the edited record no longer matches").to.not.equal(0);
+      expect(failing.stderr).to.contain("edited: 1 of 1 test failed");
+      /* node's own mismatch, rewritten in fabr's terms: the remedy, and a line diff. */
+      expect(failing.stderr).to.contain("does not match its recorded snapshot. Run 'fabr test -u'");
+      expect(failing.stderr).to.contain(`-   "value": "${value}-edited"`);
+      expect(failing.stderr).to.contain(`+   "value": "${value}"`);
     });
 
     snapshots("names fabr's flag, not node's, when nothing is recorded", () => {
-      const result = runFabr(native("one"), ["-DJS_TARGET=es2020", "test", "thing"]);
-      expect(result.status).to.not.equal(0);
-      expect(result.stderr).to.contain("no recorded snapshot. Run 'fabr test -u'");
-      expect(result.stderr).to.not.contain("--test-update-snapshots");
+      expect(failing.status).to.not.equal(0);
+      expect(failing.stderr).to.contain("unrecorded: 1 of 1 test failed");
+      expect(failing.stderr).to.contain("no recorded snapshot. Run 'fabr test -u'");
+      expect(failing.stderr).to.not.contain("--test-update-snapshots");
     });
   });
 

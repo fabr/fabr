@@ -1356,7 +1356,7 @@ function copyTarget(options: Options, execution: ExecutionContext, results: IEle
  *
  * Writing a path with `:` or `/` makes no difference to where its files land.
  */
-function remapCopyTargetName(name: Name, sets: FileSet[]): (fileName: string) => string {
+export function remapCopyTargetName(name: Name, sets: FileSet[]): (fileName: string) => string {
   /* Drop the `<k=v>` constraints: only the name is inspected. */
   const parsed = name.withConstraints([]);
   /* A rename gave the files their names: keep them, without stripping the

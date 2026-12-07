@@ -18,7 +18,30 @@
  */
 
 import { expect } from "chai";
-import { runFabr, runFabrClosingStream } from "./harness";
+import { FabrResult, runFabr, runFabrClosingStream } from "./harness";
+
+/**
+ * Get what `fabr ls` of `name` alone lists, from the output of one `fabr ls` of
+ * every name in `asked`, which heads each name's listing with a `<name>:` line
+ * and ends it with a blank one.
+ */
+function listingOf(stdout: string, asked: string[], name: string): string {
+  const starts: number[] = [];
+  for (const each of asked) {
+    const heading = `${each}:\n`;
+    const leading = starts.length === 0 && stdout.startsWith(heading);
+    const line = leading ? -1 : stdout.indexOf(`\n${heading}`, starts[starts.length - 1] ?? 0);
+    expect(leading || line >= 0, `the listing of ${each} in:\n${stdout}`).to.equal(true);
+    starts.push(line + 1);
+  }
+  const at = asked.indexOf(name);
+  const listing = stdout.slice(starts[at] + name.length + 2, starts[at + 1]);
+  if (at === asked.length - 1) {
+    return listing;
+  }
+  expect(listing.endsWith("\n"), `the blank line after ${name}`).to.equal(true);
+  return listing.slice(0, -1);
+}
 
 /* Driver-level CLI behaviours exercised through the real command line: `cat`
  * output ordering/atomicity, and setup-failure reporting. */
@@ -28,6 +51,63 @@ describe("e2e: driver CLI", () => {
     "src/a.txt": "AAA\n",
     "src/b.txt": "BBB\n",
   };
+
+  /* One project holding what several tests below ask about, each under names
+   * of its own, so that a verb is run once over all of them. */
+  const tools = {
+    "PROJECT.fabr":
+      "zip tools/a { srcs = src:a.txt; }\n" +
+      "zip tools/b { srcs = src:b.txt; }\n" +
+      "zip tools/sub/c { srcs = src:a.txt; }\n" +
+      "TOOLS = tools/*;\n" +
+      "files = src:**/*;\n" +
+      "E = ;\n" +
+      "G = tools:q*;\n" +
+      "fabr_home h/home { }\n" +
+      "H = h/*;\n" +
+      "catalog cats/c { deps = @fabr-home:@fabr-build/core; }\n" +
+      "script host_s { entry = src/a.txt; deps = @host:sh; }\n" +
+      "patched box { srcs = src:**/*; run = @host:true; }\n" +
+      "sync empty { }\n" +
+      "EMPTY = empty;\n",
+    "src/a.txt": "AAA\n",
+    "src/b.txt": "BBB\n",
+    "tools/notes.txt": "NOTES\n",
+  };
+  const LISTED = [
+    "tools",
+    "tools/*",
+    "TOOLS",
+    "tools:*",
+    "./src",
+    "src/*.txt",
+    "files:nosuch*.txt",
+    "host_s",
+    "@fabr-home:@fabr-build",
+    "h/*:@fabr-build/core:package.json",
+    "H:@fabr-build/core:package.json",
+  ];
+  /* Names that name nothing to build, each refused with its own error. */
+  const NOTHING = ["E", "G", "tools:q*", "q*"];
+  const COPIED = ["out/tools/a/a.zip", "out/tools/b/b.zip", "out/tools/sub/c/c.zip", "out/box/a.txt", "out/box/b.txt", "out/a.txt"];
+  let listed: FabrResult;
+  let refusedBuild: FabrResult;
+  let refusedDeps: FabrResult;
+  let refusedCat: FabrResult;
+  let copied: FabrResult;
+  beforeAll(() => {
+    listed = runFabr(tools, ["ls", ...LISTED]);
+    refusedBuild = runFabr(tools, ["build", "tools", ...NOTHING]);
+    refusedDeps = runFabr(tools, ["deps", ...NOTHING]);
+    refusedCat = runFabr(tools, ["cat", "tools/*", "tools", "@fabr-home:@fabr-build"]);
+    copied = runFabr(tools, ["cp", "tools", "box", "out"], COPIED);
+  });
+
+  /** @return what `fabr ls` of `name`, one of {@link LISTED}, lists. */
+  function listing(name: string): string {
+    expect(listed.status, listed.stderr).to.equal(0);
+    return listingOf(listed.stdout, LISTED, name);
+  }
 
   it("cats multiple names in argument order, not name-sorted / settle order", () => {
     /* `b.txt` first though it sorts after `a.txt`: the output must follow the
@@ -75,43 +155,36 @@ describe("e2e: driver CLI", () => {
      * that names no target resolves against the filesystem — `./src` naming the
      * directory's contents, exactly as `./src` written in a root build file
      * does. Names carry the written prefix (the slash-form rule). */
-    const result = runFabr(project, ["ls", "./src"]);
-    expect(result.status).to.equal(0);
-    expect(result.stdout).to.equal("src/a.txt\nsrc/b.txt\n");
+    expect(listing("./src")).to.equal("src/a.txt\nsrc/b.txt\n");
     /* And with no `./`, and through a glob and cat. */
-    expect(runFabr(project, ["ls", "src/*.txt"]).stdout).to.equal("src/a.txt\nsrc/b.txt\n");
+    expect(listing("src/*.txt")).to.equal("src/a.txt\nsrc/b.txt\n");
     expect(runFabr(project, ["cat", "src/a.txt"]).stdout).to.equal("AAA\n");
   });
 
   it("builds what a namespace of the project's targets holds by a pattern over it, and copies it as a directory", () => {
-    const tools = {
-      "PROJECT.fabr": "zip tools/a { srcs = src:a.txt; }\nzip tools/b { srcs = src:b.txt; }\nzip tools/sub/c { srcs = src:a.txt; }\n",
-      "src/a.txt": "AAA\n",
-      "src/b.txt": "BBB\n",
-      "tools/notes.txt": "NOTES\n",
-    };
-    expect(runFabr(tools, ["ls", "tools"]).stdout).to.equal("a\nb\nsub/\n");
-    expect(runFabr(tools, ["build", "tools"]).stderr).to.contain("'tools' names a namespace, not a package or files");
+    expect(listing("tools")).to.equal("a\nb\nsub/\n");
+    expect(refusedBuild.stderr).to.contain("'tools' names a namespace, not a package or files");
     expect(runFabr(tools, ["build", "tools/*"]).status).to.equal(0);
     /* Copied as `cp -R` copies a directory, the namespace it holds included; a pattern copies each element it matches. */
-    const copied = runFabr(tools, ["cp", "tools", "out"], ["out/tools/a/a.zip", "out/tools/b/b.zip", "out/tools/sub/c/c.zip"]);
     expect(copied.status).to.equal(0);
-    expect(Object.keys(copied.files ?? {}).sort()).to.deep.equal(["out/tools/a/a.zip", "out/tools/b/b.zip", "out/tools/sub/c/c.zip"]);
+    expect(
+      Object.keys(copied.files ?? {})
+        .filter(file => file.startsWith("out/tools/"))
+        .sort()
+    ).to.deep.equal(["out/tools/a/a.zip", "out/tools/b/b.zip", "out/tools/sub/c/c.zip"]);
     const elements = ["out/a/a.zip", "out/b/b.zip", "out/sub/c/c.zip"];
     expect(Object.keys(runFabr(tools, ["cp", "tools/*", "out"], elements).files ?? {}).sort()).to.deep.equal(elements);
     expect(Object.keys(runFabr(tools, ["cp", "tools/a", "tools/b", "tools/sub", "out"], elements).files ?? {}).sort()).to.deep.equal(
       elements
     );
     /* Listed as naming each element would list it: a target's files, a namespace's names under its own. */
-    expect(runFabr(tools, ["ls", "tools/*"]).stdout.split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
+    expect(listing("tools/*").split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
     /* A global holding the pattern is taken as the pattern is. */
-    const withGlobal = { ...tools, "PROJECT.fabr": `${tools["PROJECT.fabr"]}TOOLS = tools/*;\n` };
-    expect(Object.keys(runFabr(withGlobal, ["cp", "TOOLS", "out"], elements).files ?? {}).sort()).to.deep.equal(elements);
-    expect(runFabr(withGlobal, ["ls", "TOOLS"]).stdout.split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
+    expect(Object.keys(runFabr(tools, ["cp", "TOOLS", "out"], elements).files ?? {}).sort()).to.deep.equal(elements);
+    expect(listing("TOOLS").split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
     /* `cat` prints the files it can and refuses the namespace among them. */
-    const catAll = runFabr(tools, ["cat", "tools/*"]);
-    expect(catAll.status).to.equal(1);
-    expect(catAll.stderr).to.contain("'tools/sub' names a namespace, not a package or files");
+    expect(refusedCat.status).to.equal(1);
+    expect(refusedCat.stderr).to.contain("'tools/sub' names a namespace, not a package or files");
     /* An element that cannot be read fails on its own; the rest are copied. */
     const withHome = { ...tools, "PROJECT.fabr": `${tools["PROJECT.fabr"]}fabr_home tools/home { }\n` };
     const partial = runFabr(withHome, ["cp", "tools/*", "out"], elements);
@@ -122,35 +195,30 @@ describe("e2e: driver CLI", () => {
     expect(partialList.status).to.equal(1);
     expect(partialList.stdout.split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
     /* A namespace is a directory: copied, not read. A directory of its name is named by its path. */
-    const cat = runFabr(tools, ["cat", "tools"]).stderr;
-    expect(cat).to.contain("'tools' names a namespace, not a package or files");
-    expect(cat).to.contain("'./tools' names the files at that path");
+    expect(refusedCat.stderr).to.contain("'tools' names a namespace, not a package or files");
+    expect(refusedCat.stderr).to.contain("'./tools' names the files at that path");
     const noDirectory = Object.fromEntries(Object.entries(tools).filter(([file]) => !file.startsWith("tools/")));
     expect(runFabr(noDirectory, ["cat", "tools"]).stderr).to.not.contain("'./tools'");
     expect(runFabr(tools, ["test", "tools"]).stderr).to.contain("'tools' names a namespace, not a package or files");
     /* A pattern across the targets, and a file beside them read by its path, which the namespace does not declare. */
-    expect(runFabr(tools, ["ls", "tools:*"]).stdout.split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
+    expect(listing("tools:*").split("\n").filter(Boolean)).to.deep.equal(["a.zip", "b.zip", "sub/c"]);
     expect(runFabr(tools, ["cat", "tools/notes.txt"]).stdout).to.equal("NOTES\n");
   });
 
   it("looks a name up after a pattern's level in what it matched, as a global holding the pattern does", () => {
-    const homes = { "PROJECT.fabr": "fabr_home h/home { }\nH = h/*;\n" };
     for (const name of ["h/*:@fabr-build/core:package.json", "H:@fabr-build/core:package.json"]) {
-      expect(runFabr(homes, ["ls", name]).stdout, name).to.equal("package.json\n");
+      expect(listing(name), name).to.equal("package.json\n");
     }
     /* A `?` or `!` on a repository named whole is part of the name, inside a namespace as at the top: it names nothing. */
-    const cats = { "PROJECT.fabr": "catalog cats/c { deps = @fabr-home:@fabr-build/core; }\n" };
     for (const name of ["cats/c?", "cats/c!"]) {
-      expect(runFabr(cats, ["build", name]).status, name).to.equal(1);
+      expect(runFabr(tools, ["build", name]).status, name).to.equal(1);
     }
   });
 
   it("refuses a name that names nothing to build, however it is written", () => {
-    const empty = { "PROJECT.fabr": "zip tools/z { srcs = a.txt; }\nE = ;\nG = tools:q*;\n", "a.txt": "a\n" };
-    for (const name of ["E", "G", "tools:q*", "q*"]) {
-      for (const verb of ["build", "deps"]) {
-        expect(runFabr(empty, [verb, name]).stderr, `${verb} ${name}`).to.contain(`'${name}' matched nothing`);
-      }
+    for (const name of NOTHING) {
+      expect(refusedBuild.stderr, `build ${name}`).to.contain(`'${name}' matched nothing`);
+      expect(refusedDeps.stderr, `deps ${name}`).to.contain(`'${name}' matched nothing`);
     }
   });
 
@@ -158,22 +226,17 @@ describe("e2e: driver CLI", () => {
     const literal = runFabr(project, ["ls", "files:nosuch.txt"]);
     expect(literal.status).to.equal(1);
     expect(literal.stderr).to.contain("Unable to resolve 'files:nosuch.txt'");
-    const pattern = runFabr(project, ["ls", "files:nosuch*.txt"]);
-    expect(pattern.stdout).to.equal("");
+    expect(listing("files:nosuch*.txt")).to.equal("");
   });
 
   it("syncs what a name builds, refusing a name that builds no release", () => {
-    const releases = {
-      "PROJECT.fabr": "zip tools/a { srcs = src:a.txt; }\nsync empty { }\nEMPTY = empty;\n",
-      "src/a.txt": "AAA\n",
-    };
     /* A release with no members publishes nothing, however it is named. */
-    expect(runFabr(releases, ["sync", "empty"]).status).to.equal(0);
-    expect(runFabr(releases, ["sync", "EMPTY"]).status).to.equal(0);
-    const notRelease = runFabr(releases, ["sync", "tools/a"]);
+    const synced = runFabr(tools, ["sync", "empty", "EMPTY"]);
+    expect(synced.status, synced.stderr).to.equal(0);
+    const notRelease = runFabr(tools, ["sync", "tools/a"]);
     expect(notRelease.status).to.equal(1);
     expect(notRelease.stderr).to.contain("'tools/a' is not a sync target");
-    expect(runFabr(releases, ["sync", "src/a.txt"]).stderr).to.contain("names files, not a target or a package");
+    expect(runFabr(tools, ["sync", "src/a.txt"]).stderr).to.contain("names files, not a target or a package");
   });
 
   it("roots a command-line bare path at the invocation directory, not the project root", () => {
@@ -191,13 +254,11 @@ describe("e2e: driver CLI", () => {
   it("lists a namespace's children, names only, and refuses it where its files are read", () => {
     /* `@fabr-home:@fabr-build` is the scope fabr is installed in: listing it names the packages there
      * (fabr's own among them) without delivering any, with or without -l. */
-    const listed = runFabr(project, ["ls", "@fabr-home:@fabr-build"]);
-    expect(listed.status).to.equal(0);
-    expect(listed.stdout.split("\n")).to.include("core");
-    expect(runFabr(project, ["ls", "-l", "@fabr-home:@fabr-build"]).stdout).to.equal(listed.stdout);
-    const cat = runFabr(project, ["cat", "@fabr-home:@fabr-build"]);
-    expect(cat.status).to.equal(1);
-    expect(cat.stderr).to.contain("'@fabr-home:@fabr-build' is not a complete reference, so it names no package or files");
+    const scope = listing("@fabr-home:@fabr-build");
+    expect(scope.split("\n")).to.include("core");
+    expect(runFabr(project, ["ls", "-l", "@fabr-home:@fabr-build"]).stdout).to.equal(scope);
+    expect(refusedCat.status).to.equal(1);
+    expect(refusedCat.stderr).to.contain("'@fabr-home:@fabr-build' is not a complete reference, so it names no package or files");
     /* One that is not enumerable is not copied either. */
     const cp = runFabr(project, ["cp", "@fabr-home", "out"]);
     expect(cp.status).to.equal(1);
@@ -220,8 +281,7 @@ describe("e2e: driver CLI", () => {
   });
 
   it("lists a host program in a list read for its files as its one link", () => {
-    const host = { ...project, "PROJECT.fabr": "script s { entry = src/a.txt; deps = @host:sh; }\n" };
-    expect(runFabr(host, ["ls", "s"]).stdout).to.equal("sh\nsrc/a.txt\n");
+    expect(listing("host_s")).to.equal("sh\nsrc/a.txt\n");
   });
 
   it("prefers a declared name over a same-named directory", () => {
@@ -318,181 +378,16 @@ describe("e2e: driver CLI", () => {
     expect(result.stderr).to.match(/Copied 1 file/);
   });
 
-  it("cp of a quoted metacharacter filename names it as itself", () => {
-    /* A quoted selector is a literal, so `hasGlob()` is false and cp takes its
-     * single-named-file path, deriving the basename from the selector's literal
-     * text. (`[...]` rather than `*`, which Windows refuses in a file name.) */
-    const metachar = {
-      "PROJECT.fabr": "files = src:**/*;\n",
-      "src/lit[1].txt": "BRACKET\n",
-    };
-    const result = runFabr(metachar, ["cp", "files:'lit[1].txt'", "out"], ["out/lit[1].txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/lit[1].txt"]).to.equal("BRACKET\n");
-  });
-
   it("cp of a container name nests its files under a dir named for the reference", () => {
-    /* `files` names a container (a multi-file target), so — like `cp -r dir out/`
-     * → `out/dir/` — its contents nest under `out/files/`, the dir named for the
-     * entered reference's final component (not any resolved package name). */
-    const container = { ...project, "PROJECT.fabr": "patched box { srcs = src:**/*; run = @host:true; }\n" };
-    const result = runFabr(container, ["cp", "box", "out"], ["out/box/a.txt", "out/box/b.txt", "out/a.txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/box/a.txt"]).to.equal("AAA\n");
-    expect(result.files?.["out/box/b.txt"]).to.equal("BBB\n");
+    /* `box` names a container (a multi-file target), so — like `cp -r dir out/`
+     * → `out/dir/` — its contents nest under `out/box/`, the dir named for the
+     * entered reference's final component (not any resolved package name). How
+     * every other kind of name is placed is remapCopyTargetName's unit test. */
+    expect(copied.status).to.equal(0);
+    expect(copied.files?.["out/box/a.txt"]).to.equal("AAA\n");
+    expect(copied.files?.["out/box/b.txt"]).to.equal("BBB\n");
     /* NOT flattened into out/ directly. */
-    expect(result.files?.["out/a.txt"]).to.be.undefined;
-    /* A global holding a pattern copies what the pattern does, as it reads in a property. */
-    const global = runFabr(project, ["cp", "files", "out"], ["out/a.txt", "out/b.txt", "out/files/a.txt"]);
-    expect(global.files?.["out/a.txt"]).to.equal("AAA\n");
-    expect(global.files?.["out/files/a.txt"]).to.be.undefined;
-  });
-
-  it("cp of a glob projection copies the matched files flat", () => {
-    /* A final glob (`files:*.txt`) is a file selection, not a container, so — like
-     * `cp *.txt out/` — the matches land directly under `out/`, no wrapper. */
-    const result = runFabr(project, ["cp", "files:*.txt", "out"], ["out/a.txt", "out/b.txt", "out/files/a.txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/a.txt"]).to.equal("AAA\n");
-    expect(result.files?.["out/b.txt"]).to.equal("BBB\n");
-    expect(result.files?.["out/files/a.txt"]).to.be.undefined;
-  });
-
-  it("cp of a glob under a subdirectory drops the walked directories, keeping structure below", () => {
-    /* Real `cp` names a file source by its basename —
-     * the shell expands `nested/*.txt` and hands cp each file — so the literal part of the
-     * selector is the path copied *from* and comes off. What a wildcard matched is still
-     * structure, and is kept: `**` below the base preserves its subdirectories, exactly as
-     * `cp -R nested/. out` does. */
-    const nested = {
-      "PROJECT.fabr": "files = src:**/*;\n",
-      "src/nested/a.txt": "AAA\n",
-      "src/nested/deep/c.txt": "CCC\n",
-    };
-    const flat = runFabr(nested, ["cp", "files:nested/*.txt", "out"], ["out/a.txt", "out/nested/a.txt"]);
-    expect(flat.status).to.equal(0);
-    expect(flat.files?.["out/a.txt"]).to.equal("AAA\n");
-    expect(flat.files?.["out/nested/a.txt"]).to.be.undefined;
-
-    const recursive = runFabr(nested, ["cp", "files:nested/**", "out"], ["out/a.txt", "out/deep/c.txt", "out/nested/a.txt"]);
-    expect(recursive.status).to.equal(0);
-    expect(recursive.files?.["out/a.txt"]).to.equal("AAA\n");
-    expect(recursive.files?.["out/deep/c.txt"]).to.equal("CCC\n");
-    expect(recursive.files?.["out/nested/a.txt"]).to.be.undefined;
-  });
-
-  it("cp leaves an explicit rename alone rather than stripping its prefix back off", () => {
-    /* The rename asks for the files under `core/`, and the selector's literal prefix is also
-     * `core/` — so cp's default strip would take straight back off what the rename just put
-     * on, silently overriding it. An explicit `-> tmpl` is the naming; cp adds nothing. */
-    const nested = {
-      "PROJECT.fabr": "files = src:**/*;\n",
-      "src/core/a.ts": "AAA\n",
-      "src/core/sub/b.ts": "BBB\n",
-    };
-    const result = runFabr(
-      nested,
-      ["cp", "files:core/**/*.ts -> core/**/*.js", "out"],
-      ["out/core/a.js", "out/core/sub/b.js", "out/a.js", "out/sub/b.js"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/core/a.js"]).to.equal("AAA\n");
-    expect(result.files?.["out/core/sub/b.js"]).to.equal("BBB\n");
-    /* NOT stripped back to the flat form the default would have produced. */
-    expect(result.files?.["out/a.js"]).to.be.undefined;
-    expect(result.files?.["out/sub/b.js"]).to.be.undefined;
-  });
-
-  it("cp of a glob outside the final segment keeps what the wildcard matched", () => {
-    /* The wildcard is not in the last segment, so the leaf is a literal *file* name; the
-     * name's own `hasGlob` is what makes it a file selection. Nothing literal precedes the
-     * wildcard, so nothing is stripped and each match keeps the directory it was found in. */
-    const dirs = {
-      "PROJECT.fabr": "files = src:**/*;\n",
-      "src/x1/t.ts": "T1\n",
-      "src/x2/t.ts": "T2\n",
-    };
-    const result = runFabr(dirs, ["cp", "files:*/t.ts", "out"], ["out/x1/t.ts", "out/x2/t.ts", "out/t.ts/x1/t.ts"]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/x1/t.ts"]).to.equal("T1\n");
-    expect(result.files?.["out/x2/t.ts"]).to.equal("T2\n");
-    expect(result.files?.["out/t.ts/x1/t.ts"]).to.be.undefined;
-  });
-
-  it("cp copies identically whether the path was written with ':' or '/'", () => {
-    /* The separator decides what the resolved files are *named* — `:` strips what precedes
-     * it, `/` keeps the whole written path — but cp copies from the path as written either
-     * way, so both forms must land the same files in the same places. */
-    const nested = {
-      "PROJECT.fabr": "files = src:**/*;\n",
-      "src/nested/a.txt": "AAA\n",
-    };
-    for (const separator of [":", "/"]) {
-      const glob = runFabr(nested, ["cp", `files${separator}nested/*.txt`, "out"], ["out/a.txt", "out/nested/a.txt"]);
-      expect(glob.status, separator).to.equal(0);
-      expect(glob.files?.["out/a.txt"], separator).to.equal("AAA\n");
-      expect(glob.files?.["out/nested/a.txt"], separator).to.be.undefined;
-
-      const single = runFabr(nested, ["cp", `files${separator}nested/a.txt`, "out"], ["out/a.txt", "out/nested/a.txt"]);
-      expect(single.status, separator).to.equal(0);
-      expect(single.files?.["out/a.txt"], separator).to.equal("AAA\n");
-      expect(single.files?.["out/nested/a.txt"], separator).to.be.undefined;
-    }
-  });
-
-  it("cp of a leading-wildcard glob keeps the whole matched structure", () => {
-    /* Nothing literal precedes the wildcard, so there is no path to copy *from* and
-     * nothing comes off — the matches keep their full names under dest. */
-    const nested = {
-      "PROJECT.fabr": "files = src:**/*;\n",
-      "src/nested/a.txt": "AAA\n",
-    };
-    const result = runFabr(nested, ["cp", "files:**/*.txt", "out"], ["out/nested/a.txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/nested/a.txt"]).to.equal("AAA\n");
-  });
-
-  it("cp of several containers yields one directory per source", () => {
-    /* `cp @scope/core @scope/cli out` → `out/core`, `out/cli`: each container
-     * source becomes its own subdirectory, named for the reference's final
-     * component (here two multi-file targets stand in for packages). */
-    const twoTargets = {
-      "PROJECT.fabr": "patched one { srcs = a:**/*; run = @host:true; }\npatched two { srcs = b:**/*; run = @host:true; }\n",
-      "a/x.txt": "X\n",
-      "b/y.txt": "Y\n",
-    };
-    const result = runFabr(twoTargets, ["cp", "one", "two", "out"], ["out/one/x.txt", "out/two/y.txt"]);
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/one/x.txt"]).to.equal("X\n");
-    expect(result.files?.["out/two/y.txt"]).to.equal("Y\n");
-  });
-
-  it("cp of a constrained container nests under the facet-stripped name, not the literal", () => {
-    /* A `<k=v>` delta on the source (`one<BUILD_TYPE=release>`) constrains its
-     * build; it must NOT leak into the destination directory name — the reference
-     * is parsed and its facets stripped before its leaf becomes the wrapper dir,
-     * so the files land under `out/one/`, never `out/one<BUILD_TYPE=release>/`. */
-    const result = runFabr(
-      { "PROJECT.fabr": "patched one { srcs = a:**/*; run = @host:true; }\n", "a/x.txt": "X\n" },
-      ["cp", "one<BUILD_TYPE=release>", "out"],
-      ["out/one/x.txt", "out/one<BUILD_TYPE=release>/x.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/one/x.txt"]).to.equal("X\n");
-    expect(result.files?.["out/one<BUILD_TYPE=release>/x.txt"]).to.be.undefined;
-  });
-
-  it("cp of a glob projection carrying a constraint still copies flat", () => {
-    /* The facet strips before the flatness check too: a final glob copies flat
-     * whether or not the source also carries a `<k=v>` delta. */
-    const result = runFabr(
-      { "PROJECT.fabr": "one = a:**/*;\n", "a/x.txt": "X\n" },
-      ["cp", "one<BUILD_TYPE=release>:*.txt", "out"],
-      ["out/x.txt", "out/one/x.txt"]
-    );
-    expect(result.status).to.equal(0);
-    expect(result.files?.["out/x.txt"]).to.equal("X\n");
-    expect(result.files?.["out/one/x.txt"]).to.be.undefined;
+    expect(copied.files?.["out/a.txt"]).to.be.undefined;
   });
 
   it("cp fails, writing nothing, when a source matches no files", () => {
@@ -500,12 +395,6 @@ describe("e2e: driver CLI", () => {
     expect(result.status).to.equal(1);
     expect(result.files?.["out/zzz.txt"]).to.be.undefined;
     expect(result.stderr).to.contain("Unable to resolve 'files:zzz.txt'");
-  });
-
-  it("cp requires a destination as well as a source", () => {
-    const result = runFabr(project, ["cp", "files:a.txt"]);
-    expect(result.status).to.equal(1);
-    expect(result.stderr).to.match(/cp requires .* destination/);
   });
 });
 
@@ -542,10 +431,30 @@ describe("e2e: markers and wildcards on a name", () => {
     "d/f2": "",
     srx: "",
   };
-  const listed = (name: string): string[] =>
-    runFabr(project, ["ls", "-q", name])
-      .stdout.split("\n")
+  /* The globals read below, listed together by one `fabr ls`. */
+  const LISTED = [
+    "QUOTED",
+    "QUOTED_GLOB",
+    "SUBSTITUTED_GLOB",
+    "FORCED",
+    "ALTERNATE",
+    "COLON",
+    "CATALOG_GLOB",
+    "QUOTED_TARGET",
+    "AFTER_REQUIREMENT",
+    "ON_SUBSTITUTION",
+    "ON_GLOBAL",
+  ];
+  let all: FabrResult;
+  beforeAll(() => {
+    all = runFabr(project, ["ls", "-q", ...LISTED]);
+  });
+  const listed = (name: string): string[] => {
+    expect(all.status, all.stderr).to.equal(0);
+    return listingOf(all.stdout, LISTED, name)
+      .split("\n")
       .filter(line => line !== "");
+  };
 
   it("reads a quoted name ending in a marker character as the file it names", () => {
     expect(listed("QUOTED")).to.deep.equal(["hey you!"]);
@@ -600,16 +509,10 @@ describe("e2e: zip", () => {
     "sub/b.txt": "b\n",
   };
 
-  it("builds one archive named after the target, holding its srcs as they are named", () => {
+  /* What the archive holds is BuildZip.test's; this is the `zip` STD.fabr declares. */
+  it("builds one archive named after the target", () => {
     const listed = runFabr(project, ["ls", "-q", "deploy/app"]);
     expect(listed.status, listed.stderr).to.equal(0);
     expect(listed.stdout).to.equal("app.zip\n");
-    const copied = runFabr(project, ["cp", "-q", "deploy/app", "out"], ["out/app/app.zip"]);
-    expect(copied.status, copied.stderr).to.equal(0);
-    const zip = copied.files!["out/app/app.zip"];
-    expect(zip.startsWith("PK\u0003\u0004")).to.equal(true);
-    expect(zip).to.contain("a.txt");
-    expect(zip).to.contain("b.txt");
-    expect(zip).to.not.contain("sub/");
   });
 });

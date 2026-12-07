@@ -54,67 +54,29 @@ describe("e2e: dual js_package", () => {
      * path (`esm/styles.css`), which is exactly what an equality test misses,
      * and a same-path duplicate could never appear in a name-keyed FileSet. */
     expect(files.filter(name => name.endsWith("styles.css"))).to.have.length(1);
+    /* A bin is the package as a PROGRAM — launched by node, never imported — so
+     * there is no condition to select on and no second copy to ship. */
+    expect(files).to.contain("bin/tool.js");
+    expect(files).to.not.contain("bin/tool.mjs");
   });
 
-  it("publishes the two formats as nested export conditions", () => {
-    const result = dual("exports = src:index.ts src:server.ts;", "cat", "thing:package.json");
-    expect(result.status).to.equal(0);
+  it("publishes the two formats as nested export conditions, narrowed to the declared entry points", () => {
+    const result = dual("exports = src:index.ts;", "cat", "thing:package.json");
+    expect(result.status, result.stderr).to.equal(0);
     const pkg = JSON.parse(result.stdout);
-    expect(pkg.exports["."]).to.deep.equal({
-      import: { types: "./index.d.mts", default: "./index.mjs" },
-      require: { types: "./index.d.ts", default: "./index.js" },
+    expect(pkg.exports).to.deep.equal({
+      ".": {
+        import: { types: "./index.d.mts", default: "./index.mjs" },
+        require: { types: "./index.d.ts", default: "./index.js" },
+      },
+      "./package.json": "./package.json",
     });
     /* The legacy surface stays the CommonJS format, whole and unqualified — which
      * is what a consumer that cannot read the map falls back to. */
     expect(pkg.type).to.equal("commonjs");
     expect(pkg.main).to.equal("index.js");
     expect(pkg.types).to.equal("index.d.ts");
-  });
-
-  it("gives a bin one format only", () => {
-    /* A bin is the package as a PROGRAM — launched by node, never imported — so
-     * there is no condition to select on and no second copy to ship. */
-    const result = dual("exports = src:index.ts;", "cat", "thing:package.json");
-    expect(result.status).to.equal(0);
-    expect(JSON.parse(result.stdout).bin).to.deep.equal({ tool: "bin/tool.js" });
-    const files = dual("exports = src:index.ts;", "ls", "thing").stdout.split("\n");
-    expect(files).to.contain("bin/tool.js");
-    expect(files).to.not.contain("bin/tool.mjs");
-  });
-
-  it("publishes an exhaustive map when nothing is declared", () => {
-    /* Dual is set through JS_TARGET, normally project-wide, so flipping it must
-     * not demand an `exports` declaration in every package first. The map is
-     * generated exhaustively instead — everything that resolved before still
-     * resolves, now with a format attached. */
-    const result = dual("resources = styles.css;", "cat", "thing:package.json");
-    expect(result.status, result.stderr).to.equal(0);
-    const exports = JSON.parse(result.stdout).exports;
-    expect(exports["."]).to.deep.equal({
-      import: { types: "./index.d.mts", default: "./index.mjs" },
-      require: { types: "./index.d.ts", default: "./index.js" },
-    });
-    /* One wildcard per subpath shape a consumer writes: extensionless as
-     * CommonJS resolution finds it, `.js` as an ES-module consumer must, `.mjs`
-     * for the file's own name. `server.ts` needs no key of its own — the
-     * wildcards answer all three for it. */
-    const patternFormats = {
-      import: { types: "./*.d.mts", default: "./*.mjs" },
-      require: { types: "./*.d.ts", default: "./*.js" },
-    };
-    expect(exports["./*"]).to.deep.equal(patternFormats);
-    expect(exports["./*.js"]).to.deep.equal(patternFormats);
-    expect(exports["./*.mjs"]).to.deep.equal(patternFormats);
-    expect(Object.keys(exports)).to.not.contain("./server");
-    /* An undeclared package narrows nothing, assets included — and an asset
-     * needs an explicit key, a wildcard being unable to answer it. */
-    expect(exports["./styles.css"]).to.equal("./styles.css");
-  });
-
-  it("narrows to the declared entry points when there are any", () => {
-    const result = dual("exports = src:index.ts;", "cat", "thing:package.json");
-    expect(result.status).to.equal(0);
-    expect(Object.keys(JSON.parse(result.stdout).exports)).to.deep.equal([".", "./package.json"]);
+    expect(pkg.bin).to.deep.equal({ tool: "bin/tool.js" });
   });
 
   it("bundles under a dual ambient target", () => {
@@ -145,13 +107,5 @@ for (const entry of opts.entries) {
     const result = runFabr(project, ["-DJS_TARGET=es2020-dual", "cat", "app:main-HASH.js"]);
     expect(result.status, result.stderr).to.equal(0);
     expect(result.stdout).to.contain("// bundled");
-  });
-
-  it("leaves a single-format build exactly as it was", () => {
-    const result = runFabr(projectWith("exports = src:index.ts;"), ["-DJS_TARGET=es2020", "ls", "thing"]);
-    expect(result.status).to.equal(0);
-    const files = result.stdout.split("\n");
-    expect(files).to.contain("index.js");
-    expect(files.filter(name => name.endsWith(".mjs"))).to.have.length(0);
   });
 });

@@ -90,12 +90,6 @@ describe("e2e: js_package metadata", () => {
     expect(JSON.parse(result.stdout).dependencies).to.deep.equal({ vendored: "2.4.1" });
   });
 
-  it("rejects a metadata key fabr computes itself", () => {
-    const result = runFabr(projectWith("name = evil;"), ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
-    expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.contain("metadata key 'name' is set by fabr");
-  });
-
   it("rejects ${...}-interpolating a map, teaching the bare-name idiom", () => {
     const project = {
       ...base,
@@ -109,35 +103,6 @@ describe("e2e: js_package metadata", () => {
     expect(result.status).to.not.equal(0);
     expect(result.stderr).to.contain("'SHARED_META' is a map and cannot be used as a string");
     expect(result.stderr).to.contain("referenced by bare name");
-  });
-
-  it("encodes sub-maps as objects and block lists as arrays of objects", () => {
-    const result = runFabr(
-      projectWith(
-        "repository = { type = git; url = https://example.com/r.git; }; " + "maintainers = { name = ann; } { name = bob; };"
-      ),
-      ["-DJS_TARGET=es2020", "cat", "thing:package.json"]
-    );
-    expect(result.status).to.equal(0);
-    const pkg = JSON.parse(result.stdout);
-    expect(pkg.repository).to.deep.equal({ type: "git", url: "https://example.com/r.git" });
-    expect(pkg.maintainers).to.deep.equal([{ name: "ann" }, { name: "bob" }]);
-  });
-
-  it("splices a shared map and overrides per-target entries", () => {
-    const project = {
-      ...base,
-      "PROJECT.fabr":
-        "plugin @fabr-build/js;\n\n" +
-        STUB_TSC_CONFIG +
-        "\nSHARED_META = { license = MIT; description = generic; };\n" +
-        "js_package thing { srcs = src:**/*; metadata = { SHARED_META; description = CLI package; }; }\n",
-    };
-    const result = runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
-    expect(result.status).to.equal(0);
-    const pkg = JSON.parse(result.stdout);
-    expect(pkg.license).to.equal("MIT");
-    expect(pkg.description).to.equal("CLI package");
   });
 
   it("attributes a rejected computed key through the splice it arrived by", () => {

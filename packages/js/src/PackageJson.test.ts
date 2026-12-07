@@ -221,6 +221,11 @@ describe("createPackageJson", () => {
     await rejects(secured(new Map([["scripts", ["x"]]])), /not carried/);
   });
 
+  it("announces each executable directly under bin/ as a bin, skipping its declaration and map", async () => {
+    const pkg = await generateExports(["index.js", "bin/tool.js", "bin/tool.d.ts", "bin/tool.js.map"], []);
+    expect(pkg.bin).to.deep.equal({ tool: "bin/tool.js" });
+  });
+
   it("publishes no exports map for a target declaring no entry points", async () => {
     const pkg = await generateExports(["index.js", "index.d.ts", "server.js"], []);
     expect(pkg).to.not.have.property("exports");
@@ -426,7 +431,9 @@ describe("createPackageJson", () => {
         await generateExports(["index.js", "styles.css", "types.d.ts"], [source], "commonjs", cssImportRewrites());
         expect.fail(`expected '${source}' to be rejected`);
       } catch (err) {
-        expect((err as Error).message).to.match(/named in exports, but produces nothing importable/);
+        expect((err as Error).message).to.equal(
+          `'${source}' is named in exports, but produces nothing importable in the built package`
+        );
       }
     }
   });

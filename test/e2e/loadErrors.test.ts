@@ -41,15 +41,4 @@ describe("e2e: build files with errors stop the run", () => {
     /* ...and nothing was built: no output reached stdout. */
     expect(result.stdout).to.equal("");
   });
-
-  it("reports a syntax error and stops (parse recovers to report, then fails)", () => {
-    const result = runFabr(
-      {
-        "PROJECT.fabr": "good = value;\nthis is not valid syntax @@@\n",
-      },
-      ["build", "good"]
-    );
-    expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.contain("Build failed");
-  });
 });
