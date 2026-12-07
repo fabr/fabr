@@ -600,12 +600,14 @@ describe("NPMRepository package extensions", () => {
 });
 
 describe("NPMRepository resolveAll under files", () => {
-  it("delivers a package's own files without resolving its dependency closure", async () => {
+  it("reads a package's own files, its closure resolved and none of it fetched", async () => {
     const fetched: string[] = [];
-    /* The metadata declares a dependency whose fetch is NOT served: if the
-     * closure were walked, resolving it would reject with 'unexpected fetch'. */
+    /* The dependency's metadata is served and its tarball is not: the closure
+     * is resolved, and reading the dependency's content would reject with
+     * 'unexpected fetch'. */
     const served = {
       [`${REG}/@parcel%2fwatcher/2.4.1`]: metadataFor("@parcel/watcher", "2.4.1", { "node-addon-api": "^7.0.0" }),
+      [`${REG}/node-addon-api/7.0.0`]: metadataFor("node-addon-api", "7.0.0", {}),
       [`${REG}/tarball/2.4.1.tgz`]: packageTarball(),
     };
     const repo = npmRepository(REG, fakeContext(FILES_OPERATION, served, fetched));
@@ -620,9 +622,10 @@ describe("NPMRepository resolveAll under files", () => {
     /* Its provenance: one source-path step over the package's resolution. */
     const origin = (delivered as FileSet).origin;
     expect([origin?.kind, origin?.parent?.kind]).to.deep.equal(["source-path", "package-resolution"]);
-    /* Only the root's own metadata (its packument, then its version document,
-     * the packument not being served) + tarball were fetched — never the dep. */
-    expect(fetched).to.deep.equal([`${REG}/@parcel%2fwatcher`, `${REG}/@parcel%2fwatcher/2.4.1`, `${REG}/tarball/2.4.1.tgz`]);
+    /* The root's content was fetched, and of the dependency its metadata alone. */
+    expect(fetched).to.include(`${REG}/tarball/2.4.1.tgz`);
+    expect(fetched.filter(url => url.includes("node-addon-api"))).to.not.be.empty;
+    expect(fetched.filter(url => url.endsWith(".tgz"))).to.deep.equal([`${REG}/tarball/2.4.1.tgz`]);
   });
 
   it("fetches a tarball as the registry names it, under a masked registry URL shown masked", async () => {
@@ -1745,6 +1748,8 @@ function authCapturingContext(
       name in globals
         ? Computable.resolve(SecureString.of(globals[name]))
         : Computable.reject(new Error(`unexpected property: ${name}`)),
+    memoize: (_tag: string, _key: string, fn: () => Computable<FileSet>) => fn(),
+    runTask: <T>(_task: unknown, run: () => Computable<T>) => run(),
     reshape: <T>(_tag: string, file: { readString(): Computable<string> }, convert: (text: string) => T) =>
       file.readString().then(convert),
     fetch: (_cacheKey: string, _tag: string, request: () => Computable<IFetchRequest>) =>

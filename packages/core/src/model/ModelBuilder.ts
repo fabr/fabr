@@ -165,13 +165,12 @@ export class DeclaredRule implements SelectableRule {
     }
     const entry = decl.implementation;
     this.loaded ??= loadedImplementation(this.load, entry, "rule").then(implementation => {
-      const { requirements, value, evaluate, describe, action } = toRuleImplementation(implementation, entry);
+      const { requirements, evaluate, describe, action } = toRuleImplementation(implementation, entry);
       return {
         type: this.type,
         properties: this.properties,
         targetProperties: this.targetProperties,
         requirements,
-        value,
         evaluate,
         describe,
         action,
@@ -198,9 +197,6 @@ function toRuleImplementation(implementation: unknown, entry: INameValue): RuleI
     if (members[member] !== undefined && typeof members[member] !== "function") {
       refuse(`its ${member} is not a function`);
     }
-  }
-  if (members.value !== undefined && members.value !== true) {
-    refuse("its value is not true");
   }
   return implementation as RuleImplementation;
 }

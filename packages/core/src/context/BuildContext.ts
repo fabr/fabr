@@ -208,12 +208,12 @@ export interface InternalBuildContext extends BuildContext {
    */
   getTargetOperations(name: string): string[];
   /**
-   * Resolve to true if a rule builds the target declared as `name` under
-   * `operation`, otherwise false: one of its type's rules, or one of the type
-   * of what it is made from (which resolves the target under `build`). False
-   * where `name` declares no target. Loads no rule.
+   * Resolve to true if a rule builds the target declared as `name` in this
+   * configuration, otherwise false: one of its type's rules, or one of the
+   * type of what it is made from (which resolves the target under `build`).
+   * False where `name` declares no target. Loads no rule.
    */
-  hasRuleFor(name: string, operation: string, stack?: IDependencyStack): Computable<boolean>;
+  hasRuleFor(name: string, stack?: IDependencyStack): Computable<boolean>;
 
   /** The run this configuration belongs to: its cache, log and event listeners. */
   readonly execution: ExecutionContext;
@@ -379,13 +379,11 @@ export interface InternalBuildContext extends BuildContext {
   /**
    * Resolve the declared name `name`, building nothing.
    *
-   * - A **target** resolves to a {@link TargetRef}: its rule is selected and
-   *   its requirements are read and resolved, so a dependency cycle or a
-   *   version conflict is reported here. It is built when something holding
-   *   the reference materializes it. A target that is a value (a flag) resolves
-   *   to that value.
-   * - A **property** resolves to the sources its value names, the targets
-   *   among them resolved in the same way.
+   * - A **target** resolves to a {@link TargetRef}, selecting no rule and
+   *   resolving nothing: the target is resolved where a collection point reads
+   *   the reference, and built when something holding it materializes it.
+   * - A **property** resolves to the sources its value names, a target among
+   *   them as a reference to it.
    * - A **repository** resolves to a {@link NamespaceRef} over the namespace
    *   its type's provider makes.
    *

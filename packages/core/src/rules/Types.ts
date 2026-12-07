@@ -191,12 +191,6 @@ export interface RuleImplementation {
    */
   requirements?: (context: TargetContext) => ResolutionSpec | Computable<ResolutionSpec>;
   /**
-   * Set where the target is a value with nothing to build (a flag): `evaluate`
-   * runs where the target is resolved, and what it yields stands for the target
-   * in the list that looked it up.
-   */
-  value?: true;
-  /**
    * Build the target: yield its content, or the build action that makes it
    * ({@link RuleResult}). Called when the target is built, once per
    * configuration in a run, whether its actions are cached or not, and again

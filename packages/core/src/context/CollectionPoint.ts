@@ -19,7 +19,16 @@
 
 import { chainSteps } from "../core/Provenance";
 import { Computable } from "../core/Computable";
-import { ConflictError, FabrError, IConflictSource, RequirementResolutionError, TargetNotPackageError, toError } from "../core/Errors";
+import {
+  ConflictError,
+  FabrError,
+  IConflictSource,
+  MultiError,
+  NoEntryError,
+  RequirementResolutionError,
+  TargetNotPackageError,
+  toError,
+} from "../core/Errors";
 import { FileSetRef } from "../core/FileSetRef";
 import { EMPTY_FILESET, FileSet } from "../core/FileSet";
 import { materializeEachTarget, materializeTargets, TargetRef, Unbuilt } from "../core/TargetRef";
@@ -67,7 +76,6 @@ import {
   resolveBuilds,
   resolveAlone,
   resolvePackages,
-  resolvePinnedAlone,
   resolveSelection,
 } from "../resolver/PackageResolver";
 
@@ -293,52 +301,55 @@ export function materializeLists(
  * the node of the version chosen for it, or an empty set where the
  * resolution selects nothing for it. Under a `files`, `doc` or `sources`
  * {@link RepositoryReader.operation operation} each is instead answered with
- * its version read alone, as the reader resolves it under that operation
- * ({@link resolveAlone}, {@link resolveSelection}), and nothing is resolved
- * jointly.
+ * the version chosen for it read alone, as the reader resolves it under that
+ * operation ({@link resolveAlone}, {@link resolveSelection}), so that only
+ * that version's own files are fetched.
  *
  * An instance request is answered by {@link instantiatePackage}, and a
- * request for files as under a `files` operation. A failure to resolve a
- * version read alone, or later to read its files, is attributed to its
- * reference. Given `resolution`, the batch is answered from it, and it must
- * be the resolution of a batch these requests are among, so that a subset
- * keeps the joint selection; absent, the batch is resolved afresh.
+ * request for files with its version read alone at its lower bound, joining
+ * no resolution. A version read alone that its reader has no entry for in
+ * this configuration is answered with that {@link NoEntryError}; any other
+ * failure to resolve one, or later to read its files, is attributed to its
+ * reference. Given `resolution`, the batch is
+ * answered from it, and it must be the resolution of a batch these requests
+ * are among, so that a subset keeps the joint selection; absent, the batch is
+ * resolved afresh.
  */
 function resolveBatch(
   context: ResolutionContext,
   source: RefSource,
   requests: ReadonlyArray<PackageRequest>,
   resolution: (() => Computable<Resolution>) | undefined
-): Computable<Array<FileSet | ResolvedNode>> {
-  const { operation } = source;
-  const joint = !isFilesOperation(operation) ? requests.filter(request => !resolvedApart(request)) : [];
+): Computable<Array<FileSet | ResolvedNode | NoEntryError>> {
+  const joint = requests.filter(request => !resolvedApart(request));
   const position = new Map(joint.map((request, index) => [request, index]));
   /* One joint resolution of the batch, which runs only when a request
    * among it is answered. */
   const closures = joint.length > 0 ? assembleClosures(context, source, joint, resolution) : undefined;
+  const alone = isFilesOperation(source.operation);
   /* The joint answers, made once from the batch's closures. */
   const answered =
     closures === undefined
-      ? Computable.resolve<Array<FileSet | ResolvedNode>>([])
-      : closures().then(assembled => assembled.map((pkg): FileSet | ResolvedNode => pkg ?? EMPTY_FILESET));
+      ? Computable.resolve<Array<FileSet | ResolvedNode | NoEntryError>>([])
+      : closures().then(assembled =>
+          alone
+            ? Computable.forAll(
+                assembled.map((pkg, index) => readAlone(source, joint[index].reference, pkg)),
+                (...read: Array<FileSet | ResolvedNode | NoEntryError>) => read
+              )
+            : assembled.map((pkg): FileSet | ResolvedNode => pkg ?? EMPTY_FILESET)
+        );
   const apart = requests.filter(request => !position.has(request));
   return Computable.forAll(
     [
       answered,
-      ...apart.map((request): Computable<FileSet | ResolvedNode> => {
+      ...apart.map((request): Computable<FileSet | ResolvedNode | NoEntryError> => {
         const { reference } = request;
         if (request.as === "instance") {
           return attributedTo(reference, () => instantiatePackage(source, reference));
         }
-        if (request.as === "files" || isFilesOperation(operation)) {
-          return attributedTo(reference, () => {
-            /* The version read alone, as the reader resolves it under its
-             * operation (what it publishes for `doc` or `sources`). */
-            const alone = resolveAlone(source, reference);
-            return resolveSelection(source, alone).then(node => attributedFiles(reference, node));
-          });
-        }
-        throw new FabrError(`internal: '${reference.toString()}' is among the batch's joint requests`);
+        /* The version at its lower bound. */
+        return attributedTo(reference, () => readVersionAlone(source, reference, resolveAlone(source, reference)));
       }),
     ] as const,
     (joint, ...resolved) => {
@@ -348,38 +359,53 @@ function resolveBatch(
   );
 }
 
-/** @return `node` with a failure to have its files attributed to `reference`. */
-function attributedFiles(reference: ResolvableRef, node: ResolvedNode): ResolvedNode {
-  return node.withContent({ ...node.content, files: () => attributedTo(reference, () => node.content.files()) });
-}
-
-/** @return `pkg` read for its files: a package in hand as a plain FileSet; a
- * node as a node known to be no package, its files the node's as one set. */
-export function readForFiles(pkg: Package): FileSet | ResolvedNode {
-  if (!(pkg instanceof ResolvedNode)) {
-    return new FileSet(pkg, pkg.origin);
+/**
+ * Read `pkg`, what a joint resolution answered `reference` with, alone: where
+ * it is a version `reader` chose, that version's own files, as the reader
+ * resolves it under its operation, named as the resolution named it; nothing
+ * where the resolution answered nothing; anything else as it stands.
+ */
+function readAlone(
+  reader: RefSource,
+  reference: ResolvableRef,
+  pkg: Package | undefined
+): Computable<FileSet | ResolvedNode | NoEntryError> {
+  if (pkg === undefined) {
+    return Computable.resolve(EMPTY_FILESET);
   }
-  const { content } = pkg;
-  return pkg.withContent({
-    ...content,
-    key: `${content.key} files`,
-    plain: true,
-    files: () =>
-      content
-        .files()
-        .then(asOneSet)
-        .then(files => new FileSet(files, files.origin)),
+  if (!isSelection(pkg)) {
+    return Computable.resolve(pkg instanceof ResolvedNode ? pkg : new FileSet(pkg, pkg.origin));
+  }
+  return attributedTo(reference, () => {
+    /* The version chosen, keeping how the resolution chose it. */
+    const read = resolveAlone(reader, pkg.content.selection!);
+    return readVersionAlone(reader, reference, pkg.origin === undefined ? read : read.withOrigin(pkg.origin)).then(resolved =>
+      resolved instanceof NoEntryError ? resolved : resolved.withPackageName(pkg.packageName)
+    );
   });
 }
 
-/** Make the node of the package `entry` names, read alone, at the version `collection` resolved it to. */
-export function pinnedAlone(collection: ResolvedCollection, entry: ResolvableRef): Computable<ResolvedNode> {
-  const source = entry.source;
-  const resolution = collection.resolutions.get(source);
-  if (!isRepositoryReader(source) || resolution === undefined) {
-    throw new FabrError(`internal: '${entry.toString()}' has no resolution in its collection`);
-  }
-  return resolution().then(resolved => entry.applyTo(resolvePinnedAlone(source, entry, resolved)) as ResolvedNode);
+/**
+ * Resolve `version`, a version `reader` publishes, as the reader resolves it
+ * under its operation (what it publishes for `doc` or `sources`), a failure to
+ * have its files attributed to `reference`; or to the {@link NoEntryError}
+ * where the reader has nothing for it in this configuration.
+ */
+function readVersionAlone(
+  reader: RefSource,
+  reference: ResolvableRef,
+  version: ResolvedNode
+): Computable<ResolvedNode | NoEntryError> {
+  return resolveSelection(reader, version).then(
+    (resolved): ResolvedNode | NoEntryError =>
+      resolved.withContent({ ...resolved.content, files: () => attributedTo(reference, () => resolved.content.files()) }),
+    (err: Error): NoEntryError => {
+      if (err instanceof NoEntryError) {
+        return err;
+      }
+      throw err;
+    }
+  );
 }
 
 /**
@@ -583,10 +609,8 @@ export function resolveCollection(
    * own instance. */
   const readers = new Map<string, Array<[RepositoryReader<unknown, unknown>, PackageRequest[]]>>();
   for (const [source, batch] of groupRequests(requests)) {
-    /* A reader under a `files`, `doc` or `sources` operation resolves
-     * nothing: its references are answered as a request for files is. */
     const packaged = batch.filter(request => !resolvedApart(request));
-    if (isRepositoryReader(source) && !isFilesOperation(source.operation) && packaged.length > 0) {
+    if (isRepositoryReader(source) && packaged.length > 0) {
       readers.set(source.identity, [...(readers.get(source.identity) ?? []), [source, packaged]]);
     }
   }
@@ -692,8 +716,15 @@ function buildsResolution(
 export function resolveSources(
   context: ResolutionContext,
   resolved: ResolvedCollection,
-  sources: Array<SourceRef | Unbuilt>
-): Computable<{ delivered: Resolved[]; counts: number[]; finished: Map<ResolvableRef, Resolved | ResolvableRef> }> {
+  sources: Array<SourceRef | Unbuilt>,
+  /** Whether a reference among `sources` with no answer in this configuration is left out (see {@link ResolvedLists.missing}). */
+  skipMissing = false
+): Computable<{
+  delivered: Resolved[];
+  counts: number[];
+  finished: Map<ResolvableRef, Resolved | ResolvableRef>;
+  missing: MissingEntry[];
+}> {
   /* Each reference's request as the collection made it, so that it is
    * answered as the request its resolution was made with. */
   const requests: PackageRequest[] = [];
@@ -710,10 +741,15 @@ export function resolveSources(
   const builds = resolved.builds;
   return Computable.forAll(
     [
-      resolveRequests(context, requests, resolved),
+      resolveRequests(context, requests, resolved).then(answers => {
+        const skipped = new Set(
+          skipMissing ? sources.filter((source): source is ResolvableRef => source instanceof ResolvableRef) : []
+        );
+        return refuseUnanswered(answers.unanswered, skipped).then(() => answers);
+      }),
       builds === undefined ? Computable.resolve(undefined) : builds.resolution(),
     ] as const,
-    (finished, resolution) => {
+    ({ finished, unanswered }, resolution) => {
       const roots = sources.map((source): Resolved[] => {
         if (source instanceof ResolvableRef) {
           return resolvedAs(finished.get(source)!);
@@ -741,7 +777,8 @@ export function resolveSources(
           return merge === undefined ? entry : withPackage(entry, folded.get(merge) ?? merge);
         })
       );
-      return { delivered: delivered.flat(), counts: delivered.map(entries => entries.length), finished };
+      const missing = [...unanswered].map(([reference, error]): MissingEntry => ({ reference, error }));
+      return { delivered: delivered.flat(), counts: delivered.map(entries => entries.length), finished, missing };
     }
   );
 }
@@ -1041,9 +1078,15 @@ function materializeBuilt(
   if (references.length === 0) {
     return Computable.resolve(finish(new Map()).map(({ resolved }) => resolved) as Materialized[]);
   }
-  const collection = resolveCollection(context, references);
-  return resolveRequests(context, references.map(packageRequest), collection).then(finished =>
-    conflictsOf(context, collection, finished, [...finished.values()])
+  /* A name read for its files alone: its version read at its lower bound, joining no resolution. */
+  const files = new Set(references.filter(reference => isFilesOperation(reference.source.operation)));
+  const collection = resolveCollection(context, references, files);
+  const requests = references.map((reference): PackageRequest =>
+    files.has(reference) ? { reference, as: "files" } : packageRequest(reference)
+  );
+  return resolveRequests(context, requests, collection).then(({ finished, unanswered }) =>
+    refuseUnanswered(unanswered, new Set())
+      .then(() => conflictsOf(context, collection, finished, [...finished.values()]))
       .then(conflicts => checked(conflicts, options?.resolutionMode === "permissive"))
       .then(() => {
         const entries = finish(finished);
@@ -1082,20 +1125,18 @@ function conflictsOf(
 ): Computable<Conflicts> {
   /* Each resolution another collection made that the collection reaches,
    * with the root references of it the collection names. */
-  const frozen = [...collection.frozenResolutions]
-    .filter(resolution => resolution.reader === undefined || !isFilesOperation(resolution.reader.operation))
-    .map((resolution): ResolvedBatch => ({
-      resolution,
-      requests: [...collection.frozen.keys()].flatMap((pkg): PackageRequest[] => {
-        const root =
-          isPackage(pkg) && pkg instanceof ResolvedNode && pkg.content.resolution === resolution
-            ? resolution.getRootReference(pkg)
-            : undefined;
-        return root === undefined ? [] : [{ reference: root, as: "package" }];
-      }),
-      builds: false,
-      frozen: true,
-    }));
+  const frozen = [...collection.frozenResolutions].map((resolution): ResolvedBatch => ({
+    resolution,
+    requests: [...collection.frozen.keys()].flatMap((pkg): PackageRequest[] => {
+      const root =
+        isPackage(pkg) && pkg instanceof ResolvedNode && pkg.content.resolution === resolution
+          ? resolution.getRootReference(pkg)
+          : undefined;
+      return root === undefined ? [] : [{ reference: root, as: "package" }];
+    }),
+    builds: false,
+    frozen: true,
+  }));
   return resolvedBatches(collection, finished.keys()).then(own => {
     const batches = mergedBatches([...own, ...frozen]);
     return batches.length === 0 ? NO_CONFLICTS : findConflicts(context, batches, shipped, finished);
@@ -1178,13 +1219,15 @@ function resolveBuilt(
   files?: ReadonlySet<ResolvableRef>,
   instances?: ReadonlySet<ResolvableRef | Package>,
   markers?: Markers,
-  frozen?: ReadonlyMap<Package, Reference>
+  frozen?: ReadonlyMap<Package, Reference>,
+  skipMissing = false
 ): Computable<{
   resolved: Resolved[];
   counts: number[];
   conflicts: Conflicts;
   conflictsAmong: ResolvedLists["conflictsAmong"];
   collection: ResolvedCollection;
+  missing: MissingEntry[];
 }> {
   const sources = lists.flat();
   const given = context.given;
@@ -1195,7 +1238,7 @@ function resolveBuilt(
   return Computable.resolve(undefined).then(() => {
     lists.forEach(list => refuseTwoOfOneName(list, files, taken));
     const collection = resolveCollection(context, sources, files, taken, markers, frozen);
-    return resolveSources(context, collection, sources).then(({ delivered, counts, finished }) => {
+    return resolveSources(context, collection, sources, skipMissing).then(({ delivered, counts, finished, missing }) => {
       /* Find conflicts in what is bound: an offer the consumer replaced is not
        * installed, so it does not ship. */
       const bound = bindProvided(delivered, taken);
@@ -1205,6 +1248,7 @@ function resolveBuilt(
         conflicts,
         conflictsAmong: (shipped: ReadonlyArray<Resolved>) => conflictsOf(context, collection, finished, shipped),
         collection,
+        missing,
       }));
     });
   });
@@ -1560,20 +1604,45 @@ export function resolveListsFor(
   lists: Array<SourceRef | Unbuilt>[],
   extracted?: ReadonlyArray<boolean>,
   instantiated?: ReadonlyArray<boolean>,
-  reads?: ReadonlyArray<"files" | undefined>
+  reads?: ReadonlyArray<"files" | undefined>,
+  /** Whether a source of the lists with no answer in this configuration (a
+   * target with no rule for its operation, a reference its repository has no
+   * entry for) is left out, its failure kept ({@link ResolvedLists.missing}). */
+  skipMissing = false
 ): Computable<ResolvedLists[]> {
   /* A target is wired in as a node, with what it passes on. One whose files
-   * alone a list takes stays a reference: it joins no resolution, and is
-   * built when the list is given its content. Each entry opened from a
-   * written reference is resolved for that reference. */
+   * alone a list takes is resolved and stays a reference: it joins no
+   * resolution, and is built when the list is given its content. Each entry
+   * opened from a written reference is resolved for that reference. */
   const markers: Markers = new Map();
-  const wired = (written: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[]> => {
+  /* What a written source opens to, or, where it is left out, why: a target
+   * whose own resolution answers that it has none in this configuration. */
+  const wired = (written: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[] | MissingEntry> => {
+    const opened = opening(written, extracts, read);
+    return !skipMissing || !(written instanceof TargetRef)
+      ? opened
+      : opened.catch((failure: Error): Computable<MissingEntry> =>
+          /* The target's own resolution by its source, which the opening reached, says whether it was that. */
+          written.source.resolvedTarget(written.name).then(
+            (): never => {
+              throw failure;
+            },
+            (error: Error): MissingEntry => {
+              if (!(error instanceof NoEntryError)) {
+                throw failure;
+              }
+              return { reference: written, error };
+            }
+          )
+        );
+  };
+  const opening = (written: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[]> => {
     /* A list read for its files takes a catalog or release named whole as its root target; one read for packages refuses it, as any namespace. */
     const source = read === "files" && written instanceof NamespaceRef ? builtWhole(written) : written;
     return !(source instanceof TargetRef)
       ? Computable.resolve([{ source, reference: source instanceof ResolvableRef ? source : undefined }])
       : read === "files"
-        ? Computable.resolve([{ source, reference: source }])
+        ? source.nodes().then((): Opened[] => [{ source, reference: source }])
         : source
             .nodes()
             .then(unbuilt =>
@@ -1587,11 +1656,13 @@ export function resolveListsFor(
     lists.map((list, index) =>
       Computable.forAll(
         list.map(source => wired(source, extracted?.[index] === true, reads?.[index])),
-        (...opened: Opened[][]) => opened.flat()
+        (...wiredSources: Array<Opened[] | MissingEntry>) => wiredSources
       )
     ),
-    (...opened: Opened[][]) => opened
-  ).then(opened => {
+    (...wiredLists: Array<Array<Opened[] | MissingEntry>>) => wiredLists
+  ).then(wiredLists => {
+    const opened = wiredLists.map(list => list.flatMap(each => (Array.isArray(each) ? each : [])));
+    const missing = wiredLists.flat().filter((each): each is MissingEntry => !Array.isArray(each));
     const flat = opened.flat().map(({ source }) => source);
     /* The nodes as each usage reads them, each still resolved for its reference. */
     const sides = usages.map(usage => sidedNodes(flat, usage, markers));
@@ -1604,8 +1675,9 @@ export function resolveListsFor(
         extracted,
         instantiated,
         reads,
-        markers
-      );
+        markers,
+        skipMissing
+      ).then(resolved => ({ ...resolved, missing: [...missing, ...resolved.missing] }));
     };
     const [first] = usages;
     const held = resolve(0);
@@ -1625,21 +1697,39 @@ export function resolveListsFor(
 /**
  * @return true if a collection of `sources`, which neither usage changes
  * ({@link sidedNodes}), resolves alike for the usages `a` and `b` (every
- * reader its requests are addressed to, other than one under a `files`
- * operation, gives both one {@link RepositoryReader.environmentKey
- * environment}), otherwise false.
+ * reader its requests are addressed to gives both one
+ * {@link RepositoryReader.environmentKey environment}), otherwise false.
  */
 function resolvedAlike(sources: Array<SourceRef | Unbuilt>, a: UsedFor, b: UsedFor): Computable<boolean> {
   const requests = gatherRequirements(sources).requests.filter(request => !resolvedApart(request));
-  const readers = [
-    ...new Set(requests.map(({ reference }) => reference.source).filter(source => !isFilesOperation(source.operation))),
-  ];
+  const readers = [...new Set(requests.map(({ reference }) => reference.source))];
   return Computable.forAll(
     readers.map(reader =>
       Computable.forAll([reader.environmentKey(a), reader.environmentKey(b)], (left: string, right: string) => left === right)
     ),
     (...agree: boolean[]) => agree.every(each => each)
   );
+}
+
+/**
+ * Reject with the failure of a reference among `unanswered`, each with no
+ * answer in this configuration, that is not among `skipped`, attributed to
+ * the reference; resolve where there is none.
+ */
+function refuseUnanswered(
+  unanswered: ReadonlyMap<ResolvableRef, NoEntryError>,
+  skipped: ReadonlySet<ResolvableRef>
+): Computable<void> {
+  const refused = [...unanswered]
+    .filter(([reference]) => !skipped.has(reference))
+    .map(([reference, error]) => new RequirementResolutionError([reference], error));
+  return refused.length === 0 ? Computable.resolve(undefined) : Computable.reject(MultiError.of(refused));
+}
+
+/** An entry of a collection left out as having no answer in its configuration, and why. */
+export interface MissingEntry {
+  readonly reference: Reference;
+  readonly error: Error;
 }
 
 /** One source of a list as opened for resolution, and the written reference
@@ -1662,6 +1752,8 @@ export interface ResolvedLists {
   conflictsAmong(shipped: ReadonlyArray<Resolved>): Computable<Conflicts>;
   /** The collection the lists were resolved as. */
   readonly collection: ResolvedCollection;
+  /** The entries left out as having no answer in the configuration, where the lists were resolved to leave them out. */
+  readonly missing: ReadonlyArray<MissingEntry>;
 }
 
 /**
@@ -1679,7 +1771,8 @@ function resolveBuiltLists(
   extracted?: ReadonlyArray<boolean>,
   instantiated?: ReadonlyArray<boolean>,
   reads?: ReadonlyArray<"files" | undefined>,
-  markers?: Markers
+  markers?: Markers,
+  skipMissing = false
 ): Computable<ResolvedLists> {
   const lists = opened.map(list => list.map(({ source }) => source));
   const forFiles = lists.filter((_, index) => reads?.[index] === "files").flat();
@@ -1703,8 +1796,8 @@ function resolveBuiltLists(
         isPackage(source) && isSelection(source) && reference !== undefined ? [[source, reference]] : []
       )
   );
-  return resolveBuilt(context, lists, files, instances, markers, frozen).then(
-    ({ resolved, counts, conflicts, conflictsAmong, collection }) => {
+  return resolveBuilt(context, lists, files, instances, markers, frozen, skipMissing).then(
+    ({ resolved, counts, conflicts, conflictsAmong, collection, missing }) => {
       /* A source resolves to one entry, or to none: a `?` alternate. */
       const partitioned: ResolvedLists["lists"] = [];
       let source = 0;
@@ -1716,7 +1809,7 @@ function resolveBuiltLists(
         partitioned.push(entries);
         source += list.length;
       }
-      return { lists: partitioned, conflicts, conflictsAmong, collection };
+      return { lists: partitioned, conflicts, conflictsAmong, collection, missing };
     }
   );
 }
@@ -1901,13 +1994,15 @@ function resolvedApart(request: PackageRequest): boolean {
  * from it. A request for files joins no resolution: it is answered on its
  * own.
  *
- * @return what each reference resolved to, by reference.
+ * @return what each reference resolved to, by reference (`finished`), and
+ * the references with no answer in this configuration, each with why
+ * (`unanswered`), which `finished` answers with the reference itself.
  */
 function resolveRequests(
   context: ResolutionContext,
   requests: ReadonlyArray<PackageRequest>,
   collection: Pick<ResolvedCollection, "resolutions">
-): Computable<Map<ResolvableRef, Resolved | ResolvableRef>> {
+): Computable<{ finished: Map<ResolvableRef, Resolved | ResolvableRef>; unanswered: Map<ResolvableRef, NoEntryError> }> {
   const { resolutions } = collection;
   const batches = [
     ...groupRequests(requests.filter(request => request.as !== "files")),
@@ -1917,25 +2012,32 @@ function resolveRequests(
   ];
   return Computable.forAll(
     batches.map(([repository, batch]) => resolveBatch(context, repository, batch, resolutions.get(repository))),
-    (...results: Array<FileSet | ResolvedNode>[]) => {
+    (...results: Array<FileSet | ResolvedNode | NoEntryError>[]) => {
       const finished = new Map<ResolvableRef, Resolved | ResolvableRef>();
+      const unanswered = new Map<ResolvableRef, NoEntryError>();
       /* A failure to apply what the reference states (a rename of files) is attributed to the reference. */
-      const finish = (reference: ResolvableRef, resolved: FileSet | ResolvedNode): Resolved | ResolvableRef => {
+      const finish = (request: PackageRequest, resolved: FileSet | ResolvedNode): Resolved | ResolvableRef => {
+        const { reference } = request;
         try {
-          return reference.applyTo(resolved);
+          /* A rename on a request the joint resolution answered is the name it selected it under, which `resolved` has. */
+          return (resolvedApart(request) ? reference : reference.withoutRename()).applyTo(resolved);
         } catch (err) {
           throw new RequirementResolutionError([reference], toError(err));
         }
       };
       batches.forEach(([, batch], batchIndex) =>
-        batch.forEach((request, index) =>
+        batch.forEach((request, index) => {
+          const result = results[batchIndex][index];
+          if (result instanceof NoEntryError) {
+            unanswered.set(request.reference, result);
+          }
           finished.set(
             request.reference,
-            installsNothing(request) ? request.reference : finish(request.reference, results[batchIndex][index])
-          )
-        )
+            installsNothing(request) || result instanceof NoEntryError ? request.reference : finish(request, result)
+          );
+        })
       );
-      return finished;
+      return { finished, unanswered };
     }
   );
 }

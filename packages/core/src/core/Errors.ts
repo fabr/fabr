@@ -106,6 +106,16 @@ export function helpOf(err: Error): string[] {
   return [];
 }
 
+/** @return the nearest error along `err`'s chain of causes, itself included, that is a `type`, or undefined where none is. */
+export function findCause<T extends Error>(err: unknown, type: { prototype: T }): T | undefined {
+  for (let current: unknown = err; current instanceof Error; current = (current as { cause?: unknown }).cause) {
+    if (Object.prototype.isPrototypeOf.call(type.prototype, current)) {
+      return current as T;
+    }
+  }
+  return undefined;
+}
+
 /** Several independent errors (several dependencies of a computation failing,
  *  say), as one flat list. */
 export class MultiError extends FabrError {
@@ -427,9 +437,12 @@ export class TargetNotPackageError extends FabrError {
 }
 
 /**
- * A namespace has no entry of the literal name asked of it, which `reason`
- * says in the namespace's own terms. A written name that reaches several
- * sources is judged over all of them, so this one selecting nothing is no
+ * Nothing answers a name in the current configuration, which `reason` says
+ * in its source's own terms: a namespace has no entry of the literal name
+ * asked of it, a repository publishes nothing for the configuration's
+ * operation (no sources for a version), or a target has no rule for it
+ * (`NoRuleFoundError`). A written name that reaches several
+ * sources is judged over all of them, so a namespace selecting nothing is no
  * error where another selects something.
  */
 export class NoEntryError extends FabrError {

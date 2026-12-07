@@ -131,7 +131,7 @@ function patchedTarget(name: string, from: Dependency, fixes: string[]): Resolve
   const pkg = from.package!;
   const resolved = new ResolvedRequirements(
     new Map([["extends", { entries: [{ source: pkg, reference: from.reference }], reading: "packages", part: 0 }]]) as never,
-    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION, missing: [] }],
     false,
     undefined,
     fixes
@@ -172,6 +172,7 @@ function requiringTarget(name: string, builds: string, requirements: Map<string,
       conflicts: NO_CONFLICTS,
       conflictsAmong: () => Computable.resolve(NO_CONFLICTS),
       collection: NO_COLLECTION,
+      missing: [],
     })),
     false,
     undefined,
@@ -303,7 +304,7 @@ describe("auditedPackages", () => {
           ["deps", side],
           ["run_deps", side],
         ]) as never,
-        [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+        [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION, missing: [] }],
         false
       ),
     };

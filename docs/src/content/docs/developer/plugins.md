@@ -289,7 +289,6 @@ export default defineRule({
 | `evaluateMaterialized` | Builds the target from its requirements, each given its content first: see [Evaluate](#evaluate).                                                                                                                                                                                                                                                                      |
 | `evaluateResolved`     | Builds the target from its requirements as resolved, giving them content when it asks. A rule has this or `evaluateMaterialized`, not both.                                                                                                                                                                                                                            |
 | `describe`             | Describes the target for an editor, as the rule would build it, without building it: see [Describe](#describe). Optional.                                                                                                                                                                                                                                              |
-| `value`                | `true` for a target that is a value with nothing to build, such as a flag: the rule is evaluated where the target is read, and its result stands for the target.                                                                                                                                                                                                       |
 | `action`               | Gets the build action that building the target performs, without performing it, where that is another target's action rather than one `evaluate` yields. `fabr shell` opens that action's directory, and `fabr build` of a target whose type only tests builds what it reads. Optional: without it, `evaluate` is asked, and its result is the action where it is one. |
 
 Fabr loads an implementation the first time its rule builds a target, so a rule that builds nothing
@@ -347,8 +346,8 @@ reads its dependencies under `build` explicitly (`context.getFileProperty("deps"
 
 `requirements(context)` reads the properties and globals that name the target's file
 dependencies (files, packages and other targets), and returns a `ResolutionSpec`, or a
-`Computable` of one where it depends on a value read first: `{ build?, run?, permissive?, result?
-}`, where `build` and `run` each map a name of the rule's choosing to the sources read. Nothing is
+`Computable` of one where it depends on a value read first: `{ build?, run?, permissive?,
+skipMissing?, result? }`, where `build` and `run` each map a name of the rule's choosing to the sources read. Nothing is
 fetched or built here: fabr resolves the requirements, and they are given content for the rule's
 evaluation. Use a `Map` where the names come from the user.
 
@@ -447,6 +446,13 @@ requirements(context) {
   return { run: { deps: context.getPackageProperty("deps") }, permissive: true };
 },
 ```
+
+**Entries with no answer.** An entry of the requirements with no answer under the current
+operation fails the requirements as a whole: a target whose type has no rule for the operation,
+or a package its repository has nothing for (npm publishes no sources). A rule that takes whatever
+its entries can give sets `skipMissing`: such an entry is then left out, and its failure is kept in
+the resolved requirements' `missing`, to report where the entry is asked for. It applies to the
+entries the rule names, never to what they require. A catalog is read this way.
 
 **What the target builds.** Resolution places a target among what requires it before it is built,
 so it needs to know what the target will be: a package, and under what name, or plain files. A

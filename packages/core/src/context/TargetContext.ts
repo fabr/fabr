@@ -36,9 +36,8 @@ import { Dependency, Package, PackageFileSet, ResolvedNode } from "../core/Packa
 import { Requirement } from "../resolver/Types";
 import type { PackageFormat } from "../resolver/PackageFormat";
 import { declaredRequirement } from "../resolver/PackageResolver";
-import { Flag } from "../core/Flag";
 import { RuleBlockDefinition } from "../rules/Types";
-import { Constraints, operationOf } from "../model/Constraints";
+import { BUILD_OPERATION, Constraints, operationOf } from "../model/Constraints";
 import { ITargetBuildTask, TaskDescription } from "../model/BuildEvents";
 import { IFetchReport } from "../support/Tasks";
 import { ExecutionContext } from "../model/ExecutionContext";
@@ -398,7 +397,7 @@ export abstract class TargetContext {
     const operations = this.getTargetOperations(name);
     return operations.includes(operation) || operations.includes("*")
       ? Computable.resolve(true)
-      : this.context.hasRuleFor(name, operation, this.stack);
+      : this.context.getContextWithOverrides(Constraints.of({ [BUILD_OPERATION]: operation })).hasRuleFor(name, this.stack);
   }
 
   /** @return the operations the target declared as `name` has rules for, as their guards write them (`*` for any). */
@@ -543,11 +542,6 @@ export abstract class TargetContext {
       () => this.runTask({ kind: "fetch", url, ...report }, () => fetch()),
       immutable
     );
-  }
-
-  /** Get the flags among the sources a FILES or PACKAGES property names. */
-  public getFlags(name: string, overrides?: Constraints): Computable<Flag[]> {
-    return this.getFileProperty(name, overrides).then(sources => sources.filter(source => source instanceof Flag) as Flag[]);
   }
 
   /**
@@ -1102,7 +1096,7 @@ export interface Named {
  * TargetContext.subTarget}, or a {@link SyntheticTarget}): a value of one of
  * its type's properties, read by its rule through the same accessors a
  * declared target's properties are. It may be any source a property holds,
- * a `Flag` included (read back with `getFlags`). The inputs are not themselves
+ * a `Flag` included. The inputs are not themselves
  * cache-key material: only the actions the target's rule yields are keyed.
  */
 export type SyntheticTargetInput =

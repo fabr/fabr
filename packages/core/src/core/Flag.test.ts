@@ -41,7 +41,7 @@ describe("Flag", () => {
     expect([...found]).to.have.lengthOf(0);
   });
 
-  it("survives materialization as itself (so a rule reads it back with getFlags)", async () => {
+  it("survives materialization as itself, so a rule finds it among its sources", async () => {
     /* The point of Flag being a FileSet: it rides `deps` through the collection
      * point untouched, keeping its Flag identity, rather than collapsing to an
      * anonymous empty set. */

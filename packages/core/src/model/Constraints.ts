@@ -159,8 +159,8 @@ export const COMPATIBILITY_OPERATION = "compatibility";
 
 /**
  * @return true if a reader's reference under `operation` is answered with
- * files alone, fetched at its lower bound with no closure and no joint
- * resolution (`files`, `doc`, `sources`), otherwise false.
+ * files alone (`files`, `doc`, `sources`): its version read alone, as the
+ * reader resolves it under the operation, otherwise false.
  */
 export function isFilesOperation(operation: string | undefined): boolean {
   return operation === FILES_OPERATION || operation === DOC_OPERATION || operation === SOURCES_OPERATION;

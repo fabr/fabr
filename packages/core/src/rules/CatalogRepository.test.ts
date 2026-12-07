@@ -40,8 +40,8 @@ import { ResolvableRef } from "../core/ResolvableRef";
 import { IncompleteRef } from "../core/IncompleteRef";
 import { NamespaceRef } from "../core/NamespaceRef";
 import { Requirement } from "../resolver/Types";
-import { ConflictError, CycleError, FabrError, RequirementResolutionError } from "../core/Errors";
-import { cycleErrorOf } from "../model/ErrorFormatter";
+import { ConflictError, CycleError, FabrError, findCause, MultiError, RequirementResolutionError } from "../core/Errors";
+import { cycleErrorOf, reportFailure } from "../model/ErrorFormatter";
 import { CircularDependencyError } from "../model/Errors";
 import { MemoryFile } from "../core/MemoryFS";
 import { BuildCache } from "../core/BuildCache";
@@ -64,7 +64,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SEMVER, SemverConstraint, SemverVersion, versionToString } from "../resolver/Semver";
 import { IContentPackage, PackageFormat } from "../resolver/PackageFormat";
-import { requestedConstraint, vendPackageRef, getTargetRef } from "../resolver/PackageResolver";
+import { publishesNothingFor, requestedConstraint, vendPackageRef, getTargetRef } from "../resolver/PackageResolver";
 import { RepositoryReader } from "../core/RepositoryReader";
 import { Resolved } from "../core/PackageFileSet";
 import { SourceRef } from "../core/Namespace";
@@ -116,7 +116,8 @@ const emptyCatalog = new CatalogRepository(
         },
       },
     ],
-  ])
+  ]),
+  new Map()
 );
 
 describe("CatalogRepository.lookup", () => {
@@ -263,6 +264,16 @@ describe("CatalogRepository (through the model)", () => {
   /** What each `pkg@version` requires, for a test that needs a transitive
    * graph; anything unlisted requires nothing. */
   const requirementTable = new Map<string, Requirement[]>();
+  /** @return the messages of `err` and each error it was caused by, one a line. */
+  const messagesOf = (err: unknown): string => {
+    const messages: string[] = [];
+    for (let at: unknown = err; at instanceof Error; at = (at as { cause?: unknown }).cause) {
+      messages.push(at.message);
+    }
+    return messages.join("\n");
+  };
+  /** The packages the backing readers publish no sources for. */
+  const withoutSources = new Set<string>();
 
   class BackingRepo implements Namespace, RepositoryReader<SemverVersion, SemverConstraint> {
     public readonly format = CAT_FORMAT;
@@ -310,10 +321,14 @@ describe("CatalogRepository (through the model)", () => {
      * view made by {@link operationView}. */
     public readonly operation: string = "build";
 
-    /** Resolve a version under `doc` to its page; under any other operation, to itself. */
+    /** Resolve a version under `doc` to its page; under `sources`, refuse one
+     * in {@link withoutSources}; under any other operation, to itself. */
     public resolve(selection: ResolvedNode): Computable<ResolvedNode> {
       const { operation } = this;
       const { packageName: pkg, version } = selection;
+      if (operation === "sources" && withoutSources.has(pkg)) {
+        return Computable.reject(publishesNothingFor(this, pkg, operation));
+      }
       if (operation === "doc") {
         const page = (): Computable<FileSet> => {
           this.fetched.push(`${pkg}@${version} doc`);
@@ -739,6 +754,13 @@ describe("CatalogRepository (through the model)", () => {
     properties: { BUILD_OPERATION: "build" },
     evaluate: context => Computable.resolve(new PackageFileSet(new Map(), context.name)),
   };
+  /* A type with a rule under `doc` alone, which reads its own target under `build`. */
+  const docOfBuildRule: RuleDefinition = defineRule({
+    type: "test_docofbuild",
+    properties: { BUILD_OPERATION: "doc" },
+    requirements: context => ({ build: { self: context.getPackageSelf(BUILD_OVERRIDE) } }),
+    evaluateMaterialized: () => EMPTY_FILESET,
+  });
   /* The `test_stated` targets whose build fails. */
   const statedFailing = new Set<string>();
   /* A package carrying requirements its rule reads as private `deps` and does
@@ -795,6 +817,7 @@ describe("CatalogRepository (through the model)", () => {
         formattedRule,
         formattedRunRule,
         buildOnlyRule,
+        docOfBuildRule,
         driftRule,
         taggedRule,
         taggedRunRule,
@@ -803,11 +826,7 @@ describe("CatalogRepository (through the model)", () => {
         {
           type: "package_repo",
           provider: (context: TargetContext) =>
-            Computable.resolve(
-              context.operation === "run" || context.operation === "doc"
-                ? operationView(backing(context.name), context)
-                : backing(context.name)
-            ),
+            Computable.resolve(context.operation === "build" ? backing(context.name) : operationView(backing(context.name), context)),
         },
         { type: "lookup_repo", provider: (context: TargetContext) => Computable.resolve(new LookupRepo(context)) },
         catalogRepositoryRegistration,
@@ -849,6 +868,7 @@ describe("CatalogRepository (through the model)", () => {
     "targetdef test_stated { deps = PACKAGES; }\n" +
     "targetdef test_formatted { deps = PACKAGES; }\n" +
     "targetdef test_buildonly { }\n" +
+    "targetdef test_docofbuild { }\n" +
     "targetdef test_tagged { tag = STRING; }\n" +
     "targetdef test_drift { deps = PACKAGES; }\n" +
     "targetdef patched { srcs = REQUIRED PACKAGES; patches = FILES; run = COMMAND; env = MAP; fixes = STRING; }\n";
@@ -857,6 +877,7 @@ describe("CatalogRepository (through the model)", () => {
     backings.clear();
     sidedEnvironments = false;
     requirementTable.clear();
+    withoutSources.clear();
     patchTexts.clear();
     scriptTexts.clear();
     ran.length = 0;
@@ -1013,6 +1034,111 @@ describe("CatalogRepository (through the model)", () => {
     expect([...(doc as FileSet)].map(([name]) => name)).to.deep.equal(["foo/doc.html"]);
     expect(doc).not.to.be.instanceOf(PackageFileSet);
     expect(backings.get("@backing")!.fetched).to.deep.equal(["foo@1.2.0 doc"]);
+  });
+
+  it("selects its entries jointly under the files operation, reading a member at the catalog's version", async () => {
+    const model = build(
+      "package_repo @backing { }\n" +
+        "catalog @cat { deps = @backing:foo @backing:bar:^1.0.0; }\n" +
+        "test_deps a { deps = @cat:bar; }\n"
+    );
+    requirementTable.set("foo@1.0.0", [{ name: "bar", versionConstraint: "1.2.0" }]);
+    await model.getConfig(Constraints.of({ BUILD_OPERATION: "files" }), execution).materialize(writtenOnCommandLine("a"));
+    /* foo's requirement raises bar to 1.2.0, and the member is read at that version alone. */
+    expect(backings.get("@backing")!.fetched).to.deep.equal(["bar@1.2.0"]);
+  });
+
+  it("reads a renamed entry for its files under the files operation, at the catalog's version", async () => {
+    const model = build(
+      "package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo:^1.0.0 -> baz; }\n" + "test_deps a { deps = @cat:baz; }\n"
+    );
+    await model.getConfig(Constraints.of({ BUILD_OPERATION: "files" }), execution).materialize(writtenOnCommandLine("a"));
+    expect([...lastDepSets[0]].map(([name]) => name)).to.deep.equal(["foo/data.txt"]);
+    expect(backings.get("@backing")!.fetched).to.deep.equal(["foo@1.0.0"]);
+  });
+
+  it("leaves out an entry with no rule under its operation, answering the rest", async () => {
+    const model = build("package_repo @backing { }\n" + "test_buildonly lib { }\n" + "catalog @cat { deps = @backing:foo lib; }\n");
+    const config = model.getConfig(Constraints.of({}), execution);
+    const [doc] = await config.materialize(writtenOnCommandLine("@cat:foo<BUILD_OPERATION=doc>"));
+    expect([...(doc as FileSet)].map(([name]) => name)).to.deep.equal(["foo/doc.html"]);
+    const failure = await config.materialize(writtenOnCommandLine("@cat:lib<BUILD_OPERATION=doc>")).then(
+      () => undefined,
+      (e: Error) => e
+    );
+    /* Reported as the target's own no-rule failure, located at its declaration. */
+    const lines: string[] = [];
+    reportFailure(new LogFormatter(LogLevel.Info, line => lines.push(line)), failure!);
+    const report = lines.join("\n");
+    expect(report).to.contain("Cannot perform 'doc' on 'lib': no rule matches target type 'test_buildonly'");
+    expect(report).to.contain("test_buildonly lib { }");
+    expect(report).to.contain("try 'fabr build lib'");
+  });
+
+  it("leaves out an entry its repository publishes nothing for under its operation, answering the rest", async () => {
+    const model = build("package_repo @backing { }\n" + "catalog @cat { deps = @backing:foo @backing:bar; }\n");
+    withoutSources.add("bar");
+    const config = model.getConfig(Constraints.of({}), execution);
+    const [sources] = await config.materialize(writtenOnCommandLine("@cat:foo<BUILD_OPERATION=sources>"));
+    expect([...(sources as FileSet)].map(([name]) => name)).to.deep.equal(["foo/data.txt"]);
+    const err = await config.materialize(writtenOnCommandLine("@cat:bar<BUILD_OPERATION=sources>")).then(() => "no error", messagesOf);
+    expect(err).to.contain("publishes nothing for 'sources' beside bar");
+    const [namespace] = await model
+      .getConfig(Constraints.of({ [BUILD_OPERATION]: "sources" }), execution)
+      .materialize(writtenOnCommandLine("@cat"));
+    expect([...(await (namespace as NamespaceRef).children()).keys()]).to.deep.equal(["foo"]);
+  });
+
+  it("refuses, outside a catalog, a requirement its repository publishes nothing for under its operation", async () => {
+    const model = build("package_repo @backing { }\n" + "test_deps a { deps = @backing:foo @backing:bar; }\n");
+    withoutSources.add("bar");
+    const err = await model
+      .getConfig(Constraints.of({ [BUILD_OPERATION]: "sources" }), execution)
+      .materialize(writtenOnCommandLine("a"))
+      .then(() => "no error", messagesOf);
+    expect(err).to.contain("publishes nothing for 'sources' beside bar");
+  });
+
+  it("keeps an entry whose requirement has no rule under its operation, failing the catalog", async () => {
+    /* Only an entry's own missing answer is left out: `lib` has a rule, `base` does not. */
+    const model = build(
+      "package_repo @backing { }\n" +
+        "test_buildonly base { }\n" +
+        "test_stated lib { deps = base; }\n" +
+        "catalog @cat { deps = @backing:foo lib; }\n"
+    );
+    const err = await model
+      .getConfig(Constraints.of({}), execution)
+      .materialize(writtenOnCommandLine("@cat:foo<BUILD_OPERATION=doc>"))
+      .then(() => "no error", messagesOf);
+    expect(err).to.contain("No rule matches target 'base'");
+  });
+
+  it("keeps an entry with a rule under its operation that fails for want of its own rule under another", async () => {
+    const model = build("package_repo @backing { }\n" + "test_docofbuild lib { }\n" + "catalog @cat { deps = @backing:foo lib; }\n");
+    const err = await model
+      .getConfig(Constraints.of({}), execution)
+      .materialize(writtenOnCommandLine("@cat:foo<BUILD_OPERATION=doc>"))
+      .then(() => "no error", messagesOf);
+    expect(err).to.contain("No rule matches target 'lib'");
+  });
+
+  it("reports every requirement its repository publishes nothing for, outside a catalog", async () => {
+    const model = build("package_repo @backing { }\n" + "test_deps a { deps = @backing:foo @backing:bar @backing:baz; }\n");
+    withoutSources.add("bar");
+    withoutSources.add("baz");
+    const err = await model
+      .getConfig(Constraints.of({ [BUILD_OPERATION]: "sources" }), execution)
+      .materialize(writtenOnCommandLine("a"))
+      .then(
+        () => undefined,
+        (e: Error) => e
+      );
+    const messages = (findCause(err, MultiError)?.errors ?? []).map(each => each.message).sort();
+    expect(messages).to.deep.equal([
+      "its repository publishes nothing for 'sources' beside bar",
+      "its repository publishes nothing for 'sources' beside baz",
+    ]);
   });
 
   describe("a catalog's two collections", () => {
@@ -3761,14 +3887,4 @@ function rootCauseOf(err: unknown): unknown {
     }
     current = cause;
   }
-}
-
-/* Walk the cause chain (DependencyFailedError / ReferenceFailedError wrappers). */
-function findCause<T extends Error>(err: unknown, type: new (...args: never[]) => T): T | undefined {
-  for (let current: unknown = err; current instanceof Error; current = (current as { cause?: unknown }).cause) {
-    if (current instanceof type) {
-      return current;
-    }
-  }
-  return undefined;
 }

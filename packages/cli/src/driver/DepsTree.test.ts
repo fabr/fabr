@@ -312,7 +312,7 @@ function requiringTarget(name: string, builds: string, requirement: string, deps
     new Map([
       [requirement, { entries: deps.map(dep => ({ source: dep.package!, reference: dep.reference })), reading: "packages", part: 0 }],
     ]) as never,
-    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION }],
+    [{ conflicts: NO_CONFLICTS, conflictsAmong: () => Computable.resolve(NO_CONFLICTS), collection: NO_COLLECTION, missing: [] }],
     false
   );
   return new ResolvedNode(

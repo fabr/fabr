@@ -53,6 +53,7 @@ import {
   hashString,
   helpOf,
   ICoverageTotal,
+  IDiagnosticDetail,
   IFile,
   IPropertyDecl,
   IResolvedWriteBack,
@@ -1056,27 +1057,47 @@ function runWatched(operation: Operation, fabr: Fabr, site: IInvocationSite, log
       () => undefined,
       (err: Error) => err
     );
-  let lastFailure: Error | undefined;
+  /* The text of the failure report last printed, or undefined after a success. */
+  let lastReport: string | undefined;
   let announced = false;
   const observer = new ComputableHandle<Error | undefined>(source => {
     const result = source.value;
-    const failed = result instanceof Error;
-    if (failed) {
-      /* Render only a NEW failure — never re-print an unchanged tree per cycle. */
-      if (result !== lastFailure) {
-        reportFailure(log, result);
+    if (result instanceof Error) {
+      /* Print a failure report only where its text differs from the last one:
+       * a cycle that re-ran to the same failure prints nothing. */
+      const report = recordedReport(result);
+      if (report.text !== lastReport) {
+        report.replay(log);
         log.log(DIAG_FAILED, { work: "Build" });
         log.log(DIAG_WATCHING, {});
       }
-    } else if (!announced || lastFailure !== undefined) {
-      /* Announce once, and again on recovering from a failure. */
-      log.log(DIAG_WATCHING, {});
+      lastReport = report.text;
+    } else {
+      if (!announced || lastReport !== undefined) {
+        /* Announce once, and again on recovering from a failure. */
+        log.log(DIAG_WATCHING, {});
+      }
+      lastReport = undefined;
     }
     announced = true;
-    lastFailure = failed ? result : undefined;
   });
   observer.seat(outcome);
   return new Promise<void>(() => {});
+}
+
+/** Report `err`'s failure into a record: its text as plain log lines, and a function logging it to a log. */
+function recordedReport(err: Error): { text: string; replay(log: Log): void } {
+  const entries: Array<[Diagnostic<Record<string, unknown>>, Record<string, unknown> & IDiagnosticDetail]> = [];
+  reportFailure({ log: (diagnostic, params) => void entries.push([diagnostic, params]) }, err);
+  const lines: string[] = [];
+  const formatter = new LogFormatter(LogLevel.Debug, line => lines.push(line));
+  for (const [diagnostic, params] of entries) {
+    formatter.log(diagnostic, params);
+  }
+  return {
+    text: lines.join("\n"),
+    replay: log => entries.forEach(([diagnostic, params]) => log.log(diagnostic, params)),
+  };
 }
 
 /** Get the configuration for `operation`: `BUILD_OPERATION`, and the command line's properties, which take precedence. */

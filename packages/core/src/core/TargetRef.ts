@@ -75,25 +75,32 @@ export class TargetRef extends Reference {
   }
 
   /** Get the target as its node, with what was written on this reference
-   * applied: resolved, not built. */
+   * applied: resolved, not built. A failure to resolve it is this
+   * reference's. */
   public nodes(): Computable<Unbuilt[]> {
-    return (this.asNodes ??= Computable.detached(() => this.resolveTarget().then(target => [this.applyToNode(target)])));
+    return (this.asNodes ??= Computable.detached(() =>
+      answeredBy(this.resolveTarget(), this.steps).then(target => [this.applyToNode(target)])
+    ));
   }
 
   /** Build the target and return its result, with what was written on this
    * reference applied, its projections by `context`'s `project`. Built on
-   * first demand, once. */
+   * first demand, once. A failure to resolve or build it is this
+   * reference's. */
   public materialize(context: Pick<ResolutionContext, "project">): Computable<Array<SourceRef | FileSetRef>> {
     return (this.materialized ??= Computable.detached(() =>
-      this.resolveTarget().then(target => {
-        const named = target.materialize().then(sources => sources.map(source => this.applyToBuilt(source)));
-        const projected = this.projections.reduce(
-          (result, projection) =>
-            result.then(sources => context.project(sources, projection, projection.miss) as Array<SourceRef | FileSetRef>),
-          named
-        );
-        return answeredBy(this.answering(projected, target), this.steps);
-      })
+      answeredBy(
+        this.resolveTarget().then(target => {
+          const named = target.materialize().then(sources => sources.map(source => this.applyToBuilt(source)));
+          const projected = this.projections.reduce(
+            (result, projection) =>
+              result.then(sources => context.project(sources, projection, projection.miss) as Array<SourceRef | FileSetRef>),
+            named
+          );
+          return this.answering(projected, target);
+        }),
+        this.steps
+      )
     ));
   }
 

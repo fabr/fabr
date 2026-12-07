@@ -66,7 +66,7 @@ A name is read as it would be in a build file, optionally with a
 name whole targets or packages: a target, a global naming targets, a package from a repository, a
 catalog or `sync` target, or the targets a pattern over a namespace matches (`'@acme/*'`). A name that names
 files (`mylib:dist/*.js`, `./src`) is an error, and so is one that matches nothing: to get at
-particular files, use `ls`, `cat` or `cp`. A flag among what a name names is left out. fabr looks
+particular files, use `ls`, `cat` or `cp`. fabr looks
 every name up before it starts, so if any of them is wrong, nothing is built.
 
 A namespace of your own targets is built by naming what is in it: `fabr build '@acme/*'` builds

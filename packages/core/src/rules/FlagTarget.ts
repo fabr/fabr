@@ -17,29 +17,22 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { TargetContext } from "../context/index";
-import { Computable } from "../core/Computable";
-import { FileSource } from "../core/FileSet";
-import { defineRule } from "./Types";
 import { Flag } from "../core/Flag";
+import { defineRule } from "./Types";
 
 /**
- * The `flag` rule: a flag is a value, made where its target is resolved, never
- * built or cached.
+ * The `flag` rule: a flag target builds its Flag, a marker of the target's
+ * name among the sources of a property that names it, implying the flags its
+ * `provides` names. Nothing is run or cached.
  */
 export default defineRule({
-  value: true,
-  evaluateResolved(context) {
-    return createFlag(context);
+  requirements(context) {
+    return { build: { provides: context.getFileProperty("provides") }, result: "files" };
+  },
+  evaluateMaterialized(context, { provides }) {
+    return new Flag(
+      context.name,
+      provides.filter((source): source is Flag => source instanceof Flag)
+    );
   },
 });
-
-/**
- * Make the Flag a `flag` target is: a marker of the target's name among the
- * sources of a property that names it, which a rule reads back with
- * `getFlags`, implying the flags its `provides` names.
- */
-function createFlag(context: TargetContext): Computable<FileSource> {
-  const name = context.name;
-  return context.getFlags("provides").then(provides => new Flag(name, provides));
-}

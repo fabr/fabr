@@ -28,7 +28,6 @@ import { DependencyFailedError, ReferenceFailedError } from "./model/Errors";
 import { NamespaceRef, refuseNamespaces } from "./core/NamespaceRef";
 import type { IncompleteRef } from "./core/IncompleteRef";
 import { FileSet, FileSource } from "./core/FileSet";
-import { Flag } from "./core/Flag";
 import { Dependency, hasOwnRequirements, isPackage, ownRequirements, Package, ResolvedNode } from "./core/PackageFileSet";
 import { Reference } from "./core/Reference";
 import { Resolved } from "./core/PackageFileSet";
@@ -231,18 +230,14 @@ export class Fabr {
 /**
  * Throw where `sources`, what `ref` was looked up to, are not whole targets
  * or packages: plain files, a selection of a target's or a package's files,
- * or a namespace, which is built by naming what is in it. Flags among them
- * are left out, and where nothing else is left the name matched nothing.
+ * or a namespace, which is built by naming what is in it. Where nothing is
+ * left once empty sets are left out, the name matched nothing.
  */
 function requireWhole(ref: INameValue, sources: ReadonlyArray<SourceRef>): void {
   const written = ref.value.toDisplayString();
-  const rest = sources.filter(source => !(source instanceof Flag) && !(source instanceof FileSet && source.isEmpty()));
+  const rest = sources.filter(source => !(source instanceof FileSet && source.isEmpty()));
   if (rest.length === 0) {
-    throw new FabrError(
-      sources.some(source => source instanceof Flag)
-        ? `'${written}' names only flags, which are not built`
-        : `'${written}' matched nothing`
-    );
+    throw new FabrError(`'${written}' matched nothing`);
   }
   for (const source of rest) {
     if (source instanceof Reference && source.namesNamespace()) {

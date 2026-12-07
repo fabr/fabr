@@ -133,7 +133,8 @@ class TargetBuild {
   public stated(): Stated {
     const carried = (name: string): Dependency[] => {
       return (this.resolved.entries.get(name) ?? []).flatMap(({ source, reference }): Dependency[] => {
-        if (!isPackage(source)) {
+        /* A target known to build files (a flag) passes on no package. */
+        if (!isPackage(source) || (source instanceof ResolvedNode && source.content.plain === true)) {
           return [];
         }
         if (reference === undefined) {

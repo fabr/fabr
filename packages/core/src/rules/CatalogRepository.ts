@@ -31,7 +31,7 @@ import {
   isBuild,
 } from "../core/PackageFileSet";
 import { TargetRef, TargetSource, Unbuilt } from "../core/TargetRef";
-import { Namespace, SourceRef } from "../core/Namespace";
+import { isNamespace, Namespace, SourceRef } from "../core/Namespace";
 import { DefaultNamespace } from "../core/DefaultNamespace";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { ResolvedCollection } from "../resolver/Types";
@@ -42,9 +42,7 @@ import { Name } from "../core/Name";
 import { compareText } from "../support/Functional";
 import { Reference } from "../core/Reference";
 import { RequiredSources, ResolutionSpec, ResolvedRequirements, TargetContext, Unmaterialized } from "../context/index";
-import { BUILD_OVERRIDE, isFilesOperation, isContentOperation } from "../model/Constraints";
-import { pinnedAlone, readForFiles } from "../context/CollectionPoint";
-import { resolveSelection } from "../resolver/PackageResolver";
+import { BUILD_OVERRIDE, isContentOperation } from "../model/Constraints";
 import { RepositoryImplementation, RepositoryRegistration } from "./Types";
 
 /**
@@ -67,17 +65,19 @@ interface ResolvedCatalog {
 /**
  * The repository a `catalog` declaration is: a named set of requirements (its
  * `deps`) resolved together, which every consumer takes its versions from.
- * `deps` are the catalog's requirements, read under `build` and resolved as a
- * target's are, once for each of a consumer's two collections (`build` and
- * `run`; once for both where they resolve alike).
+ * `deps` are the catalog's requirements, read under the operation of the
+ * configuration the catalog was made in (under `run`, under `build`) and
+ * resolved as a target's are, once for each of a consumer's two collections
+ * (`build` and `run`; once for both where they resolve alike). An entry with
+ * no answer under that operation is no member there.
  *
- * Each entry is addressed by its package name, or the name a written rename
- * gives it (`@npm:typescript:6.0.0-beta -> typescript-6`), so two versions of
- * one package may be entries under two names. A reference `@cat:pkg` is a
- * target of the catalog: the entry as the catalog resolved it, one node for
- * both of a consumer's collections, its requirements bound as the catalog
- * bound them (under `files`, the entry read alone at the catalog's version;
- * under `run`, the target the entry names, see {@link memberTarget}). The
+ * Each entry is addressed by the name it is written as: a requirement's
+ * package name or a target's name, or the name a written rename gives it
+ * (`@npm:typescript:6.0.0-beta -> typescript-6`), so two versions of one
+ * package may be entries under two names. A reference `@cat:pkg` is a target
+ * of the catalog: the entry as the catalog resolved it, one node for both of
+ * a consumer's collections, its requirements bound as the catalog bound them
+ * (under `run`, the target the entry names, see {@link memberTarget}). The
  * catalog fetches and builds nothing of its own.
  */
 export class CatalogRepository extends DefaultNamespace implements TargetSource {
@@ -85,7 +85,9 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
     /** The catalog declaration's context, in the configuration this instance was made in. */
     private readonly context: TargetContext,
     /* The entries as each of a consumer's collections resolved them. */
-    private readonly sides: ReadonlyMap<UsedFor, ResolvedCatalog>
+    private readonly sides: ReadonlyMap<UsedFor, ResolvedCatalog>,
+    /* The entries with no answer under this instance's operation, by address, each with why. */
+    private readonly omitted: ReadonlyMap<string, Error>
   ) {
     super();
   }
@@ -128,15 +130,26 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
    *  entries, where there is none. */
   private entryFor(name: string, { entries }: ResolvedCatalog): CatalogEntry {
     const entry = entries.get(name);
-    if (!entry) {
-      throw new RequirementResolutionError(
-        [new TargetRef(this, name)],
-        new FabrError(`Catalog ${this.catalogName} has no member '${name}'`).withHelp(
-          entries.size > 0 ? `it pins: ${[...entries.keys()].sort().join(", ")}` : "the catalog pins nothing"
-        )
-      );
+    if (entry === undefined) {
+      throw this.noMember(name);
     }
     return entry;
+  }
+
+  /** Make the error for the address `address`, which names no member: why an
+   * entry of that address has no answer here, or else the members there are. */
+  private noMember(address: string): RequirementResolutionError {
+    const omitted = this.omitted.get(address);
+    if (omitted !== undefined) {
+      return new RequirementResolutionError([new TargetRef(this, address)], omitted);
+    }
+    const { entries } = this.sides.get("build")!;
+    return new RequirementResolutionError(
+      [new TargetRef(this, address)],
+      new FabrError(`Catalog ${this.catalogName} has no member '${address}'`).withHelp(
+        entries.size > 0 ? `it pins: ${[...entries.keys()].sort(compareText).join(", ")}` : "the catalog pins nothing"
+      )
+    );
   }
 
   /** Look up the member `address` ({@link memberRef}), or undefined where the catalog has none. */
@@ -153,22 +166,13 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
     return [...this.sides.get("build")!.entries.keys()].sort(compareText);
   }
 
-  /** Make the error for a name that is no member, listing the members. */
+  /** Make the error for a name that is no member (see {@link noMember}). */
   protected override unknownName(name: Name): Error {
-    const address = name.withoutMarker().getLiteralPrefix().split(":")[0];
-    const { entries } = this.sides.get("build")!;
-    return new RequirementResolutionError(
-      [new TargetRef(this, address)],
-      new FabrError(`Catalog ${this.catalogName} has no member '${address}'`).withHelp(
-        entries.size > 0 ? `it pins: ${[...entries.keys()].sort().join(", ")}` : "the catalog pins nothing"
-      )
-    );
+    return this.noMember(name.withoutMarker().getLiteralPrefix().split(":")[0]);
   }
 
   /**
-   * Get the node of the member the target `name` names, under this
-   * instance's operation: under `files` (and `doc`, `sources`), the member
-   * read alone at the catalog's version; under any other, the member as the
+   * Get the node of the member the target `name` names: the member as the
    * catalog bound it, for both of a consumer's collections. Made once per
    * name. Rejects where it names no member.
    */
@@ -178,33 +182,9 @@ export class CatalogRepository extends DefaultNamespace implements TargetSource 
 
   /** Make the node of the member the target `name` names (see {@link resolvedTarget}). */
   private memberNode(name: string): Computable<ResolvedNode> {
-    const build = this.sides.get("build")!;
-    const entry = this.entryFor(name, build);
-    const operation = this.context.operation;
-    if (isFilesOperation(operation)) {
-      const { reference } = entry;
-      /* Read alone at the catalog's version, as the reader that chose it
-       * resolves it in this configuration (what it publishes for `doc` or
-       * `sources`). */
-      return reference instanceof ResolvableRef
-        ? pinnedAlone(build.collection, reference).then(alone => this.resolvedHere(reference, alone))
-        : Computable.resolve(asNode(readForFiles(entry.source)));
-    }
+    const build = this.entryFor(name, this.sides.get("build")!);
     const run = this.entryFor(name, this.sides.get("run")!);
-    return Computable.resolve(bothUsages(asNode(entry.source), asNode(run.source)));
-  }
-
-  /** Resolve `alone`, the version chosen for `reference`, as `reference`'s
-   * repository, looked up again in this configuration, resolves it. Throws
-   * where the reference names no one reader here. */
-  private resolvedHere(reference: ResolvableRef, alone: ResolvedNode): Computable<ResolvedNode> {
-    return this.context.lookupReference(reference).then(sources => {
-      const [here, ...rest] = sources;
-      if (!(here instanceof ResolvableRef) || rest.length > 0) {
-        throw new FabrError(`internal: ${this.catalogName}'s entry '${reference.toString()}' names no one reader here`);
-      }
-      return resolveSelection(here.source, alone);
-    });
+    return Computable.resolve(bothUsages(asNode(build.source), asNode(run.source)));
   }
 }
 
@@ -254,16 +234,36 @@ const SIDE_REQUIREMENTS = new Map<UsedFor, string>([
 ]);
 
 /**
- * State the catalog's requirements: its `deps`, read under `build` whatever
- * the catalog is consumed under, for each of a consumer's collections, each
- * entry checked as written first.
+ * State the catalog's requirements: its `deps`, read under the operation of
+ * its configuration, or under `build` where that is `run` (a member is then
+ * the target its entry names, over the member as bound under `build`), each
+ * entry checked as written, for each of a consumer's collections. An entry
+ * with no answer under that operation (a target with no rule for it, a
+ * requirement its repository has no entry for) is left out, kept with why.
  */
 function catalogRequirements(context: TargetContext): ResolutionSpec {
-  const deps = context.getPackageProperty("deps", BUILD_OVERRIDE).then(read => {
+  const deps = context.getPackageProperty("deps", context.operation === "run" ? BUILD_OVERRIDE : undefined).then(read => {
     checkEntries(context, read.sources);
     return read;
   });
-  return { build: { [SIDE_REQUIREMENTS.get("build")!]: deps }, run: { [SIDE_REQUIREMENTS.get("run")!]: deps } };
+  return {
+    build: { [SIDE_REQUIREMENTS.get("build")!]: deps },
+    run: { [SIDE_REQUIREMENTS.get("run")!]: deps },
+    skipMissing: true,
+  };
+}
+
+/**
+ * @return the address of a catalog entry, written as `entry`: the name it is
+ * written as (a requirement's package name, a target's name, or a written
+ * rename), or, for a package in hand or a repository's target, whose name in
+ * its repository is no package name, the package's own name, `resolved`.
+ */
+function addressOf(entry: Package | Reference, resolved?: Package): string {
+  if (entry instanceof TargetRef && isNamespace(entry.source)) {
+    return entry.renameTo ?? resolved?.packageName ?? entry.name;
+  }
+  return entry instanceof Reference ? entry.localName : entry.packageName;
 }
 
 /**
@@ -306,8 +306,7 @@ function checkEntries(context: TargetContext, sources: ReadonlyArray<SourceRef |
 
 /**
  * Key the entries of the catalog's requirement `requirement`, resolved, by the
- * name each is addressed as: its package name, or the alias a written rename
- * gives it. Each entry is the reference written and the package the
+ * address each is written as ({@link addressOf}). Each entry is the reference written and the package the
  * collection resolved it to, a build unbuilt. An alternate (`?`) is no entry,
  * and one build written twice is one entry. Throws for an entry that resolved
  * to something other than a package or for no reference, and for a package
@@ -332,7 +331,7 @@ function catalogOf(catalogName: string, requirements: ResolvedRequirements, requ
         )
       );
     }
-    entries.set(source.packageName, { reference, source });
+    entries.set(addressOf(reference, source), { reference, source });
   });
   return { entries, collection };
 }
@@ -344,14 +343,13 @@ function createCatalog(
   _credential: Credential | undefined,
   requirements: Unmaterialized<Record<string, RequiredSources>>
 ): Computable<Namespace> {
-  return Computable.resolve(undefined).then(
-    () =>
-      new CatalogRepository(
-        context,
-        new Map(
-          [...SIDE_REQUIREMENTS].map(([side, requirement]) => [side, catalogOf(context.name, requirements.resolved, requirement)])
-        )
-      )
+  const { resolved } = requirements;
+  return Computable.resolve(
+    new CatalogRepository(
+      context,
+      new Map([...SIDE_REQUIREMENTS].map(([side, requirement]) => [side, catalogOf(context.name, resolved, requirement)])),
+      new Map(resolved.missing.map(({ reference, error }) => [addressOf(reference), error]))
+    )
   );
 }
 

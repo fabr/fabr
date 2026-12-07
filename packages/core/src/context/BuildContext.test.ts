@@ -207,11 +207,11 @@ testRules.push(
     evaluateResolved: (_context, requirements) => requirements.materializeAll().then(() => EMPTY_FILESET),
   })
 );
-/* A value, as the `flag` rule's: a flag of the target's name. */
+/* As the `flag` rule: a flag of the target's name, which builds files. */
 testRules.push({
   type: "test_flag",
   properties: {},
-  value: true,
+  requirements: () => ({ result: "files" }),
   evaluate: context => Computable.resolve(new Flag(context.name, [])),
 });
 /* Yields a package under its own target name, so a reference to it delivers one
@@ -911,6 +911,8 @@ class TestNamespaceRepo extends TestTargets {
   }
 }
 registerRepositoryProvider("test_ns_repo", context => Computable.resolve(new TestNamespaceRepo(context.operation)));
+/* A repository whose provider fails. */
+registerRepositoryProvider("test_broken_repo", () => Computable.reject(new FabrError("the repository is broken")));
 
 /* Every member any destination has been asked to package, in call order — the
  * probe behind the "packages only what is named" test. */
@@ -4362,8 +4364,8 @@ describe("unresolved-name diagnostics", () => {
     /* Files, a selection of a target's files among them, are refused before anything is built. */
     expect(await built("mytarget:*")).to.equal("'mytarget:*' selects files of 'mytarget'");
     expect(await built("MIXED")).to.equal("'MIXED' selects files of 'mytarget'");
-    /* A flag is left out, and a name naming nothing else is refused. */
-    expect(await built("myflag")).to.equal("'myflag' names only flags, which are not built");
+    /* A flag is a target, built as its flag, which holds no files. */
+    expect(await built("myflag")).to.deep.equal([]);
     expect(await built("tools/zz*")).to.equal("'tools/zz*' matched nothing");
     expect(await built("zz*")).to.equal("'zz*' matched nothing");
   });
@@ -4823,6 +4825,37 @@ describe("a namespace's fallback property", () => {
     const children = await (ns as NamespaceRef).children();
     expect(children.get("repo")?.namesNamespace()).to.equal(true);
     expect(children.get("tool")?.namesNamespace()).to.equal(false);
+  });
+
+  it("passes on no flag among a target's dependencies", async () => {
+    const { model } = load(
+      "targetdef test_flag { }\ntest_flag fast { }\ntest_package base { }\ntest_carrier lib { deps = base fast; }\n"
+    );
+    const resolved = await model
+      .getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution)
+      .resolve(writtenOnCommandLine("lib"));
+    const [{ source: lib }] = resolved.entries.get("")!;
+    expect((lib as ResolvedNode).dependencies.map(dep => dep.reference.localName)).to.deep.equal(["base"]);
+  });
+
+  it("has a flag declared in it among its children, as any target", async () => {
+    const { model } = load("targetdef test_flag { }\ntest_package @ns/tool { }\ntest_flag @ns/fast { }\n");
+    const [ns] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@ns"));
+    expect([...(await (ns as NamespaceRef).children()).keys()]).to.deep.equal(["tool", "fast"]);
+  });
+
+  it("keeps a repository declared in it that fails to resolve as a child, failing where it is materialized", async () => {
+    const { model } = load("targetdef test_broken_repo { }\ntest_package @ns/tool { }\ntest_broken_repo @ns/repo { }\n");
+    const config = model.getConfig(Constraints.of({}), execution);
+    const [ns] = await config.materialize(writtenOnCommandLine("@ns"));
+    const children = await (ns as NamespaceRef).children();
+    expect([...children.keys()]).to.deep.equal(["tool", "repo"]);
+    const err = await Promise.resolve(config.materialize(writtenOnCommandLine("@ns/repo"))).then(
+      () => undefined,
+      (e: Error) => e
+    );
+    expect(err).to.be.instanceOf(DependencyFailedError);
+    expect((err as DependencyFailedError).cause?.message).to.equal("the repository is broken");
   });
 
   it("takes, under the files operation, a namespace it holds as that namespace's children, named under it", async () => {
@@ -5979,16 +6012,22 @@ describe("a reference to a target", () => {
   });
 
   it("does not count a reference that is looked up and never depended on", async () => {
-    /* `a`'s build looks `b` up, which resolves it and builds nothing; `b`
-     * requires `a`. Nothing depends on itself: `a` is resolved before either
-     * is built, and `b` is never built. */
+    /* `a`'s build looks `b` up, which neither resolves nor builds it; `b`
+     * requires `a`. Nothing depends on itself. */
     const built = await configOf("reader a { extra = b; }\nlib b { deps = a; }").materialize(writtenOnCommandLine("a"));
     expect(built).to.have.length(1);
   });
 
-  it("resolves what a target requires where it is referenced, building none of it", async () => {
-    const failure = await configOf("lib base { deps = nowhere; }\nreader a { extra = base; }")
-      .materialize(writtenOnCommandLine("a"))
+  it("resolves nothing a target only looks up", async () => {
+    /* `a` looks `base` up and does not depend on it, so `base`'s failure to
+     * resolve is not `a`'s. */
+    const built = await configOf("lib base { deps = nowhere; }\nreader a { extra = base; }").materialize(writtenOnCommandLine("a"));
+    expect(built).to.have.length(1);
+  });
+
+  it("resolves what a target requires where it is depended on, building none of it", async () => {
+    const failure = await configOf("lib base { deps = nowhere; }\nuser u { deps = base; }")
+      .resolve(writtenOnCommandLine("u"))
       .then(
         () => undefined,
         err => err
@@ -6077,7 +6116,7 @@ describe("declared rules and repositories", () => {
 
   it("fails a target whose rule's implementation is not one, naming what is wrong with it", async () => {
     const reasons = await Promise.all(
-      [{}, { evaluate: () => undefined, describe: "x" }, { evaluate: () => undefined, value: 1 }].map(implementation =>
+      [{}, { evaluate: () => undefined, describe: "x" }].map(implementation =>
         built(
           declaredModel("targetdef dt { }\nrule dt t = @p/q:rules/R;\ndt a { }\n", new Map([["@p/q:rules/R", implementation]]), []),
           "a"
@@ -6090,7 +6129,6 @@ describe("declared rules and repositories", () => {
     expect(reasons).to.deep.equal([
       "'@p/q:rules/R' is not a rule implementation (no evaluate)",
       "'@p/q:rules/R' is not a rule implementation (its describe is not a function)",
-      "'@p/q:rules/R' is not a rule implementation (its value is not true)",
     ]);
   });
 

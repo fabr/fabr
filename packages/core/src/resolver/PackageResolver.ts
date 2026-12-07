@@ -22,6 +22,7 @@ import {
   FabrError,
   MetadataFetchError,
   MultiError,
+  NoEntryError,
   RequirementResolutionError,
   ResolutionWalkError,
   toError,
@@ -1508,33 +1509,6 @@ export function resolveAlone<V, C>(reader: RepositoryReader<V, C>, reference: Re
 }
 
 /**
- * Make the node of the version `resolution` bound the root `reference` to,
- * read alone, as {@link resolveAlone} does at the lower bound: for a holder
- * of a resolution (a catalog). Throws where `reference` is no root of the
- * resolution or is bound to a build.
- */
-export function resolvePinnedAlone<V, C>(
-  reader: RepositoryReader<V, C>,
-  reference: ResolvableRef,
-  resolution: Resolution
-): ResolvedNode {
-  const { format } = reader;
-  const { rootIndex, graph } = resolution as Resolution<V, C>;
-  const req = requirementOf(format, reference);
-  const index = rootIndex.get(requirementKey(req));
-  const bound = index === undefined ? undefined : graph.rootBinding(index);
-  if (!bound) {
-    throw new FabrError(`Resolution does not contain ${requirementKey(req)}`);
-  }
-  const version = bound.version;
-  if (isBuildVersion(version)) {
-    throw new FabrError(`${requirementKey(req)} is a package built in this project, which its repository does not hold`);
-  }
-  const origin = resolutionOrigin(allowingBuilds(format), format, req, graph.selections);
-  return aloneNode(reader, bound.publishedName ?? bound.name, bound.name, req.variant, version as V, origin);
-}
-
-/**
  * Make the plain node of `published` at `version`, required as `name`, read
  * alone: its selection the exact reference to that version, its content the
  * package's own files (of `variant` of it, where given), fetched once when
@@ -1595,8 +1569,8 @@ export function fetchVariantOf<V, C>(reader: RepositoryReader<V, C>, name: strin
 /**
  * Resolve `selection`, a version `reader` chose, read alone under the
  * reader's operation: as its `resolve` answers; with none, the selection
- * itself, but a refusal under `doc` or `sources`, which ask for what the
- * version publishes beside its files.
+ * itself, but under `doc` or `sources`, which ask for what the version
+ * publishes beside its files, a refusal ({@link publishesNothingFor}).
  */
 export function resolveSelection<V, C>(reader: RepositoryReader<V, C>, selection: ResolvedNode): Computable<ResolvedNode> {
   if (reader.resolve !== undefined) {
@@ -1607,9 +1581,15 @@ export function resolveSelection<V, C>(reader: RepositoryReader<V, C>, selection
     : Computable.resolve(selection);
 }
 
-/** Make the error refusing `name` under `operation`, for a reader that publishes nothing beside its packages. */
-export function publishesNothingFor<V, C>(reader: RepositoryReader<V, C>, name: string, operation: string): FabrError {
-  return new FabrError(`${reader.name ?? "its repository"} publishes nothing for '${operation}' beside ${name}`);
+/** Make the error refusing `name` (a package, or `the variant <name>`) under `operation`, for a reader that publishes nothing for it: no entry in this configuration, with `help` where given. */
+export function publishesNothingFor<V, C>(
+  reader: RepositoryReader<V, C>,
+  name: string,
+  operation: string,
+  help?: string
+): NoEntryError {
+  const reason = new FabrError(`${reader.name ?? "its repository"} publishes nothing for '${operation}' beside ${name}`);
+  return new NoEntryError(help === undefined ? reason : reason.withHelp(help));
 }
 
 /**

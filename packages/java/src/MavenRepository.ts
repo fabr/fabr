@@ -49,6 +49,7 @@ import {
   Namespace,
   onlyTo,
   packageCoordinateOf,
+  publishesNothingFor,
   PackageFileSet,
   Property,
   PublishableFileSet,
@@ -649,9 +650,10 @@ export class MavenRepository extends DefaultRepository<MavenVersion, MavenConstr
     const version = selection.version!;
     if (exact?.variant !== undefined) {
       return Computable.reject(
-        new FabrError(
-          `${this.context.name} publishes nothing for '${operation}' beside the variant ${selection.packageName}`
-        ).withHelp(
+        publishesNothingFor(
+          this,
+          `the variant ${selection.packageName}`,
+          operation,
           `name the variant of ${name} that holds what you want instead: a variant's '${operation}' is published, where it is, as a variant of its own`
         )
       );

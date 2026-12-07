@@ -24,7 +24,7 @@
  */
 
 import { INameValue, IPropertyDecl, ITargetDecl } from "./AST";
-import { FabrError, Label } from "../core/Errors";
+import { FabrError, Label, NoEntryError } from "../core/Errors";
 import { describeProvenance, IProvenanceStep } from "../core/Provenance";
 import { Name } from "../core/Name";
 import { ISourceSpan } from "../support/Log";
@@ -159,13 +159,13 @@ export class NameResolutionError extends FabrError {
  * keys of its guards were judged for this target; empty for a type with no
  * rule of its own.
  */
-export class NoRuleFoundError extends FabrError {
+export class NoRuleFoundError extends NoEntryError {
   constructor(
     public readonly target: ITargetDecl,
     public readonly constraints: Constraints,
     public readonly candidates: ReadonlyArray<readonly IJudgedKey[]> = []
   ) {
-    super(`No rule matches target '${target.name.toDisplayString()}' of type '${target.type}'`);
+    super(new FabrError(`No rule matches target '${target.name.toDisplayString()}' of type '${target.type}'`));
   }
 }
 

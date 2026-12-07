@@ -802,7 +802,7 @@ export function compileSrcsOf(sources: IJsSources, directDeps: FileSet[]): FileS
 
 /**
  * Select the deps js_compile takes as `deps`: the packages, its dependency
- * table, and the source-mode flags, which it reads back with `getFlags`. Every
+ * table, and the source-mode flags, which it reads among its `deps`. Every
  * other dep is source ({@link sourceDepsOf}) and joins `srcs` instead, so a
  * `.ts` source dep's output is in the compiled tree (which a js_package
  * subtracts, {@link depDerivedOutputs}).

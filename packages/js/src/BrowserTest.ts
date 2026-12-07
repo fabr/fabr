@@ -227,20 +227,19 @@ function targetBrowser(context: TargetContext): Computable<IBrowser> {
     if (sources.length > 1) {
       throw new FabrError("a browser test runs in one browser: declare a browser_test for each");
     }
-    const [source] = sources;
-    if (source instanceof Flag) {
-      if (!source.name.startsWith(PLAYWRIGHT_FLAG)) {
-        throw new FabrError(`'${source.name}' is not a browser: name a '${PLAYWRIGHT_FLAG}<name>' build or a browser fabr fetches`);
+    return context.materializeSources(sources).then(([source]): IBrowser => {
+      if (source instanceof Flag) {
+        if (!source.name.startsWith(PLAYWRIGHT_FLAG)) {
+          throw new FabrError(`'${source.name}' is not a browser: name a '${PLAYWRIGHT_FLAG}<name>' build or a browser fabr fetches`);
+        }
+        return { build: source.name.substring(PLAYWRIGHT_FLAG.length) };
       }
-      return { build: source.name.substring(PLAYWRIGHT_FLAG.length) };
-    }
-    return context.materializeSources(sources).then(([fetched]) => {
-      if (!(fetched instanceof RunnableFileSet)) {
+      if (!(source instanceof RunnableFileSet)) {
         throw new FabrError(
           "a browser test's browser is a browser fabr fetches, such as '@browser:chrome:156', or a Playwright build"
         );
       }
-      return { fetched };
+      return { fetched: source };
     });
   });
 }

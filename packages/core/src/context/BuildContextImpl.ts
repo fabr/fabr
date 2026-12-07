@@ -61,7 +61,6 @@ import {
 } from "../rules/Types";
 import { compatibilityReader } from "../resolver/Compatibility";
 import {
-  BUILD_OPERATION,
   isFilesOperation,
   COMPATIBILITY_OPERATION,
   Constraints,
@@ -1238,17 +1237,24 @@ export class BuildContextImpl implements InternalBuildContext {
 
   /**
    * Look up the child `name` of a declared namespace, declared as `item`, as
-   * looking up the name answers in this configuration. A target whose type has
-   * no rule for this configuration's operation, and one whose rule is a value
-   * (a flag), is no child: resolves to undefined. A target that fails to
-   * resolve for another reason is still a child, the reference to it failing
-   * where it is materialized, as the name would.
+   * looking up the name answers in this configuration (a repository declared
+   * in it, its namespace). A target whose type has no rule for this
+   * configuration's operation is no child: resolves to
+   * undefined. A target that fails to resolve for another reason is still a
+   * child, the reference to it failing where it is materialized, as the name
+   * would.
    */
   private lookUpChild(
     name: string,
     item: ITargetDecl | DeclaredNamespace,
     stack?: IDependencyStack
   ): Computable<Reference | undefined> {
+    if (!(item instanceof DeclaredNamespace) && this.model.getRepositoryImplementation(item.type) === undefined) {
+      return this.hasRuleFor(name, stack).then(
+        has => (has ? new TargetRef(this, name) : undefined),
+        () => new TargetRef(this, name)
+      );
+    }
     const found =
       item instanceof DeclaredNamespace
         ? (this.getPrefixTargetIfExists(Name.fromLiteral(name), stack)?.target ?? Computable.resolve<SourceRef[]>([]))
@@ -1262,7 +1268,7 @@ export class BuildContextImpl implements InternalBuildContext {
         if (item instanceof DeclaredNamespace) {
           throw err;
         }
-        return err instanceof NoRuleFoundError && err.target === item ? undefined : new TargetRef(this, name);
+        return new TargetRef(this, name);
       }
     );
   }
@@ -2406,18 +2412,15 @@ export class BuildContextImpl implements InternalBuildContext {
     return new TargetRef(this, name);
   }
 
-  public hasRuleFor(name: string, operation: string, stack?: IDependencyStack): Computable<boolean> {
+  public hasRuleFor(name: string, stack?: IDependencyStack): Computable<boolean> {
     const decl = this.lookupDecl(name);
     if (decl?.kind !== DeclKind.Target) {
       return Computable.resolve(false);
     }
-    const configuration = this.getContextWithOverrides(Constraints.of({ [BUILD_OPERATION]: operation }));
-    const context = configuration.targetContextFor(decl, stack);
-    return configuration
-      .selectRule(decl.type, context)
-      .then(({ rule }) =>
-        rule !== undefined ? true : configuration.extendedRule(decl.type, context).then(extended => extended !== undefined)
-      );
+    const context = this.targetContextFor(decl, stack);
+    return this.selectRule(decl.type, context).then(({ rule }) =>
+      rule !== undefined ? true : this.extendedRule(decl.type, context).then(extended => extended !== undefined)
+    );
   }
 
   /** Make the context the declared target `target` is evaluated in, with the
@@ -2436,9 +2439,8 @@ export class BuildContextImpl implements InternalBuildContext {
    * - a repository declaration to a {@link NamespaceRef} over what its type's
    *   provider makes, once its requirements are resolved and kept in
    *   `resolvedTargets`; a failure is a `DependencyFailedError` for it;
-   * - a target whose rule is a value (a flag) to the value;
-   * - any other to a {@link TargetRef}, the target resolved by its rule
-   *   ({@link resolveByRule}).
+   * - any other to a {@link TargetRef}, its rule selected and the target
+   *   resolved by it when the reference is resolved.
    */
   private resolveTargetDecl(target: ITargetDecl, stack?: IDependencyStack): Computable<SourceRef[]> {
     /* A repository has no rule and no build action of its own; the target
@@ -2466,12 +2468,25 @@ export class BuildContextImpl implements InternalBuildContext {
         throw new DependencyFailedError(target, err);
       });
     }
-    return this.declaredRule(target, stack).then(({ context, rule }): Computable<SourceRef[]> => {
-      if (rule.value) {
-        return this.evaluateTarget(context, rule);
-      }
-      return this.resolveByRule(context, rule);
-    });
+    return this.resolveDeclaredTarget(target, stack);
+  }
+
+  /**
+   * Answer the declared target `target` with a reference to it, filing its
+   * node, which selects its rule and resolves it when first demanded.
+   */
+  protected resolveDeclaredTarget(target: ITargetDecl, stack?: IDependencyStack): Computable<SourceRef[]> {
+    const name = declName(target);
+    if (!this.resolvedTargets.has(name)) {
+      this.resolvedTargets.set(
+        name,
+        Computable.detached(() =>
+          this.declaredRule(target, stack).then(({ context, rule }) => this.resolvedTargetByRule(context, rule))
+        ).labelled(new NameLabel(name))
+      );
+    }
+    /* A reference to the target with nothing written on it. */
+    return Computable.resolve([new TargetRef(this, name)]);
   }
 
   /** Resolve the target `context` evaluates with `rule`, and @return the reference to it. */
@@ -2486,7 +2501,6 @@ export class BuildContextImpl implements InternalBuildContext {
   ): Computable<SourceRef[]> {
     const name = context.declaredName;
     this.resolvedTargets.set(name, resolved);
-    /* A reference to the target with nothing written on it. */
     return resolved.then((): SourceRef[] => [new TargetRef(this, name)]);
   }
 
@@ -2592,7 +2606,7 @@ export class BuildContextImpl implements InternalBuildContext {
    * Get the build action the rule of the declared target `name` yields, not
    * performed: the one its `action` gives where the rule has one
    * ({@link RuleDefinition.action}), else the one it evaluates to; undefined
-   * where the rule is a value or yields content. The target's requirements
+   * where the rule yields content. The target's requirements
    * are read from its resolution where it has been resolved, and are resolved
    * here otherwise. A name that is no target throws.
    */
@@ -2602,10 +2616,6 @@ export class BuildContextImpl implements InternalBuildContext {
       throw new FabrError(`'${name}' is not a target that runs a command`);
     }
     return this.declaredRule(def, stack).then(({ context, rule }): Computable<BuildAction | undefined> | undefined => {
-      /* A value is content: nothing of it is built. */
-      if (rule.value) {
-        return undefined;
-      }
       if (rule.action !== undefined) {
         return rule.action(context).catch(err => {
           throw context.failure(err);
@@ -2631,7 +2641,7 @@ export class BuildContextImpl implements InternalBuildContext {
 
   /**
    * Describe the declared target `name` with its rule ({@link describeWith}):
-   * undefined where the rule is a value or describes nothing. A name that is
+   * undefined where the rule describes nothing. A name that is
    * no target throws.
    */
   private describeTarget(name: string, stack?: IDependencyStack): Computable<FileSet | undefined> {
@@ -2640,7 +2650,7 @@ export class BuildContextImpl implements InternalBuildContext {
       throw new FabrError(`'${name}' is not a target`);
     }
     return this.declaredRule(def, stack).then(({ context, rule }): Computable<FileSet | undefined> | undefined => {
-      if (rule.value || rule.describe === undefined) {
+      if (rule.describe === undefined) {
         return undefined;
       }
       /* A target already resolved has its requirements read from there. */
@@ -2759,9 +2769,11 @@ export class BuildContextImpl implements InternalBuildContext {
     return configuration.ruleFor(type, context, () => this.noRuleError(context)).then(chosen => ({ configuration, ...chosen }));
   }
 
-  /** Make the error for the target `context` (a sub-target, or a target resolved as another is), for which no rule applies. */
+  /** Make the error for the target `context` (a sub-target, or a target resolved as another is), for which no rule applies: no answer in this configuration. */
   private noRuleError(context: TargetContext): Error {
-    return new FabrError(`No rule matches target '${context.name}' of type '${context.type}' under '${context.operation}'`);
+    return new NoEntryError(
+      new FabrError(`No rule matches target '${context.name}' of type '${context.type}' under '${context.operation}'`)
+    );
   }
 
   /** @return true if `name` is a name within a repository declared where this configuration looks names up, otherwise false. */
@@ -3290,17 +3302,14 @@ class RuleScope {
           )
         ),
       ];
-      /* What each target requires, read once; undefined for a value rule's. */
-      const read = new Map<ITargetDecl, Computable<Requires | undefined>>();
-      const requirementsOf = (target: ITargetDecl): Computable<Requires | undefined> => {
+      /* What each target requires, read once. */
+      const read = new Map<ITargetDecl, Computable<Requires>>();
+      const requirementsOf = (target: ITargetDecl): Computable<Requires> => {
         const held = read.get(target);
         if (held !== undefined) {
           return held;
         }
-        const requires = at.declaredRule(target, stack).then(({ context, rule }): Computable<Requires | undefined> => {
-          if (rule.value) {
-            return Computable.resolve(undefined);
-          }
+        const requires = at.declaredRule(target, stack).then(({ context, rule }): Computable<Requires> => {
           return statedRequirements(context, rule).then(stated => {
             const entries = specEntries(stated);
             return Computable.forAll(
@@ -3320,15 +3329,15 @@ class RuleScope {
       /* `reached` with the targets reached from `frontier` added, each with what it requires. */
       const reach = (
         frontier: ReadonlyArray<ITargetDecl>,
-        reached: ReadonlyMap<ITargetDecl, Requires | undefined>
-      ): Computable<ReadonlyMap<ITargetDecl, Requires | undefined>> =>
+        reached: ReadonlyMap<ITargetDecl, Requires>
+      ): Computable<ReadonlyMap<ITargetDecl, Requires>> =>
         frontier.length === 0
           ? Computable.resolve(reached)
-          : Computable.forAll(frontier.map(requirementsOf), (...found: Array<Requires | undefined>) => found).then(found => {
+          : Computable.forAll(frontier.map(requirementsOf), (...found: Array<Requires>) => found).then(found => {
               const next = new Map(reached);
               frontier.forEach((target, index) => next.set(target, found[index]));
               const further = found
-                .flatMap(each => named((each?.entries ?? []).flatMap(([, value]) => sourcesOf(value))))
+                .flatMap(each => named(each.entries.flatMap(([, value]) => sourcesOf(value))))
                 .filter(target => !next.has(target));
               return reach([...new Set(further)], next);
             });
@@ -3618,6 +3627,14 @@ class ScopedBuildContext extends ScopedConfiguration {
       this.blockTargetNodes.get(name) ??
       Computable.reject(new FabrError(`internal: '${name}' is referred to before its node is made`)),
   };
+
+  /** A target the block declares is resolved by its rule where it is looked up ({@link resolveByRule}). */
+  protected resolveDeclaredTarget(target: ITargetDecl, stack?: IDependencyStack): Computable<SourceRef[]> {
+    if (!this.scope.rule.declares(target)) {
+      return super.resolveDeclaredTarget(target, stack);
+    }
+    return this.declaredRule(target, stack).then(({ context, rule }) => this.resolveByRule(context, rule));
+  }
 
   protected resolveByRule(context: DeclaredTargetContext | SyntheticTargetContext, rule: RuleDefinition): Computable<SourceRef[]> {
     if (!(context instanceof ScopedTargetContext) || !this.scope.rule.declares(context.target)) {

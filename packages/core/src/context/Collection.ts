@@ -24,7 +24,7 @@ import { FileSet } from "../core/FileSet";
 import { FileSetRef } from "../core/FileSetRef";
 import { Materialized, SourceRef } from "../core/Namespace";
 import { ResolvableRef } from "../core/ResolvableRef";
-import { checked, materializeLists, ResolvedLists, resolveListsFor } from "./CollectionPoint";
+import { checked, materializeLists, MissingEntry, ResolvedLists, resolveListsFor } from "./CollectionPoint";
 import { Conflicts } from "../resolver/StrictCollection";
 import type { ResolvedCollection } from "../resolver/Types";
 import { Builds, PackageFileSet, Dependency, NodeRequirements, ResolvedNode, UsedFor } from "../core/PackageFileSet";
@@ -148,6 +148,12 @@ export interface ResolutionSpec<B extends Requirements = Requirements, R extends
   /** True where versions that conflict among the requirements do not refuse
    * the target, as for a program's sealed install. */
   readonly permissive?: boolean;
+  /** True where a requirement's own entry with no answer in the configuration
+   * (a target with no rule for its operation, a reference its repository has
+   * no entry for, a `NoEntryError`) is left out rather than failing the
+   * collection, its failure kept in {@link ResolvedRequirements.missing}.
+   * What an entry requires in turn is never left out. */
+  readonly skipMissing?: boolean;
   /** What the target builds, where the rule knows. */
   readonly result?: Builds;
   /** The advisories the target's build fixes in the package it is made from,
@@ -206,6 +212,9 @@ export class ResolvedRequirements implements NodeRequirements {
   /** The versions that conflict in the collections the requirements were
    * resolved in. */
   public readonly conflicts: Conflicts;
+  /** The entries left out as having no answer in the configuration
+   * ({@link ResolutionSpec.skipMissing}), each with its failure. */
+  public readonly missing: ReadonlyArray<MissingEntry>;
 
   constructor(
     private readonly requirements: ReadonlyMap<string, ResolvedRequirement>,
@@ -220,6 +229,8 @@ export class ResolvedRequirements implements NodeRequirements {
   ) {
     this.entries = new Map([...requirements].map(([name, requirement]) => [name, requirement.entries]));
     this.conflicts = Conflicts.union(parts.map(part => part.conflicts));
+    /* Each part that left an entry out keeps it: one per reference. */
+    this.missing = [...new Map(parts.flatMap(part => part.missing).map(entry => [entry.reference, entry])).values()];
   }
 
   /** Make the requirements of one unnamed list: what a name denotes, resolved
@@ -231,7 +242,7 @@ export class ResolvedRequirements implements NodeRequirements {
   ): ResolvedRequirements {
     return new ResolvedRequirements(
       new Map([["", { entries, reading: "packages", part: 0 }]]),
-      [{ conflicts, conflictsAmong: () => Computable.resolve(conflicts), collection }],
+      [{ conflicts, conflictsAmong: () => Computable.resolve(conflicts), collection, missing: [] }],
       false
     );
   }
@@ -299,6 +310,7 @@ export class ResolvedRequirements implements NodeRequirements {
             conflicts: conflicts[index],
             conflictsAmong: part.conflictsAmong,
             collection: part.collection,
+            missing: part.missing,
           })),
           permissive === true,
           result,
@@ -432,7 +444,8 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
             at.map(index => lists[index]),
             at.map(index => readings[index] !== "contained"),
             at.map(index => requirementName(names[index]) === EXTENDS_KEY),
-            at.map(index => (readings[index] === "files" || readings[index] === "sync" ? "files" : undefined))
+            at.map(index => (readings[index] === "files" || readings[index] === "sync" ? "files" : undefined)),
+            spec.skipMissing === true
           ).then(resolved => group.map(({ at: each }, position) => ({ at: each, resolved: resolved[position] })));
         }),
         (...grouped: Array<Array<{ at: number[]; resolved: ResolvedLists }>>) => grouped.flat()
@@ -458,6 +471,7 @@ export function resolveRequirements(target: TargetContext, spec: ResolutionSpec)
             conflicts: resolved.conflicts,
             conflictsAmong: resolved.conflictsAmong,
             collection: resolved.collection,
+            missing: resolved.missing,
           })),
           spec.permissive === true,
           spec.result,
