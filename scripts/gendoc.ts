@@ -327,7 +327,13 @@ function renderEntries(entries: Entries, level: number): string[] {
     );
   }
   if (entries.flags.length > 0) {
-    out.push(`${section} Flags`, "", "List a flag in a target's `deps` to switch its behaviour for that target.", "");
+    out.push(
+      `${section} Flags`,
+      "",
+      "List a flag in a target's `deps` to switch its behaviour for that target. Declare your own to give a set of",
+      "flags one name: `flag legacy_ts { provides = ts/no_strict_null_checks ts/allow_implicit_any; }`.",
+      ""
+    );
     out.push(
       ...table(
         ["Flag", "Description"],

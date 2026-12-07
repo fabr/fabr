@@ -22,9 +22,10 @@ import { IProvenanceStep } from "./Provenance";
 
 /**
  * A named marker among a target's `deps` that selects a build-mode option
- * (`ts/no_strict`) and contributes no files. It is an empty FileSet, the
- * build of a `flag` target: a rule finds it among the sources it materialized,
- * and it adds nothing wherever a FileSet's files are used.
+ * (`ts/no_strict`) and contributes no files. It is an empty FileSet, what a
+ * `flag` declaration's name looks up to: a rule finds it among a property's
+ * sources (`TargetContext.getFlags`), and it adds nothing wherever a
+ * FileSet's files are used.
  * `provides` is the flags it implies, each with its own `provides`.
  */
 export class Flag extends FileSet {

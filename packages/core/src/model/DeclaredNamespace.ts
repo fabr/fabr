@@ -19,6 +19,7 @@
 
 import { DeclKind, INamedDecl, IPropertyDecl, IPropertySchema, ITargetDecl, ITargetDefDecl } from "./AST";
 import { NAME_COMPONENT_SEPARATOR, Name } from "../core/Name";
+import { declaresTarget, isFlagDecl } from "./FlagDecl";
 import type { IPrefixMatch } from "../core/Namespace";
 
 /**
@@ -111,7 +112,7 @@ export class DeclaredNamespace {
   /** @return the targets declared here and the namespaces under this one, each by its name here, in declaration order. */
   public getChildren(): Array<[string, ITargetDecl | DeclaredNamespace]> {
     return this.entries().flatMap(([key, item]): Array<[string, ITargetDecl | DeclaredNamespace]> =>
-      item instanceof DeclaredNamespace || item.kind === DeclKind.Target ? [[key, item as ITargetDecl | DeclaredNamespace]] : []
+      item instanceof DeclaredNamespace || declaresTarget(item) ? [[key, item as ITargetDecl | DeclaredNamespace]] : []
     );
   }
 
@@ -187,13 +188,25 @@ export class DeclaredNamespace {
 
   /** @return every target declared in this namespace and, recursively, its
    *  sub-namespaces, each with its qualified name (`ns/target`) under
-   *  `prefix`. Repository declarations are included. */
+   *  `prefix`. Repository declarations are included; flags are not. */
   public getTargets(prefix = ""): { name: string; decl: ITargetDecl }[] {
+    return this.declarationsWritten(prefix).filter(({ decl }) => !isFlagDecl(decl));
+  }
+
+  /** @return every flag declared in this namespace and, recursively, its
+   *  sub-namespaces, each with its qualified name under `prefix`. */
+  public getFlags(prefix = ""): { name: string; decl: ITargetDecl }[] {
+    return this.declarationsWritten(prefix).filter(({ decl }) => isFlagDecl(decl));
+  }
+
+  /** @return every declaration written as a target's here and, recursively,
+   *  in sub-namespaces (targets and flags), each with its qualified name. */
+  private declarationsWritten(prefix: string): { name: string; decl: ITargetDecl }[] {
     const result: { name: string; decl: ITargetDecl }[] = [];
     for (const [key, item] of this.entries()) {
       const qualified = prefix === "" ? key : prefix + NAME_COMPONENT_SEPARATOR + key;
       if (item instanceof DeclaredNamespace) {
-        result.push(...item.getTargets(qualified));
+        result.push(...item.declarationsWritten(qualified));
       } else if (item.kind === DeclKind.Target) {
         result.push({ name: qualified, decl: item });
       }

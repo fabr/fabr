@@ -50,13 +50,17 @@ export interface BuildModel {
   getRepositoryImplementation(type: string): Computable<RepositoryImplementation> | undefined;
 
   /** @return every declared targetdef, in declaration order (`fabr
-   *  list-targetdefs`). */
+   *  list-targetdefs`): the schema of a flag declaration, no target type, is
+   *  left out. */
   getTargetDefs(): ITargetDefDecl[];
 
   /** @return every buildable target declared in the project, with its
    *  fully-qualified name (`fabr list-targets`): repository declarations
-   *  (`npm_repository @npm`, `catalog @dep`) are left out. */
+   *  (`npm_repository @npm`, `catalog @dep`) and flags are left out. */
   getTargets(): { name: string; decl: ITargetDecl }[];
+
+  /** @return every declared flag, with its fully-qualified name (`fabr list-properties`). */
+  getFlags(): { name: string; decl: ITargetDecl }[];
 
   /** @return every declared target, repository declarations included, in
    *  declaration order (`fabr list-all`). */

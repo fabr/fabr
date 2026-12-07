@@ -28,10 +28,11 @@ describe("e2e: list-targets", () => {
    * there is no `namespace` keyword; the namespace tree is formed from names. */
   const project = {
     "PROJECT.fabr": [
-      "flag hello { provides = wibble; }",
-      "flag world { provides = wobble; }",
-      "flag tools/inner { provides = deep; }",
+      "zip hello { srcs = wibble; }",
+      "zip world { srcs = wobble; }",
+      "zip tools/inner { srcs = deep; }",
       "script tools/run { entry = ./run.sh; }",
+      "flag fast { }",
       "",
     ].join("\n"),
   };
@@ -39,10 +40,12 @@ describe("e2e: list-targets", () => {
   it("lists declared targets with their types and operations, sub-namespaces qualified", () => {
     const result = runFabr(project, ["list-targets"]);
     expect(result.status).to.equal(0);
-    expect(result.stdout).to.match(/^hello\s+flag\s+\[\*\]$/m);
-    expect(result.stdout).to.match(/^world\s+flag\s+\[\*\]$/m);
+    expect(result.stdout).to.match(/^hello\s+zip\s+\[build\]$/m);
+    expect(result.stdout).to.match(/^world\s+zip\s+\[build\]$/m);
     /* A target in a sub-namespace carries its namespace path. */
-    expect(result.stdout).to.match(/^tools\/inner\s+flag\s+\[\*\]$/m);
+    expect(result.stdout).to.match(/^tools\/inner\s+zip\s+\[build\]$/m);
+    /* A flag is no target. */
+    expect(result.stdout).not.to.match(/^fast/m);
     expect(result.stdout).to.match(/^tools\/run\s+script\s+\[run\]$/m);
     /* Nothing was built. */
     expect(result.stderr).not.to.match(/Building/);
@@ -53,11 +56,11 @@ describe("e2e: list-targets", () => {
      * instance, which shares the target-decl shape but is not a build target, so
      * it must not appear in the target listing. */
     const withPlugin = {
-      "PROJECT.fabr": "plugin @fabr-build/js;\nflag only { provides = x; }\n",
+      "PROJECT.fabr": "plugin @fabr-build/js;\nzip only { srcs = x; }\n",
     };
     const result = runFabr(withPlugin, ["list-targets"]);
     expect(result.status).to.equal(0);
-    expect(result.stdout).to.match(/^only\s+flag\s+\[\*\]$/m);
+    expect(result.stdout).to.match(/^only\s+zip\s+\[build\]$/m);
     expect(result.stdout).not.to.match(/@npm/);
   });
 
@@ -65,8 +68,8 @@ describe("e2e: list-targets", () => {
     const result = runFabr(project, ["list-targets", "-l", "tools/inner"]);
     expect(result.status).to.equal(0);
     /* The filter narrows to the one named target, with its file:line:column
-     * (the name `tools/inner` begins at column 6, after `flag `). */
-    expect(result.stdout).to.match(/^tools\/inner\s+flag\s+\[\*\]\s+PROJECT\.fabr:3:6$/m);
+     * (the name `tools/inner` begins at column 5, after `zip `). */
+    expect(result.stdout).to.match(/^tools\/inner\s+zip\s+\[build\]\s+PROJECT\.fabr:3:5$/m);
     expect(result.stdout).not.to.match(/^hello/m);
   });
 
@@ -77,7 +80,7 @@ describe("e2e: list-targets", () => {
     const names = parsed.targets.map((t: { name: string }) => t.name);
     expect(names).to.include.members(["hello", "world", "tools/inner"]);
     const hello = parsed.targets.find((t: { name: string }) => t.name === "hello");
-    expect(hello.type).to.equal("flag");
+    expect(hello.type).to.equal("zip");
     expect(hello.location).to.match(/PROJECT\.fabr:\d+:\d+/);
     const run = parsed.targets.find((t: { name: string }) => t.name === "tools/run");
     expect(run.operations).to.deep.equal(["run"]);
@@ -107,8 +110,7 @@ describe("e2e: list-targets", () => {
     const result = runFabr(project, ["list-targets", "--operation", "run"]);
     expect(result.status).to.equal(0);
     expect(result.stdout).to.match(/^tools\/run\s+script\s+\[run\]$/m);
-    /* A flag's rule names no operation: it is no target of any one. */
-    expect(result.stdout).not.to.match(/flag/);
+    expect(result.stdout).not.to.match(/zip/);
     const none = runFabr(project, ["list-targets", "--operation=test"]);
     expect(none.status).to.equal(0);
     expect(none.stdout).to.equal("");
@@ -120,17 +122,17 @@ describe("e2e: list-targets", () => {
    * explicitly-named system target always shows (naming it is explicit
    * interest). */
   const withPlugin = {
-    "PROJECT.fabr": "plugin @fabr-build/js;\nflag only { provides = x; }\n",
+    "PROJECT.fabr": "plugin @fabr-build/js;\nzip only { srcs = x; }\n",
   };
 
   it("hides system-contributed targets by default and shows them under --all", () => {
     const hidden = runFabr(withPlugin, ["list-targets"]);
     expect(hidden.status).to.equal(0);
-    expect(hidden.stdout).to.match(/^only\s+flag\s+\[\*\]$/m);
+    expect(hidden.stdout).to.match(/^only\s+zip\s+\[build\]$/m);
     expect(hidden.stdout).not.to.match(/POSTCSS_DRIVER|ts\/nostrict/);
     const all = runFabr(withPlugin, ["list-targets", "--all"]);
     expect(all.status).to.equal(0);
-    expect(all.stdout).to.match(/^only\s+flag\s+\[\*\]$/m);
+    expect(all.stdout).to.match(/^only\s+zip\s+\[build\]$/m);
     expect(all.stdout).to.match(/^JS_BUNDLER\s+js_script\s+\[run\]$/m);
     expect(all.stdout).to.match(/^POSTCSS_DRIVER\s+js_script\s+\[run\]$/m);
   });
@@ -168,10 +170,10 @@ describe("e2e: list-targets", () => {
   });
 
   it("says a name no file but one sees is private to it", () => {
-    const result = runFabr(
-      { "PROJECT.fabr": "include ./sub/BUILD.fabr;\n", "sub/BUILD.fabr": "private flag hidden { provides = x; }\n" },
-      ["list-targets", "hidden"]
-    );
+    const result = runFabr({ "PROJECT.fabr": "include ./sub/BUILD.fabr;\n", "sub/BUILD.fabr": "private zip hidden { srcs = x; }\n" }, [
+      "list-targets",
+      "hidden",
+    ]);
     expect(result.status).to.equal(1);
     expect(result.stderr).to.match(/No such target: hidden/);
     expect(result.stderr).to.match(/'hidden' is private to \S*BUILD\.fabr/);

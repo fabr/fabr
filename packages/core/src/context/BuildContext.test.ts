@@ -52,7 +52,16 @@ import hostSearchPath from "../rules/HostSearchPath";
 import { makeRewrite, Name } from "../core/Name";
 import { SecureString } from "../core/SecureString";
 import { renderProvenance } from "../core/Provenance";
-import { ConflictError, CycleError, FabrError, helpOf, MultiError, RequirementResolutionError, toError } from "../core/Errors";
+import {
+  ConflictError,
+  CycleError,
+  FabrError,
+  findCause,
+  helpOf,
+  MultiError,
+  RequirementResolutionError,
+  toError,
+} from "../core/Errors";
 import { cycleErrorOf } from "../model/ErrorFormatter";
 import { LogFormatter, LogLevel } from "../support/Log";
 import { BuildAction, IBuildActionDefinition } from "../core/BuildAction";
@@ -207,12 +216,21 @@ testRules.push(
     evaluateResolved: (_context, requirements) => requirements.materializeAll().then(() => EMPTY_FILESET),
   })
 );
-/* As the `flag` rule: a flag of the target's name, which builds files. */
+/* The flags each `test_flagreader` read among its `deps` in its requirements, by target. */
+const flagsRead = new Map<string, string[]>();
+/* Reads the flags among its `deps` in its requirements, which state nothing. */
 testRules.push({
-  type: "test_flag",
+  type: "test_flagreader",
   properties: {},
-  requirements: () => ({ result: "files" }),
-  evaluate: context => Computable.resolve(new Flag(context.name, [])),
+  requirements: context =>
+    context.getFlags("deps").then(flags => {
+      flagsRead.set(
+        context.name,
+        flags.map(flag => flag.name)
+      );
+      return {};
+    }),
+  evaluate: () => Computable.resolve(EMPTY_FILESET),
 });
 /* Yields a package under its own target name, so a reference to it delivers one
  * — the subject of a `-> name` package rename. */
@@ -4347,7 +4365,7 @@ describe("unresolved-name diagnostics", () => {
     const input =
       "targetdef test_file { content = STRING; }\ntest_file mytarget { content = x; }\n" +
       "test_file tools/a { content = x; }\ntest_file tools/sub/b { content = y; }\n" +
-      "ALL = mytarget;\nMIXED = mytarget mytarget:nothing/*.zzz;\nN = tools;\ntargetdef test_flag { }\ntest_flag myflag { }\nFL = mytarget myflag;\n";
+      "ALL = mytarget;\nMIXED = mytarget mytarget:nothing/*.zzz;\nN = tools;\nflag myflag { }\nFL = mytarget myflag;\n";
     const context = modelOf(input).getConfig(Constraints.of({}), execution);
     const built = (name: string): Promise<string[] | string> =>
       Promise.resolve(buildOperation(context, [writtenOnCommandLine(name)])).then(
@@ -4364,8 +4382,8 @@ describe("unresolved-name diagnostics", () => {
     /* Files, a selection of a target's files among them, are refused before anything is built. */
     expect(await built("mytarget:*")).to.equal("'mytarget:*' selects files of 'mytarget'");
     expect(await built("MIXED")).to.equal("'MIXED' selects files of 'mytarget'");
-    /* A flag is a target, built as its flag, which holds no files. */
-    expect(await built("myflag")).to.deep.equal([]);
+    /* A flag is no target: left out of what a name names, and a name naming only a flag is refused. */
+    expect(await built("myflag")).to.equal("'myflag' names a flag, which is no target");
     expect(await built("tools/zz*")).to.equal("'tools/zz*' matched nothing");
     expect(await built("zz*")).to.equal("'zz*' matched nothing");
   });
@@ -4828,9 +4846,7 @@ describe("a namespace's fallback property", () => {
   });
 
   it("passes on no flag among a target's dependencies", async () => {
-    const { model } = load(
-      "targetdef test_flag { }\ntest_flag fast { }\ntest_package base { }\ntest_carrier lib { deps = base fast; }\n"
-    );
+    const { model } = load("flag fast { }\ntest_package base { }\ntest_carrier lib { deps = base fast; }\n");
     const resolved = await model
       .getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution)
       .resolve(writtenOnCommandLine("lib"));
@@ -4838,10 +4854,52 @@ describe("a namespace's fallback property", () => {
     expect((lib as ResolvedNode).dependencies.map(dep => dep.reference.localName)).to.deep.equal(["base"]);
   });
 
-  it("has a flag declared in it among its children, as any target", async () => {
-    const { model } = load("targetdef test_flag { }\ntest_package @ns/tool { }\ntest_flag @ns/fast { }\n");
+  it("has no flag declared in it among its children: a flag is no target", async () => {
+    const { model } = load("test_package @ns/tool { }\nflag @ns/fast { }\n");
     const [ns] = await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@ns"));
-    expect([...(await (ns as NamespaceRef).children()).keys()]).to.deep.equal(["tool", "fast"]);
+    expect([...(await (ns as NamespaceRef).children()).keys()]).to.deep.equal(["tool"]);
+  });
+
+  it("looks a flag's name up as the flag itself, with the flags it provides", async () => {
+    const { model } = load("flag slow { }\nflag fast { provides = slow; }\n");
+    const [flag] = await model.getConfig(Constraints.of({}), execution).lookUp(writtenOnCommandLine("fast"));
+    expect(flag).to.be.instanceOf(Flag);
+    expect((flag as Flag).provides.map(provided => provided.name)).to.deep.equal(["slow"]);
+  });
+
+  it("refuses a flag providing anything but flags", async () => {
+    const { model } = load("flag fast { provides = base; }\ntest_package base { }\n");
+    const err = await Promise.resolve(model.getConfig(Constraints.of({}), execution).lookUp(writtenOnCommandLine("fast"))).then(
+      () => undefined,
+      (e: Error) => e
+    );
+    expect(err?.message).to.contain("Flag 'fast' provides something other than flags");
+  });
+
+  it("reports flags providing each other as a cycle", async () => {
+    const { model } = load("flag a { provides = b; }\nflag b { provides = a; }\n");
+    const err = await Promise.resolve(model.getConfig(Constraints.of({}), execution).lookUp(writtenOnCommandLine("a"))).then(
+      () => undefined,
+      (e: Error) => e
+    );
+    expect(err).to.not.equal(undefined);
+    expect(findCause(err, CycleError)).to.not.equal(undefined);
+  });
+
+  it("refuses the flag type as a rule's, a repository's, or a targetdef's base, and a targetdef of its name", () => {
+    expect(load("rule flag f = @fabr-build/core:rules/BuildPatched;\n").errors.join("\n")).to.contain("A rule for 'flag'");
+    expect(load("repository flag = @fabr-build/core:rules/FetchSource;\n").errors.join("\n")).to.contain("A repository for 'flag'");
+    expect(load("targetdef sub extends flag { }\n").errors.join("\n")).to.contain("Targetdef 'sub' extends 'flag'");
+    expect(load("targetdef flag { }\n").errors.join("\n")).to.contain("Duplicate declaration of targetdef 'flag'");
+  });
+
+  it("gives a rule the flags among a property in its requirements, before anything is resolved", async () => {
+    const { model } = load(
+      "targetdef test_flagreader { deps = PACKAGES; }\nflag fast { }\ntest_package base { }\ntest_flagreader reader { deps = base fast; }\n"
+    );
+    flagsRead.clear();
+    await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("reader"));
+    expect(flagsRead.get("reader")).to.deep.equal(["fast"]);
   });
 
   it("keeps a repository declared in it that fails to resolve as a child, failing where it is materialized", async () => {

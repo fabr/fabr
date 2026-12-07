@@ -1717,13 +1717,13 @@ function listOperations(model: BuildModel, options: Options): Computable<void> {
 
 /**
  * Print the documented global properties (`fabr list-properties`: `BUILD_TYPE`,
- * `JS_TARGET`, …) with their values, then the `flag` targets (`ts/no_strict`,
- * …), to stdout. Building nothing. `-l` adds where each is declared; `--json`
+ * `JS_TARGET`, …) with their values, then the flags (`ts/no_strict`, …), to
+ * stdout. Building nothing. `-l` adds where each is declared; `--json`
  * writes `{ properties, flags }`, each with its location and description.
  */
 function listProperties(model: BuildModel, options: Options): Computable<void> {
   const properties = configPropertiesJson(model);
-  const flags = flagTargetsJson(model);
+  const flags = flagsJson(model);
   if (options.json) {
     console.log(JSON.stringify({ properties, flags }, undefined, 2));
     return Computable.resolve(undefined);
@@ -1753,7 +1753,7 @@ function listAll(model: BuildModel): Computable<void> {
       {
         targetdefs: defs.map(def => targetDefJson(model, def)),
         properties: configPropertiesJson(model),
-        flags: flagTargetsJson(model),
+        flags: flagsJson(model),
         targets: providedTargetsJson(model),
       },
       undefined,
@@ -1763,13 +1763,13 @@ function listAll(model: BuildModel): Computable<void> {
   return Computable.resolve(undefined);
 }
 
-/** @return the declared targets carrying a doc comment, other than flags (a
- * repository such as `@npm`, a driver tool), in declaration order, each with
- * its written properties, location and description. */
+/** @return the declared targets carrying a doc comment (a repository such as
+ * `@npm`, a driver tool), in declaration order, each with its written
+ * properties, location and description. */
 function providedTargetsJson(model: BuildModel): Record<string, unknown>[] {
   return model
     .getDeclaredTargets()
-    .filter(({ decl }) => decl.type !== "flag" && decl.docComment !== undefined)
+    .filter(({ decl }) => decl.docComment !== undefined)
     .map(({ name, decl }) => ({
       name,
       type: decl.type,
@@ -1805,7 +1805,7 @@ function targetDefJson(model: BuildModel, def: ITargetDefDecl): Record<string, u
 }
 
 /** One entry of the properties listing: a documented global property, or a
- * flag target. */
+ * flag. */
 interface IConfigEntry extends IContribution {
   name: string;
   location: string;
@@ -1852,12 +1852,11 @@ function configPropertiesJson(model: BuildModel): Array<IConfigEntry & { value: 
     }));
 }
 
-/** @return the `flag` targets (source-mode switches like `ts/no_strict`) with
- * their descriptions — the flags a user lists in a target's `deps`. */
-function flagTargetsJson(model: BuildModel): IConfigEntry[] {
+/** @return the flags (source-mode switches like `ts/no_strict`) with their
+ * descriptions — the flags a user lists in a target's `deps`. */
+function flagsJson(model: BuildModel): IConfigEntry[] {
   return model
-    .getTargets()
-    .filter(({ decl }) => decl.type === "flag")
+    .getFlags()
     .sort((a, b) => a.name.localeCompare(b.name))
     .map(({ name, decl }) => ({
       name,

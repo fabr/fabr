@@ -11,6 +11,7 @@ together and share a version number.
 - Internal plumbing changes to unify namespaces/repositories/sync targets
 - Enumerable namespaces are now fully globbable.
 - BREAKING: fabr cp of a property now expands the property before copying.
+- Flags no longer have a targetdef, they're recognized directly as flags.
 
 ## Fabr 0.4.5
 

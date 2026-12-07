@@ -316,21 +316,8 @@ default SHELL<HOST=!(*-windows-*)> = @host:/bin/sh;
 default SHELL<HOST=*-windows-*> = @host:sh;
 
 #
-# A named switch. A target turns a flag on by listing it in its `deps`, and the
-# rules that build the target decide what it means (`dom`, `ts/no_strict`).
-# Declare your own to give a set of flags one name:
-#
-#     flag legacy_ts { provides = ts/no_strict_null_checks ts/allow_implicit_any; }
-#
-targetdef flag {
-    # Other flags this one turns on.
-    provides = FILES;
-}
-
-#
 # How core's own target types are built, and its repository types made.
 #
-rule flag f = @fabr-build/core:rules/FlagTarget;
 default rule t<BUILD_OPERATION=files> = @fabr-build/core:rules/DefaultFilesRule;
 rule script s<BUILD_OPERATION=run> = @fabr-build/core:rules/RunScript;
 rule serve s<BUILD_OPERATION=run> = @fabr-build/core:rules/RunServe;

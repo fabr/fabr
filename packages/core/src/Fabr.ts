@@ -27,6 +27,7 @@ import { cacheDamageIn, CycleError, FabrError, MultiError, toError } from "./cor
 import { DependencyFailedError, ReferenceFailedError } from "./model/Errors";
 import { NamespaceRef, refuseNamespaces } from "./core/NamespaceRef";
 import type { IncompleteRef } from "./core/IncompleteRef";
+import { Flag } from "./core/Flag";
 import { FileSet, FileSource } from "./core/FileSet";
 import { Dependency, hasOwnRequirements, isPackage, ownRequirements, Package, ResolvedNode } from "./core/PackageFileSet";
 import { Reference } from "./core/Reference";
@@ -237,7 +238,9 @@ function requireWhole(ref: INameValue, sources: ReadonlyArray<SourceRef>): void 
   const written = ref.value.toDisplayString();
   const rest = sources.filter(source => !(source instanceof FileSet && source.isEmpty()));
   if (rest.length === 0) {
-    throw new FabrError(`'${written}' matched nothing`);
+    throw sources.length > 0 && sources.every(source => source instanceof Flag)
+      ? new FabrError(`'${written}' names a flag, which is no target`).withHelp("list a flag in a target's `deps` to turn it on")
+      : new FabrError(`'${written}' matched nothing`);
   }
   for (const source of rest) {
     if (source instanceof Reference && source.namesNamespace()) {

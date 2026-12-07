@@ -93,9 +93,9 @@ describe("e2e: fabr shell", () => {
     expect(listed.stdout).to.contain("s3cret-name.txt");
   });
 
-  withShell("errors on a target that yields content, not a build command", () => {
+  withShell("errors on a flag, which is no target", () => {
     const result = runFabr(project, ["shell", "ff"]);
     expect(result.status).to.equal(1);
-    expect(result.stderr).to.match(/no command sandbox to shell into/);
+    expect(result.stderr).to.match(/'ff' is not a target that runs a command/);
   });
 });

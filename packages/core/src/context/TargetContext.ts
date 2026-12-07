@@ -19,6 +19,7 @@
 
 import { FetchOptions, IFetchRequest, ISecretRecord } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
+import { Flag } from "../core/Flag";
 import { ITaskReport } from "../support/Execute";
 import { FileSet, FileSource, IFile } from "../core/FileSet";
 import { RepositoryPublishRef } from "../core/RepositoryWriter";
@@ -423,6 +424,15 @@ export abstract class TargetContext {
       return Computable.reject(new FabrError(`'${name.toDisplayString()}' does not name a repository`));
     }
     return match.target.then(sources => publishRefIn(sources, match.rest, writtenSeparator(match.retainedPrefix), name));
+  }
+
+  /**
+   * Get the flags among the sources the property `name` names, as they are
+   * looked up: a flag's name gives the {@link Flag} itself, so a rule may read
+   * them in its `requirements`, before anything is resolved.
+   */
+  public getFlags(name: string, overrides?: Constraints): Computable<Flag[]> {
+    return this.getFileProperty(name, overrides).then(sources => sources.filter((source): source is Flag => source instanceof Flag));
   }
 
   /** Get a STRING property's value, as {@link getProperty} does. Rejects where

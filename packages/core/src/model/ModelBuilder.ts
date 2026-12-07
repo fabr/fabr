@@ -17,6 +17,7 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import { FLAG_TARGETDEF, FLAG_TYPE } from "./FlagDecl";
 import {
   DeclKind,
   declPosn,
@@ -64,6 +65,9 @@ import { checkPluginFile, implementationLoader, PluginPackage } from "./Plugin";
 import { validateRuleBlock } from "./Validate";
 
 const DIAG_RULE_UNKNOWN_TYPE = Diagnostic.Error<{ type: string; loc: ISourcePosition }>("A rule for unknown target type '{type}'");
+const DIAG_FLAG_TYPE = Diagnostic.Error<{ declaration: string; loc: ISourcePosition }>(
+  "A {declaration} for 'flag', which declares flags: a flag is no target, and has no rule or repository"
+);
 const DIAG_RULE_TARGET_PROPERTY = Diagnostic.Error<{ type: string; key: string; loc: ISourcePosition }>(
   "A rule for '{type}' selects on its property '{key}', which '{type}' does not declare as a STRING"
 );
@@ -517,7 +521,9 @@ export class ModelBuilder implements BuildModel {
       const key = decl.targetProperties
         .map(([name]) => name)
         .find(name => (def?.properties.get(name) ?? def?.properties.get("*"))?.type !== PropertyType.String);
-      if (def === undefined) {
+      if (decl.type === FLAG_TYPE) {
+        this.log.log(DIAG_FLAG_TYPE, { declaration: "rule", loc: declPosn(decl) });
+      } else if (def === undefined) {
         this.log.log(DIAG_RULE_UNKNOWN_TYPE, { type: decl.type, loc: declPosn(decl) });
       } else if (key !== undefined) {
         this.log.log(DIAG_RULE_TARGET_PROPERTY, { type: decl.type, key, loc: declPosn(decl) });
@@ -530,7 +536,10 @@ export class ModelBuilder implements BuildModel {
       );
     }
     for (const decl of this.declaredRepositories.filter(parsed)) {
-      if (this.root.getTargetDef(decl.type) === undefined) {
+      if (decl.type === FLAG_TYPE) {
+        this.log.log(DIAG_FLAG_TYPE, { declaration: "repository", loc: declPosn(decl) });
+        this.repositories.delete(decl.type);
+      } else if (this.root.getTargetDef(decl.type) === undefined) {
         this.log.log(DIAG_REPOSITORY_UNKNOWN_TYPE, { type: decl.type, loc: declPosn(decl) });
         this.repositories.delete(decl.type);
       }
@@ -585,7 +594,7 @@ export class ModelBuilder implements BuildModel {
   }
 
   public getTargetDefs(): ITargetDefDecl[] {
-    return this.root.getTargetDefs();
+    return this.root.getTargetDefs().filter(def => def !== FLAG_TARGETDEF);
   }
 
   public getTargets(): { name: string; decl: ITargetDecl }[] {
@@ -594,6 +603,10 @@ export class ModelBuilder implements BuildModel {
 
   public getDeclaredTargets(): { name: string; decl: ITargetDecl }[] {
     return this.root.getTargets();
+  }
+
+  public getFlags(): { name: string; decl: ITargetDecl }[] {
+    return this.root.getFlags();
   }
 
   public getProperties(): { name: string; decl: IPropertyDecl }[] {

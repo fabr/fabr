@@ -95,6 +95,8 @@ import {
   parameterProperty,
   soleDecl,
 } from "../model/AST";
+import { declaresTarget, isFlagDecl } from "../model/FlagDecl";
+import { Flag } from "../core/Flag";
 import { EXPAND_TAG, expandOnce, findWithDescent } from "../support/Expand";
 import { DependencyFailedError, NameResolutionError, NoRuleFoundError, ReferenceFailedError } from "../model/Errors";
 import {
@@ -801,7 +803,7 @@ export class BuildContextImpl implements InternalBuildContext {
 
   public getTargetOperations(name: string): string[] {
     const decl = this.lookupDecl(name);
-    return decl?.kind === DeclKind.Target ? this.model.getOperations(decl.type) : [];
+    return declaresTarget(decl) ? this.model.getOperations(decl.type) : [];
   }
 
   public substituteName(value: INameValue, stack?: IDependencyStack): Computable<Name> {
@@ -1087,7 +1089,8 @@ export class BuildContextImpl implements InternalBuildContext {
     } else {
       const def = this.lookupDecl(name);
       if (def?.kind === DeclKind.Target) {
-        return this.answer(name, def, () => this.resolveTargetDecl(def, stack));
+        /* A flag is no target: a cycle through one is reported as the flag's, not as a target's failure. */
+        return this.answer(name, declaresTarget(def) ? def : undefined, () => this.resolveTargetDecl(def, stack));
       } else if (def?.kind === DeclKind.Property) {
         return this.answerGroups(name, () => this.resolveProperty(name, def, stack, target => this.resolveTargetDecl(target, stack)));
       } else if (this.isWithinRepository(name)) {
@@ -1790,7 +1793,7 @@ export class BuildContextImpl implements InternalBuildContext {
     return this.substituteNameVars(name, stack).then((substName): IValueGroup[] | Computable<IValueGroup[]> => {
       /* `foo?` / `foo!`, `foo` a declared target: a marker on the reference
        * to it, for the collection it is written in. Where `foo` resolves to
-       * anything but references to targets (a flag), the name is looked up as
+       * anything but references to targets, the name is looked up as
        * written. */
       const marked = substituted ? undefined : this.markedTarget(substName);
       if (marked !== undefined) {
@@ -2414,7 +2417,7 @@ export class BuildContextImpl implements InternalBuildContext {
 
   public hasRuleFor(name: string, stack?: IDependencyStack): Computable<boolean> {
     const decl = this.lookupDecl(name);
-    if (decl?.kind !== DeclKind.Target) {
+    if (!declaresTarget(decl)) {
       return Computable.resolve(false);
     }
     const context = this.targetContextFor(decl, stack);
@@ -2443,6 +2446,9 @@ export class BuildContextImpl implements InternalBuildContext {
    *   resolved by it when the reference is resolved.
    */
   private resolveTargetDecl(target: ITargetDecl, stack?: IDependencyStack): Computable<SourceRef[]> {
+    if (isFlagDecl(target)) {
+      return this.resolveFlag(target, stack);
+    }
     /* A repository has no rule and no build action of its own; the target
      * cache holds one per configuration. */
     const implementation = this.model.getRepositoryImplementation(target.type);
@@ -2469,6 +2475,22 @@ export class BuildContextImpl implements InternalBuildContext {
       });
     }
     return this.resolveDeclaredTarget(target, stack);
+  }
+
+  /** Resolve the flag `flag` declares: the {@link Flag} of its name, with the flags its `provides` names. Nothing is built. Rejects where `provides` names anything but flags. */
+  private resolveFlag(flag: ITargetDecl, stack?: IDependencyStack): Computable<SourceRef[]> {
+    const name = declName(flag);
+    return this.targetContextFor(flag, stack)
+      .getFileProperty("provides")
+      .then((sources): SourceRef[] => {
+        const other = sources.find(source => !(source instanceof Flag));
+        if (other !== undefined) {
+          throw new FabrError(`Flag '${name}' provides something other than flags`).withHelp(
+            "a flag's `provides` names other flags only, the switches it turns on with it"
+          );
+        }
+        return [new Flag(name, sources as Flag[])];
+      });
   }
 
   /**
@@ -2593,7 +2615,7 @@ export class BuildContextImpl implements InternalBuildContext {
     const unmarked = name.withoutMarker();
     const text = unmarked.toBaseString();
     const decl = text === "" ? undefined : this.lookupDecl(text);
-    return decl?.kind === DeclKind.Target && !this.model.hasRepositoryType(decl.type) ? { override, unmarked } : undefined;
+    return declaresTarget(decl) && !this.model.hasRepositoryType(decl.type) ? { override, unmarked } : undefined;
   }
 
   public getAction(ref: INameValue, stack?: IDependencyStack): Computable<BuildAction | undefined> {
@@ -2612,7 +2634,7 @@ export class BuildContextImpl implements InternalBuildContext {
    */
   public actionOfTarget(name: string, stack?: IDependencyStack): Computable<BuildAction | undefined> {
     const def = this.lookupDecl(name);
-    if (def?.kind !== DeclKind.Target) {
+    if (!declaresTarget(def)) {
       throw new FabrError(`'${name}' is not a target that runs a command`);
     }
     return this.declaredRule(def, stack).then(({ context, rule }): Computable<BuildAction | undefined> | undefined => {
@@ -2646,7 +2668,7 @@ export class BuildContextImpl implements InternalBuildContext {
    */
   private describeTarget(name: string, stack?: IDependencyStack): Computable<FileSet | undefined> {
     const def = this.lookupDecl(name);
-    if (def?.kind !== DeclKind.Target) {
+    if (!declaresTarget(def)) {
       throw new FabrError(`'${name}' is not a target`);
     }
     return this.declaredRule(def, stack).then(({ context, rule }): Computable<FileSet | undefined> | undefined => {

@@ -25,6 +25,7 @@
  * model.
  */
 
+import { FLAG_TARGETDEF } from "../model/FlagDecl";
 import { mapKeyOf, type Name, type NameConstraint } from "../core/Name";
 import { StringReader } from "../support/StringReader";
 import type { ISourceSpan } from "../support/Log";
@@ -827,7 +828,7 @@ export function completionsAt(model: BuildModel, text: string, offset: number, f
     }
     case "top-level":
       return [
-        ...model.getTargetDefs().map((targetdef): ICompletion => ({
+        ...[...model.getTargetDefs(), FLAG_TARGETDEF].map((targetdef): ICompletion => ({
           label: targetdef.name,
           kind: "type",
           ...(targetdef.docComment === undefined ? {} : { comment: targetdef.docComment }),

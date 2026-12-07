@@ -34,6 +34,7 @@ import {
   propertyTypeName,
 } from "./AST";
 import { NAME_COMPONENT_SEPARATOR } from "../core/Name";
+import { FLAG_TARGETDEF, FLAG_TYPE } from "./FlagDecl";
 import {
   IPropertyEntry,
   isNamespaceNode,
@@ -53,6 +54,9 @@ const DIAG_CONFLICT_DECL = Diagnostic.Error<{ kind: string; name: string; loc: I
 
 const DIAG_IMPLICIT_NAMESPACE_CONFLICT = Diagnostic.Error<{ kind: string; name: string; other: string; loc: ISourcePosition }>(
   "Declaration of {kind} '{name}' conflicts with implicit namespace containing '{other}'"
+);
+const DIAG_FLAG_BASE = Diagnostic.Error<{ name: string; loc: ISourcePosition }>(
+  "Targetdef '{name}' extends 'flag', which declares flags: a flag is no target type"
 );
 const DIAG_UNKNOWN_BASE = Diagnostic.Error<{ name: string; base: string; loc: ISourcePosition }>(
   "Targetdef '{name}' extends '{base}', which is not a targetdef"
@@ -88,6 +92,8 @@ export class NamespaceBuilder {
   constructor(log: Log) {
     this.log = log;
     this.root = newNamespaceNode();
+    /* A flag's schema is the model's own: a written `targetdef flag` conflicts with it. */
+    this.root.targetDefs.set(FLAG_TYPE, FLAG_TARGETDEF);
   }
 
   /** Add an ordinary declaration under its name in `root`; returns false,
@@ -313,6 +319,10 @@ export class NamespaceBuilder {
       }
       const loc = { ...def.source, offset: def.extends.offset };
       const base = namespace.getTargetDef(def.extends.name);
+      if (base === FLAG_TARGETDEF) {
+        this.log.log(DIAG_FLAG_BASE, { name: def.name, loc });
+        continue;
+      }
       if (base === undefined) {
         this.log.log(DIAG_UNKNOWN_BASE, { name: def.name, base: def.extends.name, loc });
         continue;

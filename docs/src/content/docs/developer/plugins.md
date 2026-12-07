@@ -25,8 +25,8 @@ The declaration brings in the plugin's own `.fabr` files, so its target types ca
 away, with no `include`. Fabr's messages name each such file by the plugin's package name and the
 file's path within the package, `@fabr-build/js:lib/JS.fabr`, the form an `include` of a plugin's
 optional file is written in. A plugin declared in several files is loaded once. Core's own library is
-always present, so the `flag`, `script`, `generate`, `patched`, `zip`, `serve` and `sync` target
-types, and the `catalog`, `fetch`, `repository_group`, `fabr_home` and `host_searchpath` repository
+always present, so the `script`, `generate`, `patched`, `zip`, `serve` and `sync` target types,
+and the `catalog`, `fetch`, `repository_group`, `fabr_home` and `host_searchpath` repository
 types, need no declaration.
 
 A plugin's name is read like any other reference. Fabr's own plugins are named as they are
@@ -136,8 +136,8 @@ Using a plugin reads those files and runs none of its code; `exports` makes impo
 a rule or repository declaration names. A package without the field is not a plugin, and naming
 it in a `plugin` declaration is an error.
 
-A plugin's `.fabr` files declare only defaults: `default` properties and targets (`default flag
-dom { }`, `default js_script TEXT_LINTER { … }`), along with target types, `rule` and `repository`
+A plugin's `.fabr` files declare only defaults: `default` properties, targets and flags (`default
+flag dom { }`, `default js_script TEXT_LINTER { … }`), along with target types, `rule` and `repository`
 declarations, `plugin` declarations of the plugins it builds on, and
 [`private`](/reference/syntax/#private-declarations) declarations, which only that file sees. Any
 other declaration there is an error that asks you to write it as a `default`, and so is a `fabr_plugin`: only a project declares a plugin it builds.
@@ -392,6 +392,12 @@ How a property is read says what its sources are for:
 there is no requirement of its target, so a target the property names may itself depend on this
 one. `js_package` reads `test_deps` this way, which lets a test-support package depend on the
 package it supports.
+
+**Flags.** A flag (`flag ts/no_strict { }`) is no target: naming one gives the `Flag` itself,
+which holds its name and the flags its `provides` turns on, and contributes no files. `getFlags(name)`
+gives the flags among a property's sources, and may be called in `requirements`, before anything is
+resolved, where a flag decides what the target requires. Among the sources a rule is handed after
+resolution, a flag is found with `instanceof Flag`.
 
 A `targetdef` declares each property `FILES` or `PACKAGES`. `getPackageProperty` reads only a
 `PACKAGES` property; `getFileProperty` reads either. Give `getPackageProperty` the format the
