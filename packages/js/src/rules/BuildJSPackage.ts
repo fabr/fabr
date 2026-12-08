@@ -42,6 +42,9 @@ import {
   FileSet,
   FileSource,
   Flag,
+  getNativeCodeTriple,
+  isNativeCodeMime,
+  mapComputable,
   PackageSources,
   readJsonFile,
   ResolutionSpec,
@@ -75,7 +78,7 @@ import {
   type PackageEdges,
   withBinShebangs,
 } from "../JSPackage";
-import { assertPackageVersion, NPM_FORMAT } from "../NPMProtocol";
+import { assertPackageVersion, NPM_FORMAT, platformGatesOf } from "../NPMProtocol";
 import { createPackageJson } from "../PackageJson";
 
 /** The requirements of a package's build. */
@@ -358,7 +361,9 @@ function buildJsPackage(
                 const delivered = FileSet.unionAll(...formats, stripPackageJson(passthrough), css, ...resourceSets);
                 /* Give every bin an interpreter line, so the installed npm command
                  * can be launched (see withBinShebangs). */
-                return withBinShebangs(delivered).then(shebanged => {
+                return Computable.forAll(
+                  [withBinShebangs(delivered), platformOf(delivered)] as const,
+                  (shebanged, platform) => {
                   const packageJson = createPackageJson({
                     files: shebanged,
                     seed,
@@ -373,10 +378,12 @@ function buildJsPackage(
                      * files emitted for it. */
                     exports: [...exported].map(([sourceName]) => sourceName),
                     rewrites,
+                    platform,
                   });
                   const assembled = FileSet.unionAll(shebanged, new FileSet(new Map([["package.json", packageJson]])));
                   return packageOf(context, assembled, written, edges);
-                });
+                  }
+                );
               };
 
               /* A target with nothing to compile gets empty compile outputs, and
@@ -389,5 +396,18 @@ function buildJsPackage(
         }
       );
     }
+  );
+}
+
+/**
+ * Get the `os`, `cpu` and `libc` a package of `files` is for, read off the
+ * native code among them ({@link platformGatesOf}).
+ * @return the gates, or undefined where it holds none, or code whose platform
+ * cannot be read or that the gates cannot describe.
+ */
+function platformOf(files: FileSet): Computable<{ os: string[]; cpu: string[]; libc?: string[] } | undefined> {
+  const native = [...files].flatMap(([, file]) => (isNativeCodeMime(file.mime) ? [file] : []));
+  return mapComputable(native, file => getNativeCodeTriple(file)).then(triples =>
+    triples.every((triple): triple is string => triple !== undefined) ? platformGatesOf(triples) : undefined
   );
 }

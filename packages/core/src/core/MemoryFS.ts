@@ -60,8 +60,8 @@ export class MemoryFile implements IFile {
     return undefined;
   }
 
-  public getBuffer(): Computable<Buffer> {
-    return Computable.resolve(this.content);
+  public getBuffer(start = 0, length?: number): Computable<Buffer> {
+    return Computable.resolve(this.content.subarray(start, length === undefined ? undefined : start + length));
   }
 }
 

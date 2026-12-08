@@ -23,6 +23,14 @@ import { FileSet } from "./FileSet";
 import { MemoryFile } from "./MemoryFS";
 
 describe("MemoryFile", () => {
+  it("reads a range of its content, fewer bytes where it ends first", async () => {
+    const file = MemoryFile.from("0123456789");
+    expect((await file.getBuffer(2, 3)).toString()).to.equal("234");
+    expect((await file.getBuffer(8)).toString()).to.equal("89");
+    expect((await file.getBuffer(8, 10)).toString()).to.equal("89");
+    expect((await file.getBuffer()).toString()).to.equal("0123456789");
+  });
+
   it("getDisplayName returns a generic label rather than throwing", () => {
     expect(MemoryFile.from("x").getDisplayName()).to.equal("<generated file>");
   });

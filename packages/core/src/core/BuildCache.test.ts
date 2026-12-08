@@ -228,6 +228,20 @@ describe("BuildCache", () => {
     expect(rebuilt).to.equal(true);
   });
 
+  it("reads a range of a stored file, fewer bytes where it ends first", async () => {
+    const stored = await toPromise(
+      new BuildCache(root, NULL_LOG).getOrCreate("range", () => produced(new FileSet(new Map([["x.txt", MemoryFile.from("0123456789")]]))))
+    );
+    const file = stored.getFile("x.txt")!;
+    expect((await toPromise(file.getBuffer(2, 3))).toString()).to.equal("234");
+    expect((await toPromise(file.getBuffer(8))).toString()).to.equal("89");
+    expect((await toPromise(file.getBuffer(8, 10))).toString()).to.equal("89");
+    expect((await toPromise(file.getBuffer(20, 4))).toString()).to.equal("");
+    /* A range far past the file allocates nothing for it, and a position no file reaches fails no read. */
+    expect((await toPromise(file.getBuffer(2, 2 ** 32))).toString()).to.equal("23456789");
+    expect((await toPromise(file.getBuffer(2 ** 64, 4))).toString()).to.equal("");
+  });
+
   it("treats an entry manifest torn at a line boundary as a miss, not a shorter entry", async () => {
     /* The case the count exists for, and the one no other field catches: the
      * manifest is written temp-then-rename with no fsync, so a power loss can

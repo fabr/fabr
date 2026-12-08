@@ -116,8 +116,8 @@ export class FSFile implements IFile {
     return this.contentPath;
   }
 
-  public getBuffer(): Computable<Buffer> {
-    return readFileBuffer(this.contentPath, this);
+  public getBuffer(start?: number, length?: number): Computable<Buffer> {
+    return readFileBuffer(this.contentPath, this, start, length);
   }
 
   /** Make the damage of this file's snapshot gone from the pool, repaired by

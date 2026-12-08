@@ -93,9 +93,10 @@ export interface IFile {
   getAbsPath(): string | undefined;
 
   /**
-   * @returns a Buffer containing the contents of the file.
+   * Read the file's content: `length` bytes from `start`, or to its end where
+   * `length` is not given; fewer where the file ends first.
    */
-  getBuffer(): Computable<Buffer>;
+  getBuffer(start?: number, length?: number): Computable<Buffer>;
 
   /**
    * Make the error for this file's content being missing from

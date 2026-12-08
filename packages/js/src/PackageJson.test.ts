@@ -113,6 +113,26 @@ describe("createPackageJson", () => {
     }
   });
 
+  it("writes the platform its native code is built for, where the seed and metadata do not state it", async () => {
+    const platform = { os: ["linux"], cpu: ["x64"], libc: ["musl"] };
+    const written = async (seed: Record<string, unknown> | undefined, metadata: PropertyMap): Promise<Record<string, unknown>> => {
+      const file = createPackageJson({
+        files: new FileSet(new Map()),
+        seed,
+        name: "pkg",
+        declared: [],
+        provided: [],
+        jsTarget: JS_TARGET,
+        metadata,
+        platform,
+      });
+      return JSON.parse(await file.readString()) as Record<string, unknown>;
+    };
+    expect(await written(undefined, new Map())).to.deep.include({ os: ["linux"], cpu: ["x64"], libc: ["musl"] });
+    const stated = await written({ libc: ["glibc"] }, secured(new Map([["cpu", ["arm64"]]])));
+    expect(stated).to.deep.include({ os: ["linux"], cpu: ["arm64"], libc: ["glibc"] });
+  });
+
   it("encodes a scalar metadata value per the field schema (array field vs string)", async () => {
     const pkg = await generate(
       undefined,

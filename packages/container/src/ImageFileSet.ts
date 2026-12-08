@@ -310,10 +310,12 @@ class LayerEntryFile implements IFile {
     this.mode = mode ?? entry.mode;
   }
 
-  public getBuffer(): Computable<Buffer> {
+  public getBuffer(start = 0, length?: number): Computable<Buffer> {
     const where = this.tar.getAbsPath();
-    const offset = this.entry.offset ?? 0;
-    const size = this.entry.size ?? 0;
+    const whole = this.entry.size ?? 0;
+    const from = Math.min(start, whole);
+    const offset = (this.entry.offset ?? 0) + from;
+    const size = Math.min(length ?? whole, whole - from);
     if (where === undefined) {
       return this.tar.getBuffer().then(buffer => buffer.subarray(offset, offset + size));
     }

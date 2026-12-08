@@ -2923,8 +2923,8 @@ class BuildFile implements IFile {
     return readFile(path.resolve(this.root, this.hash), encoding, this);
   }
 
-  public getBuffer(): Computable<Buffer> {
-    return readFileBuffer(path.resolve(this.root, this.hash), this);
+  public getBuffer(start?: number, length?: number): Computable<Buffer> {
+    return readFileBuffer(path.resolve(this.root, this.hash), this, start, length);
   }
 
   /** Make the damage of this file's blob gone from the pool, repaired by

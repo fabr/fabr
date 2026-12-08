@@ -109,6 +109,7 @@ export * from "./support/MemoryCache";
 export * from "./support/Json";
 export * from "./support/Log";
 export * from "./support/Mime";
+export { getNativeCodeTriple } from "./support/NativeDetect";
 export * from "./support/Platform";
 export { StringReader } from "./support/StringReader";
 export * from "./support/Coverage";

@@ -140,7 +140,12 @@ const ARCH_TO_NODE = new Map([
   ["i586", "ia32"],
   ["i686", "ia32"],
   ["aarch64", "arm64"],
+  ["arm64e", "arm64"],
+  ["arm64ec", "arm64"],
+  ["x86_64h", "x64"],
   ["arm", "arm"],
+  ["armv7s", "arm"],
+  ["armv7k", "arm"],
   ["armv6", "arm"],
   ["armv7", "arm"],
   ["armv7a", "arm"],
@@ -175,10 +180,45 @@ export function tripleToNpm(triple: string): NpmPlatform {
     npmOs = "win32";
   } else if (named("aix")) {
     npmOs = "aix";
+  } else if (named("freebsd")) {
+    npmOs = "freebsd";
+  } else if (named("openbsd")) {
+    npmOs = "openbsd";
+  } else if (named("netbsd")) {
+    npmOs = "netbsd";
   }
   /* npm states a libc for linux alone (android's bionic is neither of its values). */
   const libc = npmOs === "linux" ? (environment?.includes("musl") ? "musl" : "glibc") : undefined;
   return { os: npmOs, cpu: ARCH_TO_NODE.get(arch), libc };
+}
+
+/**
+ * Get the os/cpu/libc gates of a package holding native code built for each of
+ * `triples`: each platform's `os` and `cpu`, where together the triples are
+ * built for every pairing of them, and the `libc` where every triple names the
+ * same one (a static Linux program names none, and runs on either).
+ * @return the gates, or undefined where `triples` is empty, a triple names an
+ * os or cpu npm has no name for, or the triples miss a pairing.
+ */
+export function platformGatesOf(triples: ReadonlyArray<string>): { os: string[]; cpu: string[]; libc?: string[] } | undefined {
+  if (triples.length === 0) {
+    return undefined;
+  }
+  const platforms = triples.map(triple => {
+    const npm = tripleToNpm(triple);
+    return { ...npm, libc: splitTargetTriple(triple).environment === undefined ? undefined : npm.libc };
+  });
+  if (platforms.some(platform => platform.os === undefined || platform.cpu === undefined)) {
+    return undefined;
+  }
+  const os = [...new Set(platforms.map(platform => platform.os!))].sort();
+  const cpu = [...new Set(platforms.map(platform => platform.cpu!))].sort();
+  if (new Set(platforms.map(platform => `${platform.os} ${platform.cpu}`)).size !== os.length * cpu.length) {
+    return undefined;
+  }
+  const libcs = new Set(platforms.map(platform => platform.libc));
+  const [libc] = libcs;
+  return { os, cpu, ...(libcs.size === 1 && libc !== undefined ? { libc: [libc] } : {}) };
 }
 
 /** The os/cpu/libc gates of a manifest, as written. */

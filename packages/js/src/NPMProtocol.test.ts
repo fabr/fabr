@@ -39,6 +39,7 @@ import {
   expectedTarballDigest,
   NPM_FORMAT,
   parseMetadataResponse,
+  platformGatesOf,
   publishToRegistry,
   toPackumentVersions,
   toPublishAccess,
@@ -604,6 +605,12 @@ describe("tripleToNpm", () => {
     expect(tripleToNpm("x86_64-linux-gnu")).to.deep.equal(tripleToNpm("x86_64-unknown-linux-gnu"));
   });
 
+  it("projects the BSDs", () => {
+    expect(tripleToNpm("x86_64-unknown-freebsd").os).to.equal("freebsd");
+    expect(tripleToNpm("x86_64-unknown-openbsd").os).to.equal("openbsd");
+    expect(tripleToNpm("x86_64-unknown-netbsd").os).to.equal("netbsd");
+  });
+
   it("leaves an unrecognized arch/os undefined rather than guessing", () => {
     expect(tripleToNpm("sparc-sun-solaris")).to.deep.equal({ os: undefined, cpu: undefined, libc: undefined });
   });
@@ -631,6 +638,30 @@ describe("tripleToNpm", () => {
     expect(tripleToNpm("x64-freebsd").cpu).to.equal("x64");
     expect(tripleToNpm("ia32-openbsd").cpu).to.equal("ia32");
     expect(tripleToNpm("s390-zos").cpu).to.equal("s390");
+  });
+});
+
+describe("platformGatesOf", () => {
+  it("gates a package on the one platform its native code is built for", () => {
+    expect(platformGatesOf(["aarch64-apple-macosx"])).to.deep.equal({ os: ["darwin"], cpu: ["arm64"] });
+    expect(platformGatesOf(["x86_64-unknown-linux-musl"])).to.deep.equal({ os: ["linux"], cpu: ["x64"], libc: ["musl"] });
+  });
+
+  it("states no libc for a static Linux program, which runs on either", () => {
+    expect(platformGatesOf(["x86_64-unknown-linux"])).to.deep.equal({ os: ["linux"], cpu: ["x64"] });
+    expect(platformGatesOf(["x86_64-unknown-linux-gnu", "x86_64-unknown-linux"])).to.deep.equal({ os: ["linux"], cpu: ["x64"] });
+  });
+
+  it("lists several platforms only where every pairing of their os and cpu is built", () => {
+    expect(
+      platformGatesOf(["x86_64-unknown-linux", "aarch64-unknown-linux", "x86_64-apple-macosx", "aarch64-apple-macosx"])
+    ).to.deep.equal({ os: ["darwin", "linux"], cpu: ["arm64", "x64"] });
+    expect(platformGatesOf(["x86_64-unknown-linux", "aarch64-apple-macosx"])).to.equal(undefined);
+  });
+
+  it("gates nothing where there is no native code, or a platform npm has no name for", () => {
+    expect(platformGatesOf([])).to.equal(undefined);
+    expect(platformGatesOf(["sparc-sun-solaris"])).to.equal(undefined);
   });
 });
 

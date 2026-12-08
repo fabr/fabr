@@ -153,6 +153,26 @@ A script directly inside the package's `bin/` directory becomes a command named 
 the `#!/usr/bin/env node` line if the file doesn't start with one. A native program in `bin/` is left as it is, and runs as itself.
 `fabr run @acme/widgets` runs it.
 
+### Native code
+
+A package that holds native code is published for the platform that code is built for: fabr reads
+each program and library's headers and writes `os` and `cpu`, and `libc` where every Linux binary
+is linked against the same one (a static program, as Go builds by default, runs on either). Where
+the package holds code for several platforms it writes them only if every pairing of their `os` and
+`cpu` is present.
+
+To say something else, state the fields in `metadata`, which wins field by field. A package whose
+native code is optional, used where it can run and replaced by JavaScript elsewhere, is
+installable everywhere with `any`:
+
+```
+metadata = { os = any; cpu = any; libc = any; };
+```
+
+npm and pnpm read a field of `any` alone as admitting every platform. Yarn does not, but Yarn
+applies `os`, `cpu` and `libc` only to packages installed as optional dependencies, so a package
+depended on directly installs there too.
+
 ### Other fields
 
 `metadata` supplies any other field. A value is a string, a block for an object, or several blocks

@@ -613,6 +613,9 @@ export interface IPackageJsonInputs {
   /** The rewrite rules the compile applied (`ICompiledContents.rewrites`), each
    *  pairing a source name with the built file that answers it. */
   rewrites?: ReadonlyArray<Name>;
+  /** The `os`, `cpu` and `libc` the package's native code is built for
+   *  (`platformGatesOf`), each written where the seed and `metadata` do not state it. */
+  platform?: { os: string[]; cpu: string[]; libc?: string[] };
 }
 
 /**
@@ -622,6 +625,7 @@ export interface IPackageJsonInputs {
  *   {@link STRIPPED_FIELDS}.
  * - The `metadata` entries, each replacing a seed field of its name in place,
  *   else added.
+ * - `platform`'s `os`, `cpu` and `libc`, each where neither of those states it.
  * - The computed fields: `type` from the JS target's module format; `main` and
  *   `types` where `index.js` and `index.d.ts` exist; `exports`
  *   ({@link exportsByConvention} for named exports, {@link exhaustiveExports}
@@ -646,6 +650,7 @@ export function createPackageJson({
   metadata,
   exports = [],
   rewrites = [],
+  platform,
 }: IPackageJsonInputs): MemoryFile {
   /* Place the identity first: a key keeps the position it is first given, and
    * later assignments change only its value. */
@@ -666,6 +671,11 @@ export function createPackageJson({
       throw rejectedMetadataKey(key, metadata, "is not carried into a published package");
     }
     packageJson[key] = encodeMetadataValue(value, ARRAY_FIELDS.has(key));
+  }
+  for (const [key, value] of Object.entries(platform ?? {})) {
+    if (!(key in packageJson)) {
+      packageJson[key] = value;
+    }
   }
   packageJson.type = jsTarget.module === "esm" ? "module" : "commonjs";
   const names = new Set([...files].map(([filename]) => filename));

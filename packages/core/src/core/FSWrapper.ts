@@ -73,16 +73,41 @@ export function readFile(filepath: string, encoding: BufferEncoding = "utf8", of
   });
 }
 
-export function readFileBuffer(filepath: string, of?: IFile): Computable<Buffer> {
-  return Computable.from<Buffer>((resolve, reject) => {
-    fs.readFile(filepath, (err, data) => {
-      if (err) {
-        reject(of === undefined ? err : contentFailure(of, err));
-      } else {
-        resolve(data);
-      }
+/**
+ * Read the file at `filepath`: `length` bytes from `start`, or to its end
+ * where `length` is not given; fewer where it ends first. A failure is `of`'s
+ * ({@link contentFailure}) where `of` is given.
+ */
+export function readFileBuffer(filepath: string, of?: IFile, start = 0, length?: number): Computable<Buffer> {
+  if (start === 0 && length === undefined) {
+    return Computable.from<Buffer>((resolve, reject) => {
+      fs.readFile(filepath, (err, data) => {
+        if (err) {
+          reject(of === undefined ? err : contentFailure(of, err));
+        } else {
+          resolve(data);
+        }
+      });
     });
-  });
+  }
+  const read = async (): Promise<Buffer> => {
+    const handle = await fs.promises.open(filepath, "r");
+    try {
+      /* Sized by what the file holds from `start`, never by `length` alone. */
+      const held = Math.max(0, (await handle.stat()).size - start);
+      const buffer = Buffer.alloc(length === undefined ? held : Math.min(length, held));
+      if (buffer.length === 0) {
+        return buffer;
+      }
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  };
+  return Computable.from<Buffer>((resolve, reject) =>
+    read().then(resolve, (err: unknown) => reject(of === undefined ? toError(err) : contentFailure(of, err)))
+  );
 }
 
 /** Write a file. With `exclusive` (the `wx` flag), the write fails with EEXIST

@@ -49,8 +49,8 @@ export class SymlinkFile implements IFile {
     return Computable.resolve(this.target);
   }
 
-  public getBuffer(): Computable<Buffer> {
-    return Computable.resolve(Buffer.from(this.target));
+  public getBuffer(start = 0, length?: number): Computable<Buffer> {
+    return Computable.resolve(Buffer.from(this.target).subarray(start, length === undefined ? undefined : start + length));
   }
 
   public getDisplayName(): string {
