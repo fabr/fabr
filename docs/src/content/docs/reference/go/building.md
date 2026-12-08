@@ -169,6 +169,10 @@ fabr build -DTARGET=x86_64-unknown-linux-gnu server
 A triple Go has no `GOOS`/`GOARCH` for fails with `Go cannot build for '<triple>'`. The Go
 toolchain that runs the build is always the one for the machine fabr runs on.
 
+To publish a program for several platforms on npm, one package per platform as esbuild does,
+declare its platforms as a `variants` set; see
+[A program for several platforms](/reference/js/publishing/#a-program-for-several-platforms).
+
 ## Build types
 
 The `BUILD_TYPE` setting decides how a build is compiled:

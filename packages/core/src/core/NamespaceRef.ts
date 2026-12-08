@@ -182,10 +182,16 @@ export function childPath(name: string): string {
   return name.replaceAll(NAME_LEVEL_SEPARATOR, NAME_COMPONENT_SEPARATOR).replace(/\/+$/, "");
 }
 
-/** Get `source`, something a name names whole, as the name takes it: a namespace with a root target ({@link NamespaceRef.rootTarget}) as that target, carrying the namespace's provenance; anything else as it is. */
+/** Get `source`, something a name names whole, as the name takes it: a namespace with a root target ({@link NamespaceRef.rootTarget}) as that target, carrying what was written on the namespace's reference (its provenance, projections, rename and marker); anything else as it is. */
 export function builtWhole(source: SourceRef): SourceRef {
   if (!(source instanceof NamespaceRef) || source.rootTarget === undefined) {
     return source;
   }
-  return source.steps.reduce<TargetRef>((target, step) => target.withStep(step), source.rootTarget);
+  const stepped = source.steps.reduce<TargetRef>((target, step) => target.withStep(step), source.rootTarget);
+  const projected = source.projections.reduce<TargetRef>(
+    (target, { pattern, prefix, miss }) => target.find(pattern, prefix, miss),
+    stepped
+  );
+  const renamed = source.renameTo === undefined ? projected : projected.withRenameTo(source.renameTo);
+  return source.override === undefined ? renamed : renamed.marked(source.override);
 }

@@ -38,6 +38,7 @@ import {
 import {
   expectedTarballDigest,
   NPM_FORMAT,
+  guardGatesOf,
   parseMetadataResponse,
   platformGatesOf,
   publishToRegistry,
@@ -662,6 +663,25 @@ describe("platformGatesOf", () => {
   it("gates nothing where there is no native code, or a platform npm has no name for", () => {
     expect(platformGatesOf([])).to.equal(undefined);
     expect(platformGatesOf(["sparc-sun-solaris"])).to.equal(undefined);
+  });
+});
+
+describe("guardGatesOf", () => {
+  it("states what a TARGET guard admits as npm's gates, libc only where every Linux platform it admits names one", () => {
+    /* A guard matches how a triple is spelled: `x86_64-*-linux*` matches Android's, `x86_64-unknown-linux-android`, too. */
+    expect(guardGatesOf([["TARGET", "x86_64-*-linux*"]])).to.deep.equal({ os: ["android", "linux"], cpu: ["x64"] });
+    expect(guardGatesOf([["TARGET", "x86_64-*-linux-[gm]*"]])).to.deep.equal({ os: ["linux"], cpu: ["x64"] });
+    expect(guardGatesOf([["TARGET", "x86_64-*-linux-musl"]])).to.deep.equal({ os: ["linux"], cpu: ["x64"], libc: ["musl"] });
+    expect(guardGatesOf([["TARGET", "aarch64-apple-*"]])).to.deep.equal({ os: ["darwin"], cpu: ["arm64"] });
+    /* npm refuses a libc gate anywhere but Linux: none where a guard admits another OS. */
+    expect(guardGatesOf([["TARGET", "x86_64-*-*-gnu"]])).to.deep.equal({ os: ["linux", "win32"], cpu: ["x64"] });
+  });
+
+  it("refuses a guard admitting platforms npm cannot state, or none, or on another property", () => {
+    /* Windows has no riscv64 build of the platforms fabr knows: npm cannot state the rest. */
+    expect(() => guardGatesOf([["TARGET", "*-*-*-gnu"]])).to.throw(/npm cannot publish the guard <TARGET=\*-\*-\*-gnu>: it admits .* but not .*win32 riscv64/);
+    expect(() => guardGatesOf([["TARGET", "x86_64-*-darwin*"]])).to.throw("admits no platform npm can name");
+    expect(() => guardGatesOf([["TARGET", "*"], ["STAGE", "1"]])).to.throw("npm cannot publish a variant selected by STAGE");
   });
 });
 

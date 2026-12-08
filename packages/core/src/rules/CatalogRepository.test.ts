@@ -994,19 +994,10 @@ describe("CatalogRepository (through the model)", () => {
     expect([...backings.get("@backing")!.fetched].sort()).to.deep.equal(["bar@1.0.0", "foo@1.0.0"]);
   });
 
-  it("is refused where packages are read, as any repository is", async () => {
+  it("is what building it yields where packages are read: every package it pins", async () => {
     const model = build("package_repo @backing { }\ncatalog @cat { deps = @backing:foo; }\ncatalog @outer { deps = @cat; }\n");
-    const err = await Promise.resolve(model.getConfig(Constraints.of({}), execution).resolve(writtenOnCommandLine("@outer"))).then(
-      () => "resolved",
-      (e: unknown) => {
-        const messages: string[] = [];
-        for (let at: unknown = e; at instanceof Error; at = (at as { cause?: unknown }).cause) {
-          messages.push(at.message);
-        }
-        return messages.join("\n");
-      }
-    );
-    expect(err).to.contain("'@cat' names a repository");
+    await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("@outer"));
+    expect([...backings.get("@backing")!.fetched]).to.deep.equal(["foo@1.0.0"]);
   });
 
   it("delivers a member alone under the files operation", async () => {

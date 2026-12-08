@@ -283,6 +283,14 @@ export class ResolvedNode implements PackageMetadata {
         ...content,
         key: `${content.key} -> ${packageName}`,
         files: () => content.files().then(files => (files instanceof PackageFileSet ? files.withPackageName(packageName) : files)),
+        ...(content.build === undefined
+          ? {}
+          : {
+              build: () =>
+                content.build!().then(sources =>
+                  sources.map(source => (source instanceof PackageFileSet ? source.withPackageName(packageName) : source))
+                ),
+            }),
         declared,
       },
     });

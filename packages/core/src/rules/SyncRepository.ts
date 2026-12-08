@@ -24,10 +24,10 @@ import { Name, NAME_COMPONENT_SEPARATOR } from "../core/Name";
 import type { Namespace } from "../core/Namespace";
 import { DefaultNamespace } from "../core/DefaultNamespace";
 import { SourceRef } from "../core/Namespace";
-import { childPath, refuseNamespaces } from "../core/NamespaceRef";
+import { childPath, NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
 import { ResolvedNode } from "../core/PackageFileSet";
 import { PublishableFileSet } from "../core/PublishableFileSet";
-import { PackagePublishRef, PublishStatus, RepositoryPublishRef, RepositoryWriter } from "../core/RepositoryWriter";
+import { PackagePublishRef, PublishMember, PublishStatus, RepositoryPublishRef, RepositoryWriter } from "../core/RepositoryWriter";
 import { refuseSecrets } from "../core/SecretFile";
 import { soleWholeTarget, TargetRef, TargetSource } from "../core/TargetRef";
 import { RequiredSources, TargetContext, Unmaterialized } from "../context/index";
@@ -39,6 +39,7 @@ import { DependencyFailedError, NameResolutionError } from "../model/Errors";
 import { ITaskReport } from "../support/Execute";
 import { compareText } from "../support/Functional";
 import { RepositoryImplementation } from "./Types";
+import { VariantSet } from "./VariantsRepository";
 
 /**
  * The `sync` repository type: a release, each member a `coordinate = content`
@@ -56,12 +57,14 @@ export default {
       build: new Map(
         [...table.values()].map((member): [string, Computable<SyncSources>] => [
           member.content,
-          context
-            .getFileProperty(
-              contentKey(member.decl),
-              member.operation === undefined ? BUILD_OVERRIDE : Constraints.of({ [BUILD_OPERATION]: member.operation })
-            )
-            .then(sources => new SyncSources(sources)),
+          member.variant !== undefined
+            ? Computable.resolve(new SyncSources([member.variant.set.variantRef(member.variant.name)]))
+            : context
+                .getFileProperty(
+                  contentKey(member.decl),
+                  member.operation === undefined ? BUILD_OVERRIDE : Constraints.of({ [BUILD_OPERATION]: member.operation })
+                )
+                .then(sources => new SyncSources(sources)),
         ])
       ),
     }));
@@ -92,6 +95,8 @@ interface Member {
   readonly operation?: string;
   /** The target the member's content names, where its content is a reference to one whole target and no more. */
   readonly target?: string;
+  /** The variant set and the variant of it the member publishes, where its declared content is a variant set. */
+  readonly variant?: { readonly set: VariantSet; readonly name: string };
 }
 
 /**
@@ -321,8 +326,30 @@ export class SyncRepository extends DefaultNamespace implements TargetSource {
       return files.length === 1 ? files[0] : FileSet.unionAll(...files);
     });
     return content.then(files =>
-      member.assigned.source.package({ destination: member.assigned, content: files }, release, this.publishedTargets())
+      member.assigned.source.package(
+        { destination: member.assigned, content: files, ...variantOf(member) },
+        release,
+        this.publishedTargets(),
+        this.publishedVariants()
+      )
     );
+  }
+
+  /** @return the coordinates the whole release publishes each variant set at, one per variant, by the set's name and by each variant's. */
+  private publishedVariants(): Map<string, RepositoryPublishRef[]> {
+    const bySet = new Map<VariantSet, RepositoryPublishRef[]>();
+    for (const { variant, assigned } of this.table.values()) {
+      if (variant !== undefined) {
+        bySet.set(variant.set, [...(bySet.get(variant.set) ?? []), assigned]);
+      }
+    }
+    const variants = new Map<string, RepositoryPublishRef[]>();
+    for (const [set, coordinates] of bySet) {
+      for (const name of [set.name, ...set.variants.keys()]) {
+        variants.set(name, coordinates);
+      }
+    }
+    return variants;
   }
 
   /** @return the targets the whole release publishes: for each declared member that names one ({@link Member.target}), that target's name with the member's coordinate. */
@@ -351,6 +378,44 @@ function members(context: TargetContext): Computable<Map<string, Member>> {
     });
 }
 
+/** @return the variant `member` publishes, as its destination is given it ({@link PublishMember.variant}), where it publishes one. */
+function variantOf(member: Member): { variant?: PublishMember["variant"] } {
+  const variant = member.variant === undefined ? undefined : member.variant.set.variants.get(member.variant.name);
+  return variant === undefined
+    ? {}
+    : { variant: { configuration: variant.configuration, ...(variant.guard === undefined ? {} : { guard: variant.guard }) } };
+}
+
+/** @return the variant set `sources` name whole, where they name one and nothing else. */
+function variantSetOf(sources: ReadonlyArray<SourceRef>): VariantSet | undefined {
+  const [only, ...others] = sources;
+  return others.length === 0 && only instanceof NamespaceRef && only.namespace instanceof VariantSet ? only.namespace : undefined;
+}
+
+/**
+ * Make the members `member`, whose content is the variant set `set`, publishes:
+ * one per variant, at the coordinate its destination gives it
+ * ({@link RepositoryWriter.variantRef}). Throws where the destination
+ * publishes no variant set, or refuses a variant's name.
+ */
+function variantMembers(member: Member, set: VariantSet): Array<[string, Member]> {
+  const { assigned, decl } = member;
+  const writer = assigned.source;
+  if (writer.variantRef === undefined) {
+    throw new NameResolutionError(decl.name, declPosn(decl), undefined, `'${assigned.toString()}' cannot publish a variant set`);
+  }
+  return [...set.variants.keys()].sort(compareText).map((name): [string, Member] => {
+    let variantAssigned: RepositoryPublishRef;
+    try {
+      variantAssigned = writer.variantRef!(assigned, name);
+    } catch (err) {
+      const error = toError(err);
+      throw new NameResolutionError(decl.name, declPosn(decl), undefined, error.message).withHelp(helpOf(error));
+    }
+    return [variantAssigned.toString(), { assigned: variantAssigned, decl, content: `${member.content} ${name}`, variant: { set, name } }];
+  });
+}
+
 /**
  * Record on each of `declared` the target its content names ({@link
  * Member.target}), and add the attachments each member's repository publishes
@@ -363,12 +428,24 @@ function attachmentsOf(context: TargetContext, declared: Map<string, Member>): C
   return Computable.forAll(
     entries.map(([, member]) => context.getFileProperty(contentKey(member.decl), BUILD_OVERRIDE)),
     (...contents: SourceRef[][]) => {
-      const table = new Map(
-        entries.map(([coordinate, member], index): [string, Member] => [
-          coordinate,
-          { ...member, target: soleWholeTarget(contents[index])?.name },
-        ])
-      );
+      const table = new Map<string, Member>();
+      entries.forEach(([coordinate, member], index) => {
+        const set = variantSetOf(contents[index]);
+        const made: Array<[string, Member]> =
+          set === undefined ? [[coordinate, { ...member, target: soleWholeTarget(contents[index])?.name }]] : variantMembers(member, set);
+        for (const [key, each] of made) {
+          const clash = table.get(key) ?? (set !== undefined ? declared.get(key) : undefined);
+          if (clash !== undefined && clash !== member) {
+            throw new NameResolutionError(
+              each.decl.name,
+              declPosn(each.decl),
+              undefined,
+              `'${key}' is already published by this sync (declared as '${clash.decl.name.toDisplayString()}')`
+            );
+          }
+          table.set(key, each);
+        }
+      });
       /* Each attachment a member's destination adds, with whether a rule builds the
        * member's target under the attachment's operation. */
       const candidates = [...table.values()].flatMap(member =>

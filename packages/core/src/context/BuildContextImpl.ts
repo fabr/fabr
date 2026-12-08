@@ -821,7 +821,7 @@ export class BuildContextImpl implements InternalBuildContext {
   }
 
   /** @return true if each key of `guard` has a value its pattern matches, otherwise false. */
-  private guardAdmits(guard: readonly NameConstraint[] | undefined, stack?: IDependencyStack): Computable<boolean> {
+  public guardAdmits(guard: readonly NameConstraint[] | undefined, stack?: IDependencyStack): Computable<boolean> {
     if (!guard) {
       return Computable.resolve(true);
     }
@@ -1537,11 +1537,12 @@ export class BuildContextImpl implements InternalBuildContext {
   public lookupWildcardProperties(
     props: IPropertyDecl[],
     stack?: IDependencyStack,
-    callerOverrides?: Constraints
+    callerOverrides?: Constraints,
+    deferGuards = false
   ): Computable<{ key: Name; decl: IPropertyDecl }[]> {
     const context = this.getContextWithOverrides(callerOverrides);
     return Computable.forAll(
-      props.map(prop => context.inFile(prop.source.file).guardAdmits(prop.name.getConstraints(), stack)),
+      props.map(prop => (deferGuards ? Computable.resolve(true) : context.inFile(prop.source.file).guardAdmits(prop.name.getConstraints(), stack))),
       (...admitted: boolean[]) => props.filter((_, i) => admitted[i])
     ).then(members =>
       Computable.forAll(

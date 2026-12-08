@@ -50,6 +50,8 @@ import {
   PublishableFileSet,
   publishesNothingFor,
   PublishMember,
+  helpOf,
+  toError,
   PublishStatus,
   readJsonFile,
   RepositoryImplementation,
@@ -98,7 +100,9 @@ import {
   tarballBasename,
   unsupportedPlatformReason,
   versionMetadataOf,
+  NpmGates,
   NpmPlatform,
+  guardGatesOf,
   tripleToNpm,
 } from "./NPMProtocol";
 import { declaredDependencies, memberDependencies, rewriteManifest, unresolvableDependencies } from "./PackageJson";
@@ -141,6 +145,70 @@ function uniqueTargets(targets: ReadonlyMap<string, readonly RepositoryPublishRe
       return distinct.size === 1 ? ([target, [...distinct.values()][0]] as const) : undefined;
     })
   );
+}
+
+/**
+ * Give `manifest`, the package `name` built for a variant of a set, the gates
+ * that select it ({@link PublishMember.variant}). A guarded variant's are
+ * where its guard admits ({@link guardGatesOf}) and its build runs: each of
+ * its guard's gates narrowed to the values read off its content, where its
+ * content states any. An unguarded one's are those read off its content, its
+ * configuration setting nothing but `TARGET`. Throws where npm cannot express
+ * the selection, or the guard admits nowhere the build runs.
+ */
+function withVariantGates(manifest: Record<string, unknown>, name: string, variant: PublishMember["variant"]): Record<string, unknown> {
+  if (variant === undefined) {
+    return manifest;
+  }
+  const refused = (error: unknown): never => {
+    const reason = toError(error);
+    throw new FabrError(`cannot publish ${name}: ${reason.message}`).withHelp(helpOf(reason));
+  };
+  if (variant.guard === undefined) {
+    const other = variant.configuration.find(([key]) => key !== "TARGET");
+    if (other !== undefined) {
+      refused(
+        new FabrError(`npm cannot publish a variant selected by ${other[0]}`).withHelp(
+          "guard the variant on TARGET (`name<TARGET=…> = …`), which then selects it alone"
+        )
+      );
+    }
+    return manifest;
+  }
+  let gates: NpmGates;
+  try {
+    gates = guardGatesOf(variant.guard);
+  } catch (error) {
+    return refused(error);
+  }
+  const gated: Record<string, unknown> = { ...manifest };
+  for (const field of ["os", "cpu", "libc"] as const) {
+    const allowed = gates[field];
+    const built = gateList(manifest[field]);
+    /* npm's gates list values, or exclude them with `!`. */
+    const listed = built.filter(value => !value.startsWith("!"));
+    const excluded = built.filter(value => value.startsWith("!")).map(value => value.substring(1));
+    const published =
+      built.length === 0 || allowed === undefined
+        ? (allowed ?? (built.length === 0 ? undefined : built))
+        : allowed.filter(value => (listed.length === 0 || listed.includes(value)) && !excluded.includes(value));
+    if (published !== undefined && published.length === 0) {
+      throw new FabrError(`cannot publish ${name}: its guard admits no ${field} it was built for (${built.join(", ")})`).withHelp(
+        "guard the variant on the platform its reference builds it for"
+      );
+    }
+    if (published === undefined) {
+      delete gated[field];
+    } else {
+      gated[field] = published;
+    }
+  }
+  return gated;
+}
+
+/** @return a manifest gate's values: a list's strings, or a bare string as one. */
+function gateList(gate: unknown): string[] {
+  return typeof gate === "string" ? [gate] : Array.isArray(gate) ? gate.filter((value): value is string => typeof value === "string") : [];
 }
 
 /**
@@ -245,6 +313,16 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
     return new PackagePublishRef(this, this.format.parsePublishCoordinate(name));
   }
 
+  /** Get the coordinate of the variant `variant` of a set published at `destination`: the package of the variant's name at `destination`'s version. */
+  public variantRef(destination: RepositoryPublishRef, variant: string): RepositoryPublishRef {
+    const { version } = packageCoordinateOf(destination);
+    return new PackagePublishRef(
+      this,
+      this.format.parsePublishCoordinate(Name.fromLiteral(`${variant}:${version}`)),
+      destination.repositoryName
+    );
+  }
+
   /* Get the run's NPMAuth, loaded once per run and shared by every
    * NPMRepository through the js plugin context. */
   private npmAuth(): Computable<NPMAuth> {
@@ -272,7 +350,8 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
   public package(
     member: PublishMember,
     release: readonly RepositoryPublishRef[],
-    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map()
+    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map(),
+    variants: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map()
   ): Computable<PublishableFileSet> {
     /* The release's coordinates at any repository whose format is
      * NPM_FORMAT, this one or another, each with the name and version it
@@ -294,13 +373,23 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
       ...[...published].map(([target, { name }]): [string, string] => [target, name]),
       ...npmRelease.map(({ name }): [string, string] => [name, name]),
     ]);
-    return this.packageMember(member, coMembers, memberNames);
+    /* Each variant set's packages at npm registries, by the set's name and each variant's. */
+    const variantPackages = new Map(
+      [...variants].map(([name, coordinates]): [string, NpmPublishIdentity[]] => [
+        name,
+        packageCoordinates(coordinates)
+          .filter(coordinate => isRepositoryReader(coordinate.source) && coordinate.source.format === NPM_FORMAT)
+          .map(({ name, version }) => ({ name, version })),
+      ])
+    );
+    return this.packageMember(member, coMembers, memberNames, variantPackages);
   }
 
   private packageMember(
     member: PublishMember,
     coMembers: ReadonlyMap<string, NpmPublishIdentity>,
-    memberNames: ReadonlyMap<string, string>
+    memberNames: ReadonlyMap<string, string>,
+    variantPackages: ReadonlyMap<string, readonly NpmPublishIdentity[]>
   ): Computable<PublishableFileSet> {
     const identity = packageCoordinateOf(member.destination);
     const { content } = member;
@@ -309,7 +398,7 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
         throw new FabrError(`cannot publish ${identity.name}: the built package has no package.json`);
       }
       return readJsonFile(manifestFile, toJsonObject).then(built => {
-        const manifest = rewriteManifest(built, identity, coMembers);
+        const manifest = withVariantGates(rewriteManifest(built, identity, coMembers, variantPackages), identity.name, member.variant);
         const dangling = unresolvableDependencies(manifest);
         if (dangling.length > 0) {
           throw new FabrError(

@@ -286,6 +286,84 @@ publishes `"widgets": "npm:@acme/widgets@^1.2.0"`.
 A sibling depended on under another name (`deps = @acme/core -> core;`) is required the same way,
 as an npm alias: `"core": "npm:@acme/core@^1.4.0"`.
 
+### A program for several platforms
+
+A native program published on npm, such as esbuild, swc or Biome, is usually split into one
+package per platform, each holding that platform's binary and stating its `os` and `cpu`, and a
+package of JavaScript that lists them all as `optionalDependencies`. npm installs only the
+platform package whose `os` and `cpu` match the machine. In fabr you declare the platforms once,
+as a `variants` set, and the release expands it:
+
+```
+go_program mytool { srcs = example.com/mytool; }
+
+# The package for one platform: the binary, built for whatever TARGET it is built for.
+js_package mytool-bin { resources = mytool:* -> bin/*; }
+
+variants mytool-native {
+  @acme/mytool-linux-x64    = mytool-bin<TARGET=x86_64-unknown-linux-gnu>;
+  @acme/mytool-darwin-arm64 = mytool-bin<TARGET=aarch64-apple-macosx>;
+  @acme/mytool-win32-x64    = mytool-bin<TARGET=x86_64-pc-windows-msvc>;
+}
+
+js_package @acme/mytool { srcs = src:**/*.ts; deps = mytool-native; }
+
+sync release {
+  @npm:@acme/mytool:${VERSION}        = @acme/mytool<BUILD_TYPE=release>;
+  @npm:@acme/mytool-native:${VERSION} = mytool-native<BUILD_TYPE=release>;
+}
+```
+
+- **Each variant is published as a package of its own name**, at the entry's version: the entry
+  for `mytool-native` publishes `@acme/mytool-linux-x64`, `@acme/mytool-darwin-arm64` and
+  `@acme/mytool-win32-x64`, and no package named `@acme/mytool-native`. Each states the `os` and
+  `cpu` read off its binary (see [Native code](#native-code)).
+- **A dependency on the set becomes `optionalDependencies`** on every variant, at the exact version
+  published: `@acme/mytool` requires `"@acme/mytool-linux-x64": "1.4.0"` and the others. The
+  variants are uploaded before it.
+- **Your package's code finds the binary** by resolving whichever of its optional dependencies is
+  installed, as esbuild's does. Inside the project, the dependency is on the set's name
+  (`mytool-native`), so look that name up too.
+- **In the project, a dependency on the set is the variant built for its own platform.** Building
+  `@acme/mytool` on an Apple silicon Mac uses `@acme/mytool-darwin-arm64`, and only that variant
+  is built. A variant matches where its `TARGET` is a platform the dependent's runs: the same
+  architecture and operating system, an OS version no later than the dependent's
+  (`aarch64-apple-macosx` matches `aarch64-apple-macosx15.0`), and the same C library, or none for
+  a static program. A variant may set other properties too (`<BUILD_TYPE=release>`); each must
+  equal the dependent's.
+- **Platforms are a closed list.** Building for a `TARGET` no variant matches is an error naming
+  the variants; add one for that platform.
+
+A guard on a variant's name chooses it instead, apart from how it is built, so the variant's
+reference can set properties that select nothing:
+
+```
+variants mytool-native {
+  @acme/mytool-linux-x64<TARGET=x86_64-*-linux-[gm]*> = mytool-bin<TARGET=x86_64-unknown-linux-musl, BUILD_TYPE=release>;
+  @acme/mytool-darwin-arm64<TARGET=aarch64-apple-*>    = mytool-bin<TARGET=aarch64-apple-macosx, BUILD_TYPE=release>;
+}
+```
+
+- **In the project, a dependent gets the variant whose guard admits its configuration**, as any
+  [guard](/reference/syntax/#guarded-properties) is judged; two admitting it is an error. A variant with no
+  guard is chosen by what its reference sets, as above.
+- **Published, a variant states where its guard admits and its build runs:** the `os`, `cpu` and
+  `libc` its guard admits, narrowed to those read off its binary. The guard above publishes the
+  musl build as `os: [linux], cpu: [x64]`: a static build runs on glibc too. A guard that admits
+  nowhere the build runs is an error, as is a guard on its own build's platform that rejects it.
+- **npm can publish a guard on `TARGET` alone**, and only one that admits every combination of
+  the `os` and `cpu` values it admits. A guard on another property, or on an unguarded variant's
+  reference (`<…, STAGE=1>` with no guard), is refused when the set is published.
+- **Write `TARGET` guards against canonical triples**, as fabr prints them
+  (`x86_64-unknown-linux-gnu`, `aarch64-apple-macosx`). A guard matches the spelling, so
+  `x86_64-*-linux*` also admits Android, `x86_64-unknown-linux-android`; write
+  `x86_64-*-linux-[gm]*` for Linux with glibc or musl alone.
+
+`<BUILD_TYPE=release>` on the set's entry builds every variant as a release build, as on any other
+entry. `fabr build release` builds every platform's binary from one machine wherever the toolchain
+can cross-compile, as Go's does. Give each variant a different platform: npm tells the packages
+apart only by their `os`, `cpu` and `libc`, and installs every one that matches.
+
 ### Versions
 
 The version is whatever the entry says. Keeping it in a property, as `${VERSION}` above, lets one
@@ -474,6 +552,8 @@ can publish to several registries.
 - **Dist-tags.** Every publish becomes `latest`. Publishing a prerelease or a patch to an old
   release line moves `latest` to it.
 - **A one-time password from a flag or environment variable.** Use a token that doesn't need one.
+- **Publishing a variant set to Maven.** A Maven release refuses a `variants` entry
+  (`'…' cannot publish a variant set`).
 
 ## Troubleshooting
 
@@ -491,4 +571,7 @@ can publish to several registries.
 | `Fulcio at … failed`, `Rekor at … failed` | Signing the provenance statement failed; the package wasn't published | Run the release again. |
 | `none of the job's identity tokens is for '…'` | No token the job was given was issued for that audience | Issue one with the audience the message names. |
 | `requires a second factor (2FA), and this run has no terminal` | A token that needs a one-time password, used in CI | Use a token that publishes unattended. |
+| `x has no variant for TARGET=…` | The project is built for a platform the `variants` set has no variant for | Add a variant for that platform, or build for one the set has. |
+| `x has several variants for TARGET=…` | Two variants both match the platform | Give each variant a configuration no other matches. |
+| `'…' cannot publish a variant set` | A `variants` entry in a release to a registry that can't publish one | Publish the set to npm. |
 | The published package has `.js.map` files containing sources | The `sync` entry doesn't require a release build | Write `<BUILD_TYPE=release>` on the entry's target. |

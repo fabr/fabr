@@ -1637,12 +1637,14 @@ export function resolveListsFor(
   /* What a written source opens to, or, where it is left out, why: a target
    * whose own resolution answers that it has none in this configuration. */
   const wired = (written: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[] | MissingEntry> => {
-    const opened = opening(written, extracts, read);
-    return !skipMissing || !(written instanceof TargetRef)
+    /* A namespace named whole is taken as its root target, where it has one (a variant set, a catalog, a release). */
+    const target = written instanceof NamespaceRef ? builtWhole(written) : written;
+    const opened = opening(target, extracts, read);
+    return !skipMissing || !(target instanceof TargetRef)
       ? opened
       : opened.catch((failure: Error): Computable<MissingEntry> =>
           /* The target's own resolution by its source, which the opening reached, says whether it was that. */
-          written.source.resolvedTarget(written.name).then(
+          target.source.resolvedTarget(target.name).then(
             (): never => {
               throw failure;
             },
@@ -1650,14 +1652,12 @@ export function resolveListsFor(
               if (!(error instanceof NoEntryError)) {
                 throw failure;
               }
-              return { reference: written, error };
+              return { reference: target, error };
             }
           )
         );
   };
-  const opening = (written: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[]> => {
-    /* A list read for its files takes a catalog or release named whole as its root target; one read for packages refuses it, as any namespace. */
-    const source = read === "files" && written instanceof NamespaceRef ? builtWhole(written) : written;
+  const opening = (source: SourceRef | Unbuilt, extracts: boolean, read: "files" | undefined): Computable<Opened[]> => {
     return !(source instanceof TargetRef)
       ? Computable.resolve([{ source, reference: source instanceof ResolvableRef ? source : undefined }])
       : read === "files"

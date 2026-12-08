@@ -13,6 +13,7 @@ together and share a version number.
 - BREAKING: fabr cp of a property now expands the property before copying.
 - Flags no longer have a targetdef, they're recognized directly as flags.
 - A version override marker may also follow a rename (`@npm:x:1.0.0 -> y!` is `@npm:x:1.0.0! -> y`).
+- Introduce `variants` for publishing multiple versions of a single target.
 
 @fabr-build/go
 
@@ -21,6 +22,7 @@ together and share a version number.
 @fabr-build/js
 
 - Fix running native binaries directly from an NPM package.
+- Label packages containing native code with the correct platform.
 
 ## Fabr 0.4.5
 

@@ -282,10 +282,12 @@ export abstract class TargetContext {
    * core`). Each comes back as its `key`, the written reference substituted,
    * and its `decl`, whose span positions a per-member error and whose `name`
    * reads the member's content with `getFileProperty`. Nothing is read beyond
-   * the keys. A member whose guard excludes this configuration is left out;
-   * properties the schema declares are not members, and an anonymous target has
-   * none. `${...}` in a key substitutes under `overrides`. */
-  public abstract getWildcardProperties(overrides?: Constraints): Computable<{ key: Name; decl: IPropertyDecl }[]>;
+   * the keys. A member whose guard excludes this configuration is left out,
+   * unless `deferGuards`, which looks up every member and leaves its guard (its
+   * `decl.name`'s constraints) for the caller to judge; properties the schema
+   * declares are not members, and an anonymous target has none. `${...}` in a
+   * key substitutes under `overrides`. */
+  public abstract getWildcardProperties(overrides?: Constraints, deferGuards?: boolean): Computable<{ key: Name; decl: IPropertyDecl }[]>;
 
   /** Look up a COMMAND property's pipelines, substituted, each name carrying
    * its written span (see {@link InternalBuildContext.lookupCommand}). The
@@ -1065,7 +1067,7 @@ export class DeclaredTargetContext extends TargetContext {
     });
   }
 
-  public getWildcardProperties(overrides?: Constraints): Computable<{ key: Name; decl: IPropertyDecl }[]> {
+  public getWildcardProperties(overrides?: Constraints, deferGuards = false): Computable<{ key: Name; decl: IPropertyDecl }[]> {
     /* Every property the targetdef does not declare by name is a member, a
      * reference-shaped name and a bare identifier (`lodash = @npm;`) alike.
      * The schema's `*` entry declares the members' type, not a property named
@@ -1078,11 +1080,12 @@ export class DeclaredTargetContext extends TargetContext {
           this.context.lookupWildcardProperties(
             [...body.written].filter(([key]) => member(key)).flatMap(([, decls]) => decls),
             this.stack,
-            overrides
+            overrides,
+            deferGuards
           ),
           ...[...body.spliced]
             .filter(([key]) => member(key))
-            .map(([, entry]) => entry.context.lookupWildcardProperties([entry.decl], this.stack, overrides)),
+            .map(([, entry]) => entry.context.lookupWildcardProperties([entry.decl], this.stack, overrides, deferGuards)),
         ],
         (...lists: { key: Name; decl: IPropertyDecl }[][]) => lists.flat()
       )

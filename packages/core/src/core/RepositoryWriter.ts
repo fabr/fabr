@@ -54,8 +54,21 @@ export interface RepositoryWriter {
     /** The coordinates the whole release publishes each target of the project
      *  at, by the target's name, for a member whose dependency on a target is
      *  recorded as that target's coordinate. */
-    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
+    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>,
+    /** The coordinates the whole release publishes each variant set at, one
+     *  per variant, by the set's name and by each variant's (see
+     *  {@link variantRef}), for a member whose dependency on a set is
+     *  recorded as its variants' coordinates. */
+    variants?: ReadonlyMap<string, readonly RepositoryPublishRef[]>
   ): Computable<PublishableFileSet>;
+
+  /**
+   * Get the coordinate the variant `variant` of a variant set a sync publishes
+   * at `destination` is published at: npm's, a package of the variant's name at
+   * `destination`'s version. Throws where the variant's name is no valid
+   * address here. Absent, this repository publishes no variant set.
+   */
+  variantRef?(destination: RepositoryPublishRef, variant: string): RepositoryPublishRef;
 
   /**
    * @return the members this repository publishes beside one published at
@@ -102,6 +115,14 @@ export interface PublishMember {
    *  made it, with the dependencies that build bound (a
    *  {@link PackageFileSet}); otherwise its files. */
   readonly content: FileSet;
+  /** Where the member is a variant of a variant set, what selects it, for the
+   *  destination to publish: the guard on its name, each property's pattern,
+   *  where one is written; else the configuration it is built in, each
+   *  property's value. A destination that cannot express it refuses it. */
+  readonly variant?: {
+    readonly guard?: ReadonlyArray<readonly [key: string, pattern: string]>;
+    readonly configuration: ReadonlyArray<readonly [key: string, value: string]>;
+  };
 }
 
 /** The outcome of a successful {@link RepositoryWriter.publish}: uploaded;

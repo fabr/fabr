@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { canonicalizeTargetTriple, hostTriple, splitTargetTriple } from "./Platform";
+import { canonicalizeTargetTriple, hostTriple, splitTargetTriple, tripleAdmits } from "./Platform";
 
 describe("splitTargetTriple", () => {
   it("reads an arch, a vendor, an OS with its version, and an environment", () => {
@@ -93,6 +93,32 @@ describe("canonicalizeTargetTriple", () => {
       expect(canonicalizeTargetTriple(triple)).to.equal(canonicalizeTargetTriple(canonicalizeTargetTriple(triple)));
     }
     expect(canonicalizeTargetTriple("x86_64-pc-windows-msvc")).to.equal("x86_64-pc-windows-msvc");
+  });
+});
+
+describe("tripleAdmits", () => {
+  it("admits a build for the same arch and OS, whatever the vendor", () => {
+    expect(tripleAdmits("x86_64-unknown-linux-gnu", "x86_64-pc-linux-gnu")).to.equal(true);
+    expect(tripleAdmits("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")).to.equal(false);
+    expect(tripleAdmits("x86_64-unknown-linux-gnu", "x86_64-unknown-freebsd")).to.equal(false);
+  });
+
+  it("admits a build naming no OS version, or one no later than the target's", () => {
+    expect(tripleAdmits("aarch64-apple-macosx", "aarch64-apple-macosx15.0")).to.equal(true);
+    expect(tripleAdmits("aarch64-apple-macosx13.0", "aarch64-apple-macosx15.0")).to.equal(true);
+    expect(tripleAdmits("aarch64-apple-macosx15.1", "aarch64-apple-macosx15.0")).to.equal(false);
+  });
+
+  it("admits a build for an Android API level no later than the target's, and keeps OSes ending in a digit apart", () => {
+    expect(tripleAdmits("aarch64-linux-android21", "aarch64-linux-android24")).to.equal(true);
+    expect(tripleAdmits("aarch64-linux-android24", "aarch64-linux-android21")).to.equal(false);
+    expect(tripleAdmits("wasm32-wasip1", "wasm32-wasip2")).to.equal(false);
+  });
+
+  it("admits a build naming no environment, or the target's", () => {
+    expect(tripleAdmits("x86_64-unknown-linux", "x86_64-unknown-linux-musl")).to.equal(true);
+    expect(tripleAdmits("x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl")).to.equal(true);
+    expect(tripleAdmits("x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu")).to.equal(false);
   });
 });
 

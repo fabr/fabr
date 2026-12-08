@@ -23,7 +23,7 @@ import type { Computable } from "../core/Computable";
 import type { FileSet, FileSource } from "../core/FileSet";
 import type { NamespaceRef } from "../core/NamespaceRef";
 import type { IncompleteRef } from "../core/IncompleteRef";
-import type { Name } from "../core/Name";
+import type { Name, NameConstraint } from "../core/Name";
 import type { Materialized, Namespace, SourceRef } from "../core/Namespace";
 import type { Credential } from "../core/Credential";
 import type { ResolvedNode } from "../core/PackageFileSet";
@@ -315,13 +315,19 @@ export interface InternalBuildContext extends BuildContext {
    * Look up a target's wildcard properties: of `props`, the declarations
    * whose guard admits this configuration under `callerOverrides`, each with
    * its key substituted. A member's guard decides whether it exists here;
-   * members are never combined.
+   * members are never combined. With `deferGuards`, every declaration is
+   * looked up, its guard left for the caller to judge ({@link guardAdmits}).
    */
   lookupWildcardProperties(
     props: IPropertyDecl[],
     stack?: IDependencyStack,
-    callerOverrides?: Constraints
+    callerOverrides?: Constraints,
+    deferGuards?: boolean
   ): Computable<{ key: Name; decl: IPropertyDecl }[]>;
+
+  /** @return true if every key of `guard` has a value in this configuration
+   *  its pattern matches, as a declaration's guard is judged, otherwise false. */
+  guardAdmits(guard: readonly NameConstraint[] | undefined, stack?: IDependencyStack): Computable<boolean>;
 
   /**
    * Look up a COMMAND property's stages, with every name in them substituted

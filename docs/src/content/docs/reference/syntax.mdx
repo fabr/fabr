@@ -148,11 +148,12 @@ line alike. To use a program installed on your machine, name it through
 [`@host`](#programs-on-your-machine) instead. A name that is both a target and a directory means
 the target; write `./name` for the directory.
 
-A registry or catalog named on its own, as in `deps = @npm;`, names no package or files, and is an
-error (`'@npm' names a repository, not a package or files`). Name what you want from it:
+A registry named on its own, as in `deps = @npm;`, names no package or files, and is an error
+(`'@npm' names a repository, not a package or files`). Name what you want from it:
 `@npm:lodash:4.17.21`. The [`ls` command](/reference/command-line/#ls) is the exception, listing
-what some repositories contain, as is [`deps`](/reference/command-line/#deps) of a catalog, which
-shows what the catalog pins.
+what some repositories contain. A catalog or release named on its own stands for what building it
+yields: a catalog every package it pins, and [`deps`](/reference/command-line/#deps) of a catalog
+shows them.
 
 ### Globbing
 

@@ -131,6 +131,85 @@ export function canonicalizeTargetTriple(triple: string): string {
 }
 
 /**
+ * @return true if a build for the platform `built` runs on the platform
+ * `target` names, otherwise false: their arches and OSes are the same, the
+ * OS version `built` names (`macosx13.0`) is no later than the one `target`
+ * names, where both name one, and `built` names no environment or the one
+ * `target` does, its version (Android's API level, `android21`) no later.
+ * Vendors are not compared.
+ */
+export function tripleAdmits(built: string, target: string): boolean {
+  const b = splitTargetTriple(built);
+  const t = splitTargetTriple(target);
+  const runsOn = (mine: Versioned, theirs: Versioned): boolean =>
+    mine.name === theirs.name &&
+    (mine.version === undefined || theirs.version === undefined || compareVersions(mine.version, theirs.version) <= 0);
+  return (
+    b.arch === t.arch &&
+    runsOn(versionedOf(b.os, DOTTED_VERSION), versionedOf(t.os, DOTTED_VERSION)) &&
+    (b.environment === undefined ||
+      runsOn(versionedOf(b.environment, ANDROID_LEVEL), versionedOf(t.environment, ANDROID_LEVEL)))
+  );
+}
+
+/** A triple field's name, and the version written after it where it has one. */
+interface Versioned {
+  readonly name: string | undefined;
+  readonly version?: number[];
+}
+
+/** An OS field's version: a dotted one after its name (`macosx15.0`, `freebsd14.1`); a name ending in a digit alone (`wasip1`) is a name. */
+const DOTTED_VERSION = /^(.*?)(\d+(?:\.\d+)+)$/;
+/** An Android environment's API level (`android21`, `androideabi24`). */
+const ANDROID_LEVEL = /^(androideabi|android)(\d+)$/;
+
+/** Split a triple field into its name and the version `pattern` finds after it. */
+function versionedOf(field: string | undefined, pattern: RegExp): Versioned {
+  const match = field === undefined ? null : pattern.exec(field);
+  return match === null ? { name: field } : { name: match[1], version: match[2].split(".").map(part => parseInt(part, 10)) };
+}
+
+/** Compare two dotted versions component by component, a missing component as 0. */
+function compareVersions(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const difference = (a[i] ?? 0) - (b[i] ?? 0);
+    if (difference !== 0) {
+      return difference;
+    }
+  }
+  return 0;
+}
+
+/** The canonical triples of the Linux arches fabr knows, by the environments each is built with. */
+const LINUX_ARCHES: ReadonlyArray<readonly [arch: string, environments: readonly string[]]> = [
+  ...["x86_64", "i686", "aarch64", "aarch64_be", "powerpc", "powerpc64", "powerpc64le", "riscv32", "riscv64", "s390x"].map(
+    arch => [arch, ["gnu", "musl"]] as const
+  ),
+  ...["mips", "mipsel", "mips64", "mips64el", "loongarch64", "sparc", "sparcv9", "m68k"].map(arch => [arch, ["gnu"]] as const),
+  ...["arm", "armeb", "armv7"].map(arch => [arch, ["gnueabi", "gnueabihf", "musleabi", "musleabihf"]] as const),
+];
+
+/**
+ * Get every platform triple fabr knows, each in its canonical spelling
+ * ({@link canonicalizeTargetTriple}): the platforms a guard on `TARGET` is
+ * published for by matching it against each. A Linux arch is listed with its
+ * environments and with none (a static build), an Apple one with no OS
+ * version.
+ */
+export function knownTargetTriples(): string[] {
+  return [
+    ...LINUX_ARCHES.flatMap(([arch, environments]) => [
+      `${arch}-unknown-linux`,
+      ...environments.map(environment => `${arch}-unknown-linux-${environment}`),
+    ]),
+    ...["aarch64", "armv7", "x86_64", "i686"].map(arch => `${arch}-unknown-linux-android`),
+    ...["x86_64", "aarch64", "arm64e"].map(arch => `${arch}-apple-macosx`),
+    ...["x86_64", "i686", "aarch64"].flatMap(arch => [`${arch}-pc-windows-msvc`, `${arch}-pc-windows-gnu`]),
+    ...["freebsd", "openbsd", "netbsd"].flatMap(os => ["x86_64", "aarch64", "i686"].map(arch => `${arch}-unknown-${os}`)),
+  ];
+}
+
+/**
  * Get the platform triple of the machine fabr is running on (the value of
  * `HOST`), from `process.arch` and `process.platform`, the Darwin kernel
  * version and the linux libc, without starting a process: such as

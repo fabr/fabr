@@ -245,6 +245,25 @@ targetdef sync {
 }
 
 #
+# Variants of one package, each the same package built for a configuration of
+# its own, usually a platform:
+#
+#     variants mytool-native {
+#         mytool-linux-x64    = mytool-bin<TARGET=x86_64-unknown-linux-gnu>;
+#         mytool-darwin-arm64 = mytool-bin<TARGET=aarch64-apple-macosx>;
+#     }
+#
+# A dependency on the set (`deps = mytool-native;`) is the variant whose guard
+# admits the dependent's configuration (`mytool-linux-x64<TARGET=x86_64-*-linux*> =
+# …`), or, for a variant with no guard, whose reference sets the dependent's
+# value of each property it sets, for `TARGET` a platform its build runs on.
+# One variant must match. `mytool-native:mytool-linux-x64` is one variant.
+#
+targetdef variants {
+    * = PACKAGES;
+}
+
+#
 # A set of files to download, each with the integrity hash its contents must
 # match:
 #
@@ -327,6 +346,7 @@ rule zip z<BUILD_OPERATION=build> = @fabr-build/core:rules/BuildZip;
 
 repository catalog = @fabr-build/core:rules/CatalogRepository;
 repository sync = @fabr-build/core:rules/SyncRepository;
+repository variants = @fabr-build/core:rules/VariantsRepository;
 repository fetch = @fabr-build/core:rules/FetchSource;
 repository repository_group = @fabr-build/core:rules/RepositoryGroup;
 repository fabr_home = @fabr-build/core:rules/FabrHome;

@@ -32,6 +32,7 @@ import {
   ExpectedDigest,
   IProjection,
   isCanonicalFileName,
+  globMatcher,
   isJsonObject,
   markerOf,
   Name,
@@ -57,6 +58,7 @@ import {
   ITaskReport,
   PublishStatus,
   SILENT_REPORT,
+  knownTargetTriples,
   splitTargetTriple,
 } from "@fabr-build/core";
 import { otpChallengeOf, OtpProvider } from "./NPMAuth";
@@ -217,6 +219,55 @@ export function platformGatesOf(triples: ReadonlyArray<string>): { os: string[];
     return undefined;
   }
   const libcs = new Set(platforms.map(platform => platform.libc));
+  const [libc] = libcs;
+  return { os, cpu, ...(libcs.size === 1 && libc !== undefined ? { libc: [libc] } : {}) };
+}
+
+/** A package's os/cpu/libc gates, each a list of npm's values; a gate absent admits every value. */
+export interface NpmGates {
+  readonly os: string[];
+  readonly cpu: string[];
+  readonly libc?: string[];
+}
+
+/**
+ * Get the gates that publish a variant selected by `guard`, the patterns of
+ * the guard on its name: its `TARGET` pattern matched against every triple
+ * fabr knows ({@link knownTargetTriples}), and what it admits in npm's terms.
+ * Every pairing of the admitted `os` and `cpu` values must be admitted, npm's
+ * gates being independent lists; the `libc` gate is written where every
+ * platform admitted is Linux and all name one. Throws where the guard constrains anything but
+ * `TARGET`, admits no platform npm names, or admits a set npm cannot state.
+ */
+export function guardGatesOf(guard: ReadonlyArray<readonly [key: string, pattern: string]>): NpmGates {
+  const other = guard.find(([key]) => key !== "TARGET");
+  if (other !== undefined) {
+    throw new FabrError(`npm cannot publish a variant selected by ${other[0]}`).withHelp(
+      "npm selects packages by `os`, `cpu` and `libc` alone: guard the variant on TARGET only"
+    );
+  }
+  const shown = guard.map(([key, pattern]) => `${key}=${pattern}`).join(", ");
+  const matchers = guard.map(([, pattern]) => globMatcher(pattern));
+  const admitted = knownTargetTriples().filter(triple => matchers.every(matches => matches(triple)));
+  const platforms = admitted
+    .map(triple => ({ ...tripleToNpm(triple), libc: splitTargetTriple(triple).environment === undefined ? undefined : tripleToNpm(triple).libc }))
+    .filter(platform => platform.os !== undefined && platform.cpu !== undefined);
+  if (platforms.length === 0) {
+    throw new FabrError(`the guard <${shown}> admits no platform npm can name`).withHelp(
+      "write it against canonical triples, as fabr prints them (x86_64-unknown-linux-gnu, aarch64-apple-macosx)"
+    );
+  }
+  const os = [...new Set(platforms.map(platform => platform.os!))].sort();
+  const cpu = [...new Set(platforms.map(platform => platform.cpu!))].sort();
+  const pairs = new Set(platforms.map(platform => `${platform.os} ${platform.cpu}`));
+  const missing = os.flatMap(each => cpu.map(arch => `${each} ${arch}`)).filter(pair => !pairs.has(pair));
+  if (missing.length > 0) {
+    throw new FabrError(`npm cannot publish the guard <${shown}>: it admits ${[...pairs].sort().join(", ")} but not ${missing.join(", ")}`).withHelp(
+      "npm's os and cpu are independent lists: guard each variant on platforms that are every combination of their own"
+    );
+  }
+  /* npm refuses a package with a libc gate on any platform but Linux. */
+  const libcs = new Set(platforms.map(platform => (platform.os === "linux" ? platform.libc : undefined)));
   const [libc] = libcs;
   return { os, cpu, ...(libcs.size === 1 && libc !== undefined ? { libc: [libc] } : {}) };
 }
