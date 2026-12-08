@@ -18,6 +18,8 @@
  */
 
 import { expect } from "chai";
+import * as fs from "fs";
+import * as path from "path";
 import { FabrResult, runFabr } from "./harness";
 
 /* `generate` as a command pipeline: commands are fabr runnables,
@@ -36,6 +38,32 @@ const WRITER = "plugin @fabr-build/js;\njs_script writer { entry = src:writer.js
 const WRITER_FILES = { "src/writer.js": "require('fs').writeFileSync('made.txt','content\\n');\n" };
 
 describe("e2e: generate command pipelines", () => {
+  it("starts a slot server where none answers, and takes the pipeline's slot from it", function () {
+    if (process.platform === "win32") {
+      /* The server's path there is a named pipe, not a file to look for. */
+      return;
+    }
+    /* In /tmp: a socket's path must be short. */
+    const dir = fs.mkdtempSync("/tmp/fabr-e2e-slots-");
+    try {
+      const socket = path.join(dir, "slots.sock");
+      const result = runFabr(
+        { "PROJECT.fabr": TOOLS + "generate g { run = emit > out.txt; }\n", ...TOOL_FILES },
+        ["cat", "g:out.txt"],
+        undefined,
+        undefined,
+        { FABR_SOCKET: "", FABR_SLOT_SERVER: socket }
+      );
+      expect(result.status).to.equal(0);
+      expect(result.stdout).to.equal("hello\n");
+      expect(result.stderr).not.to.contain("not shared");
+      expect(fs.readFileSync(path.join(dir, "fabr-slots-v1.log"), "utf8")).to.contain(`listening at ${socket}`);
+    } finally {
+      /* The server exits once its socket is gone. */
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("captures a command's stdout as content ('> name')", () => {
     const result = runFabr({ "PROJECT.fabr": TOOLS + "generate g { run = emit > out.txt; }\n", ...TOOL_FILES }, ["cat", "g:out.txt"]);
     expect(result.status).to.equal(0);

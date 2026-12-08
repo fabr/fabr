@@ -54,6 +54,13 @@ const NODE = process.execPath;
 /** True on Windows, where a process can be sent no signal, only terminated. */
 const WINDOWS = process.platform === "win32";
 const CHILD_PATH = [path.dirname(NODE), "/usr/bin", "/bin", process.env.PATH].filter(Boolean).join(path.delimiter);
+/** The variables saying where fabr takes its process slots from: under `fabr test`, `FABR_SOCKET`
+ * names the socket of the fabr running the tests, whose slots each fabr a test starts shares;
+ * otherwise slots are not shared. */
+const SLOT_ENV: Record<string, string> = process.env.FABR_SOCKET
+  ? { FABR_SOCKET: process.env.FABR_SOCKET }
+  : /* Not under fabr: no per-user slot server, which may be another build's of fabr. */
+    { FABR_SLOT_SERVER: "off" };
 
 /** `it`, or `it.skip` where this host has no POSIX shell (`/bin/sh`, or `sh` on
  *  PATH): for a test of what runs one, the `script` rule or `fabr shell`. */
@@ -270,7 +277,7 @@ export function runFabrSequence(
 function spawnFabr(cwd: string, args: string[], env?: Record<string, string>, timeoutMs = 180_000): FabrResult {
   const result = spawnSync(NODE, [FABR, ...args], {
     cwd,
-    env: { PATH: CHILD_PATH, FABR_CACHE_DIR: CACHE_DIR, ...env },
+    env: { PATH: CHILD_PATH, FABR_CACHE_DIR: CACHE_DIR, ...SLOT_ENV, ...env },
     encoding: "utf8",
     /* stdin from /dev/null: these runs are non-interactive, so a fabr verb that
      * spawns a stdin-reading child with inherited stdio (`fabr shell`'s shell)
@@ -310,7 +317,7 @@ export function runFabrClosingStream(
   writeFixture(dir, files);
   const child = spawn(NODE, [FABR, ...args], {
     cwd: dir,
-    env: { PATH: CHILD_PATH, FABR_CACHE_DIR: CACHE_DIR },
+    env: { PATH: CHILD_PATH, FABR_CACHE_DIR: CACHE_DIR, ...SLOT_ENV },
     stdio: ["ignore", "pipe", "pipe"],
   });
   /* Capture the stream we're leaving open; close the other's read end so the
@@ -537,7 +544,7 @@ export function startFabrWatch(files: Record<string, string>, args: string[], en
   installWatchReaper();
   const child: ChildProcess = spawn(NODE, [FABR, ...args], {
     cwd: dir,
-    env: { PATH: CHILD_PATH, FABR_CACHE_DIR: cacheDir, ...env },
+    env: { PATH: CHILD_PATH, FABR_CACHE_DIR: cacheDir, ...SLOT_ENV, ...env },
     /* On Windows the channel is how stop() asks fabr to exit. */
     stdio: ["pipe", "pipe", "pipe", ...(WINDOWS ? ["ipc" as const] : [])],
   });

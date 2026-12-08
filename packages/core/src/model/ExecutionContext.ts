@@ -29,7 +29,7 @@ import type { WatchController } from "../core/WatchController";
 import { activityCounter, ITaskReport } from "../support/Execute";
 import { FabrSocket } from "../support/FabrSocket";
 import { Log } from "../support/Log";
-import { Semaphore } from "../support/Semaphore";
+import { Semaphore, SlotSource } from "../support/Semaphore";
 import type { ISlsaBuild } from "../support/Slsa";
 import { declName, ITargetDecl } from "./AST";
 import { BuildEvent, BuildListener, TaskDescription } from "./BuildEvents";
@@ -184,7 +184,9 @@ export class ExecutionContext {
    * constructor is given a count (the driver's `-j`). A slot is
    * held for a process's lifetime by `execute`/`executePipeline` (a whole
    * pipeline takes one slot, since its stages must run together), and for a
-   * step's staging and collection through `ActionContext.admit`. Never hold a
+   * step's staging and collection through `ActionContext.admit`. Where the
+   * run shares slots with other runs (the slot server), work holding one of
+   * these takes one of those too before it starts. Never hold a
    * slot while acquiring another: that could deadlock. Cache hits take none.
    */
   public readonly processLimit: Semaphore;
@@ -207,9 +209,11 @@ export class ExecutionContext {
     hostFileSource: FileSource = hostFiles(buildCache),
     installedFileSource: FileSource = new AbsolutePathSource(root => new FSFileSource(root, undefined, buildCache)),
     /* How many slots the process limit has. */
-    processSlots: number = availableParallelism()
+    processSlots: number = availableParallelism(),
+    /* The slots the run shares with other processes, taken too by work holding one of its own. */
+    sharedSlots?: SlotSource
   ) {
-    this.processLimit = new Semaphore(processSlots);
+    this.processLimit = new Semaphore(processSlots, sharedSlots);
     this.socket = new FabrSocket(buildCache.socketCache);
     this.buildCache = buildCache;
     this.log = log;

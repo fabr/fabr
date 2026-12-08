@@ -21,24 +21,49 @@ import { Computable } from "../core/Computable";
 import { toError } from "../core/Errors";
 
 /**
+ * What work takes slots from: each function handed to {@link run} is started
+ * once it holds `count` of them, and gives them back as its result first
+ * settles. A {@link Semaphore} is one; the slot server's client
+ * (`SlotServerClient`) is another, whose slots several runs of fabr share.
+ */
+export interface SlotSource {
+  run<T>(work: () => Computable<T>, count?: number, signal?: AbortSignal, ahead?: boolean): Computable<T>;
+}
+
+/** A function queued for its slots, and whether it goes ahead of those not {@link ahead}. */
+interface IQueued {
+  readonly count: number;
+  readonly grant: () => void;
+  readonly ahead: boolean;
+}
+
+/**
  * A counting semaphore over Computable-producing work: the functions handed
  * to {@link run} hold at most `capacity` slots between them, each as many as it
- * asked for (one by default); the rest are queued in the order asked, and each
- * is started once the slots it asked for are free, taking them together. One
+ * asked for (one by default); the rest are queued in the order asked, those
+ * asked for `ahead` before the others (the work of a process already running,
+ * which finishes what was started before more is started), and each is
+ * started once the slots it asked for are free, taking them together. One
  * waiting for several slots holds back those queued behind it.
  *
  * Keep the queue to plain closures, never graph nodes: settle is inert while
  * a node is Detached, so work granted to a detached chain would never start
  * and its slot never come back.
  *
+ * Where it is given a `shared` source, work granted its slots here takes
+ * them from that source too before it starts, holding these while it waits.
+ *
  * Never ask for a slot from within work already holding one: at capacity
  * that deadlocks, unless the work can finish without what it asks for.
  */
-export class Semaphore {
-  private readonly queued: { count: number; grant: () => void }[] = [];
+export class Semaphore implements SlotSource {
+  private readonly queued: IQueued[] = [];
   private held = 0;
 
-  constructor(public readonly capacity: number) {}
+  constructor(
+    public readonly capacity: number,
+    private readonly shared?: SlotSource
+  ) {}
 
   /**
    * Run `work` once `count` slots are available (one by default; a count over
@@ -46,17 +71,19 @@ export class Semaphore {
    * from the call of `work` until that result settles, so put only the
    * bounded work itself inside `work` (not a cache lookup before it). A
    * synchronous throw from `work` rejects. Aborting `signal` while `work` is
-   * still queued withdraws it, rejecting without running it; once it has
-   * started, aborting changes nothing. Throws a RangeError where `count` is
-   * not a whole number of at least one.
+   * still queued, here or in the shared source, withdraws it, rejecting without
+   * running it; once it has started, aborting changes nothing. Work asked for
+   * `ahead` is queued before every function queued not ahead, here and in the
+   * shared source. Throws a RangeError where `count` is not a whole number of
+   * at least one.
    */
-  public run<T>(work: () => Computable<T>, count = 1, signal?: AbortSignal): Computable<T> {
+  public run<T>(work: () => Computable<T>, count = 1, signal?: AbortSignal, ahead = false): Computable<T> {
     if (!Number.isInteger(count) || count < 1) {
       throw new RangeError(`a semaphore's work takes a whole number of slots, not ${count}`);
     }
     const slots = Math.min(count, this.capacity);
     return Computable.from<T>((resolve, reject) => {
-      const entry = this.acquire(slots, () => {
+      const entry = this.acquire(slots, ahead, () => {
         /* Release once per grant, though the work's result may settle again. */
         let released = false;
         const release = (): void => {
@@ -66,7 +93,7 @@ export class Semaphore {
           }
         };
         try {
-          work().then(
+          (this.shared === undefined ? work() : this.shared.run(work, slots, signal, ahead)).then(
             value => {
               release();
               resolve(value);
@@ -97,18 +124,21 @@ export class Semaphore {
   }
 
   /**
-   * Grant `count` slots at once where they are free and nothing is queued,
-   * else queue the grant.
+   * Grant `count` slots at once where they are free and nothing that goes
+   * before it is queued, else queue the grant: after every function queued
+   * `ahead` where it is, else last.
    * @return the queued entry, or undefined where it was granted at once.
    */
-  private acquire(count: number, grant: () => void): { count: number; grant: () => void } | undefined {
-    if (this.queued.length === 0 && this.held + count <= this.capacity) {
+  private acquire(count: number, ahead: boolean, grant: () => void): IQueued | undefined {
+    const firstBehind = ahead ? this.queued.findIndex(queued => !queued.ahead) : this.queued.length;
+    const position = firstBehind < 0 ? this.queued.length : firstBehind;
+    if (position === 0 && this.held + count <= this.capacity) {
       this.held += count;
       grant();
       return undefined;
     }
-    const entry = { count, grant };
-    this.queued.push(entry);
+    const entry: IQueued = { count, grant, ahead };
+    this.queued.splice(position, 0, entry);
     return entry;
   }
 
@@ -116,7 +146,7 @@ export class Semaphore {
    * Remove `entry` from the queue, then start what now fits.
    * @return true if it was still queued, otherwise false.
    */
-  private withdraw(entry: { count: number; grant: () => void }): boolean {
+  private withdraw(entry: IQueued): boolean {
     const index = this.queued.indexOf(entry);
     if (index < 0) {
       return false;

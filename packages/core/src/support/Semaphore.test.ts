@@ -109,6 +109,43 @@ describe("Semaphore", () => {
     expect(() => semaphore.run(d.run, Number.NaN)).to.throw(RangeError);
   });
 
+  it("queues work asked for ahead before work that is not, in the order asked, and grants it where nothing ahead waits", () => {
+    const semaphore = new Semaphore(2);
+    const [a, b, c, d, e, f] = jobs(6);
+    semaphore.run(a.run);
+    /* b needs both slots, so waits; e, asked ahead, fits and goes before it. */
+    semaphore.run(b.run, 2);
+    semaphore.run(c.run);
+    semaphore.run(e.run, 1, undefined, true);
+    expect(e.started).to.equal(true);
+    semaphore.run(d.run, 1, undefined, true);
+    semaphore.run(f.run, 1, undefined, true);
+    a.finish();
+    expect([d.started, f.started, b.started]).to.deep.equal([true, false, false]);
+    e.finish();
+    expect([f.started, b.started]).to.deep.equal([true, false]);
+    d.finish();
+    f.finish();
+    expect([b.started, c.started]).to.deep.equal([true, false]);
+  });
+
+  it("takes a slot of its shared source too before work starts, holding its own meanwhile, and withdraws from both", () => {
+    const shared = new Semaphore(1);
+    const [a, b, c] = jobs(3);
+    const first = new Semaphore(2, shared);
+    const second = new Semaphore(2, shared);
+    first.run(a.run);
+    const controller = new AbortController();
+    let withdrawn = false;
+    first.run(b.run, 1, controller.signal).catch(() => (withdrawn = true));
+    second.run(c.run);
+    expect([a.started, b.started, c.started]).to.deep.equal([true, false, false]);
+    /* b holds one of first's slots while it waits for the shared one: aborting withdraws it from both. */
+    controller.abort();
+    a.finish();
+    expect([withdrawn, c.started]).to.deep.equal([true, true]);
+  });
+
   it("releases the slot of failed work too", () => {
     const semaphore = new Semaphore(1);
     const [a, b] = jobs(2);

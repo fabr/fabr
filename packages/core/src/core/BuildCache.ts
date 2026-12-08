@@ -86,6 +86,7 @@ import { refuseSecrets } from "./SecretFile";
 import { HostLink, SymlinkFile } from "./SymlinkFile";
 import { computableFind } from "./WorkList";
 import { admitted, IOutputHandle, ITaskReport, type TaskTracker } from "../support/Execute";
+import { isProcessAlive } from "../support/Process";
 import { Semaphore } from "../support/Semaphore";
 import type { FabrSocket, ICachedFile, ISocketCache } from "../support/FabrSocket";
 import { Diagnostic, Log } from "../support/Log";
@@ -3097,18 +3098,6 @@ function keptDirOf(name: string): string | undefined {
     }
   }
   return name;
-}
-
-/** @return true if `pid` names a live process, otherwise false. Probes with
- * signal 0, which sends nothing: EPERM means the pid exists but belongs to
- * another user (alive), ESRCH that it is gone. */
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 /**

@@ -118,7 +118,9 @@ Within one `fabr` process, each piece of work is done once, however many targets
 processes there is no such coordination: two `fabr` runs at the same time that both need something
 neither has built will each build it.
 
-This costs time, not correctness. Each process works in a directory of its own and adds a result
+They do share the machine's processors: every run of fabr takes its process slots from one
+[shared set](/reference/fabr-socket/#sharing-slots-between-runs-of-fabr), so two runs at once take
+no more processors together than one would. The repeated work costs time, not correctness. Each process works in a directory of its own and adds a result
 to the cache in a single step, so two runs can't corrupt an entry between them.
 
 **Workaround:** none is needed for correctness. To avoid the repeated work, don't start two

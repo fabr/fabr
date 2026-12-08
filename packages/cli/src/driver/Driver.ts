@@ -36,6 +36,7 @@ import {
   Diagnostic,
   ExecutionContext,
   Fabr,
+  FABR_SOCKET_VARIABLE,
   FabrError,
   FileSource,
   IncompleteRef,
@@ -95,7 +96,11 @@ import {
   sarifLocation,
   sbom,
   signalInteractiveChild,
+  SlotServerClient,
+  slotServerPath,
+  SlotSource,
   sourcePathOf,
+  spawnSlotServer,
   SourceRef,
   childPath,
   expandNamespaces,
@@ -139,6 +144,7 @@ const DIAG_COVERAGE = Diagnostic.Info<{ lines: string; functions: string; branch
   "Coverage: lines {lines}, functions {functions}, branches {branches}"
 );
 const DIAG_COVERAGE_WRITTEN = Diagnostic.Info<{ file: string }>("Coverage report written to {file}");
+const DIAG_SLOTS_UNSHARED = Diagnostic.Warn<{ message: string }>("{message}");
 const DIAG_TRACE_UNWRITTEN = Diagnostic.Warn<{ file: string; message: string }>("Could not write the trace to {file}: {message}");
 const DIAG_TEST_REPORT_WRITTEN = Diagnostic.Info<{ file: string }>("Test report written to {file}");
 const DIAG_ARTIFACTS_WRITTEN = Diagnostic.Info<{ count: number; dir: string }>("Copied {count} test artifact(s) to {dir}");
@@ -208,6 +214,33 @@ function flushAndExit(code: number): void {
   };
   process.stdout.write("", done);
   process.stderr.write("", done);
+}
+
+/**
+ * @return the slots this run shares with others: those of the fabr whose build
+ *   step started this one (`FABR_SOCKET`), else, unless `-J` or
+ *   `FABR_SLOT_SERVER=off` says not to, those of the slot server at the socket
+ *   `FABR_SLOT_SERVER` names, or this user's, started where none runs; none
+ *   where the server's directory is not one only this user can open.
+ */
+function sharedSlots(log: Log, options: Options): SlotSource | undefined {
+  const warn = (message: string): void => log.log(DIAG_SLOTS_UNSHARED, { message });
+  const parent = process.env[FABR_SOCKET_VARIABLE] ?? "";
+  const hash = parent.lastIndexOf("#");
+  if (hash > 0) {
+    return new SlotServerClient({ path: parent.slice(0, hash), token: parent.slice(hash + 1), warn });
+  }
+  const server = process.env.FABR_SLOT_SERVER ?? "";
+  if (server === "off" || options.slotServer === false) {
+    return undefined;
+  }
+  try {
+    const socket = server === "" ? slotServerPath() : path.resolve(server);
+    return new SlotServerClient({ path: socket, start: () => spawnSlotServer(socket), warn });
+  } catch (err) {
+    warn(`${toError(err).message}: process slots are not shared with other runs of fabr`);
+    return undefined;
+  }
 }
 
 /**
@@ -895,6 +928,7 @@ async function runWith(options: Options, operation: Operation, watch = false, se
       includeOptionalLibs: options.includeOptional,
       refresh: options.refresh,
       processSlots: options.jobs,
+      sharedSlots: sharedSlots(log, options),
     });
     const execution = fabr.execution;
     setup.execution?.(execution);

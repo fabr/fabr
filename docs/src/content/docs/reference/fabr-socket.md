@@ -16,11 +16,56 @@ runs a test.
 
 ## Process slots
 
-Fabr runs as many processes at once as the machine has processors, and each build step holds one of
-those **slots** while its process runs. A process fabr starts owns one slot, from when it starts
+Fabr runs as many processes at once as the machine has processors, counting every run of fabr you
+have going at once (see [Sharing slots between runs of fabr](#sharing-slots-between-runs-of-fabr)),
+and each build step holds one of those **slots** while its process runs. A process fabr starts owns one slot, from when it starts
 until it exits, without asking for it. A tool that starts worker processes of its own is still one
 step holding that one slot, however many workers it starts. Through the socket, a worker asks for
 a further slot while it works, so the tool's workers and every other step share the one limit.
+
+### Sharing slots between runs of fabr
+
+Every run of fabr you start on a machine shares one set of slots, one per processor, so two builds
+at once, in two worktrees say, together run about as many processes as the machine has processors.
+The slots are held by the **slot server**, a small background process that the first run starts and
+that exits a minute after the last run has finished.
+
+- **Each run always has one.** A run holding no shared slot is given one at once, even when all
+  are taken, so a build started while others fill the machine starts straight away. The machine can
+  therefore run one process more than it has processors for each run beyond the first.
+- **Then the run holding fewest.** A slot freed goes to the run holding the fewest, so a run started
+  later soon gets its share.
+- **`-j N` still limits its own run.** Each process takes a slot of the run's own limit and one of
+  the shared ones, so a `-j` above the number of processors runs no more processes than the shared
+  set allows.
+
+Nothing changes for a tool that takes slots through `FABR_SOCKET`: it asks the fabr that started
+it, and the slots that fabr grants are shared ones. Its requests come before the fabr's new work.
+
+- **Where it is.** The server listens on `/tmp/fabr-<uid>/slots-v1.sock`, in a directory only your
+  user can open, and writes its log beside it as `fabr-slots-v1.log`. On Windows it is the named
+  pipe `\\.\pipe\fabr-slots-<user>-v1`, its log in your temporary directory. Each user has a
+  server of their own. `FABR_SLOT_SERVER=<path>` uses a server listening at that socket instead,
+  starting one there where none answers.
+- **fabr started by a build step.** A fabr whose environment has `FABR_SOCKET` (one a test starts,
+  say) takes its slots from the fabr that ran that step, not from the server. A test harness that
+  starts fabr with an environment of its own should pass `FABR_SOCKET` on.
+- **If the server stops.** Work already running carries on. The runs start a new server, tell it
+  which slots they hold, and go on asking it for more; for its first second the new server grants
+  only each run's first slot, while every run tells it what it holds. A run that can't reach or
+  start a server, whose server stops answering for 5 seconds, or whose server stops three times
+  within a minute, warns and goes on with its own limit alone for 30 seconds, then tries the server
+  again:
+
+  ```
+  warn:/tmp/fabr-501/slots-v1.sock has not answered for 5s: process slots are not shared with other runs of fabr
+  ```
+
+- **Turning it off.** `-J N` runs at most `N` processes, as `-j N` does, without the slot server,
+  for example to time a build whatever your other runs are doing. Set `FABR_SLOT_SERVER=off` to do
+  the same for every run, with the default limit of one per processor, for example in a CI job that
+  runs one fabr at a time. Neither changes a fabr started by a build step, which still takes its
+  slots from the fabr that started it.
 
 ### Compared with GNU make's jobserver
 
@@ -278,6 +323,16 @@ async function main() {
 ```
 
 ## Known issues
+
+- **A run of fabr that is stopped keeps the shared slots it holds.** A run you suspend (Ctrl-Z) or
+  pause in a debugger can't give its slots back, so your other runs wait for them until it goes on
+  or exits. Resume it, or end it.
+- **On Windows, another user can connect to your slot server's named pipe**, or create a pipe of
+  that name first, as for the fabr socket below. Set `FABR_SLOT_SERVER=off` on a machine you share
+  with users you don't trust.
+- **Runs of fabr that speak different versions of the slot server's protocol don't share slots.**
+  Each version has a server of its own, at a path naming the version, so the machine can run up to
+  one full set of slots per version at once.
 
 - **A process that is alive but stuck keeps its slots.** A slot is held while its connection is
   open, not while work is done, so a hung worker holds its slot until it exits or fabr's step ends.

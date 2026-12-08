@@ -395,6 +395,15 @@ describe("Command", () => {
     expect(capture(["list-targets", "--refresh"]).err.join("\n")).to.match(/Option '--refresh' is not valid/);
   });
 
+  it("limits the processes run at once with -J, taking no slots from the slot server, and refuses it beside -j", () => {
+    expect(parseCommandLine(["node", "fabr", "build", "foo"]).slotServer).to.equal(undefined);
+    expect(parseCommandLine(["node", "fabr", "-J", "4", "foo"])).to.deep.include({ jobs: 4, slotServer: false });
+    expect(parseCommandLine(["node", "fabr", "test", "-J2", "foo"])).to.deep.include({ jobs: 2, slotServer: false });
+    expect(capture(["-J"]).err.join("\n")).to.match(/Option '-J' requires a number of processes/);
+    expect(capture(["-J0", "foo"]).err.join("\n")).to.match(/Option '-J' takes a whole number of at least 1, not '0'/);
+    expect(capture(["-j", "2", "-J", "2", "foo"]).err.join("\n")).to.match(/'-j' and '-J' can't be used together/);
+  });
+
   it("limits the processes run at once with -j, for any command", () => {
     expect(parseCommandLine(["node", "fabr", "build", "foo"]).jobs).to.equal(undefined);
     expect(parseCommandLine(["node", "fabr", "-j", "4", "foo"]).jobs).to.equal(4);

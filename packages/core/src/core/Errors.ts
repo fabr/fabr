@@ -149,6 +149,16 @@ export class MultiError extends FabrError {
   }
 }
 
+/** An error a slot server, or the fabr socket of the fabr that started this one, answered a request with. */
+export class SlotRequestRefused extends FabrError {
+  constructor(
+    message: string,
+    public readonly code: number
+  ) {
+    super(message);
+  }
+}
+
 /**
  * A non-200 HTTP response. A caller may translate a status (a 404 for an unknown package,
  * say) into a message of its own. The message's reason phrase is the standard

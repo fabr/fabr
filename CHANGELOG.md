@@ -14,6 +14,7 @@ together and share a version number.
 - Flags no longer have a targetdef, they're recognized directly as flags.
 - A version override marker may also follow a rename (`@npm:x:1.0.0 -> y!` is `@npm:x:1.0.0! -> y`).
 - Introduce `variants` for publishing multiple versions of a single target.
+- Add global (host-wide) process slot management.
 
 @fabr-build/go
 

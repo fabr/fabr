@@ -48,6 +48,7 @@ import { hostDeclarations } from "./model/HostDeclarations";
 import { hostTriple } from "./support/Platform";
 import type { PluginContribution } from "./rules/Types";
 import { Diagnostic, Log } from "./support/Log";
+import type { SlotSource } from "./support/Semaphore";
 import { DESCRIPTION_FILE, type IDescription, toDescription } from "./context/Description";
 import { readJsonFile } from "./support/Json";
 
@@ -79,6 +80,10 @@ export interface IFabrOptions {
   /** How many slots the run's process limit has (see
    * {@link ExecutionContext.processLimit}); one per CPU where absent. */
   processSlots?: number;
+  /** The slots the run shares with other processes (the slot server's, or
+   * those of the fabr that started this one as a build step), which work
+   * holding a slot of the process limit takes one of too; none where absent. */
+  sharedSlots?: SlotSource;
 }
 
 /**
@@ -149,7 +154,8 @@ export class Fabr {
       cycle,
       this.hostFileSource,
       undefined,
-      options.processSlots
+      options.processSlots,
+      options.sharedSlots
     );
     /* Save the source and host indexes at each cycle-end, which comes even
      * where no result changed (a file touched but not edited changes the

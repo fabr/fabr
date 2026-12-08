@@ -54,9 +54,10 @@ import {
   InvalidRequest,
   JsonRpcConnection,
   MethodNotFound,
-  RequestCancelled,
   ServerNotInitialized,
 } from "./JsonRpc";
+import { isProcessAlive } from "./Process";
+import { ISlotRequest, SlotRequests } from "./SlotRequests";
 
 /** The variable naming the socket and the process's token to a build-step process, `<path>#<token>`. */
 export const FABR_SOCKET_VARIABLE = "FABR_SOCKET";
@@ -101,9 +102,6 @@ function toPromise<T>(computable: Computable<T>): Promise<T> {
   return new Promise((resolve, reject) => computable.then(resolve, reject));
 }
 
-/** A request's id: JSON-RPC allows a string or a number. */
-type RequestId = string | number;
-
 /** A file fabr's cache holds under a key, as `cache/get` and `cache/put` answer with it. */
 export interface ICachedFile {
   /** Its content's SHA-256, in hex. */
@@ -138,18 +136,13 @@ interface IProcess {
   /** Whether the process's own slot is free to lend. */
   ownFree: boolean;
   /** Its requests not yet granted, oldest first. */
-  readonly waiting: ISlotRequest[];
+  readonly waiting: ISocketRequest[];
   readonly connections: Set<Connection>;
 }
 
-/** One `slots/acquire`. */
-interface ISlotRequest {
+/** One `slots/acquire` of a connection, until it is released. */
+interface ISocketRequest extends ISlotRequest {
   readonly connection: Connection;
-  readonly id: RequestId;
-  /** Answer the request, once granted. */
-  readonly answer: (result: unknown) => void;
-  /** Answer the request with an error, once withdrawn. */
-  readonly refuse: (error: Error) => void;
   /** Which slot it holds, once granted: the process's own, or one of the limit's, given back by `release`. */
   slot?: "own" | "limit";
   /** Give back the limit's slots, once granted them. */
@@ -264,7 +257,7 @@ function reapDeadSocketDirs(base: string): void {
   }
   for (const entry of entries) {
     const pid = new RegExp(`^${SOCKET_DIR_PREFIX}(\\d+)-`).exec(entry)?.[1];
-    if (pid === undefined || Number(pid) === process.pid || isAlive(Number(pid))) {
+    if (pid === undefined || Number(pid) === process.pid || isProcessAlive(Number(pid))) {
       continue;
     }
     const dir = path.join(base, entry);
@@ -276,16 +269,6 @@ function reapDeadSocketDirs(base: string): void {
     } catch {
       /* Another process's to remove, or gone already. */
     }
-  }
-}
-
-/** @return true if a process `pid` is running, otherwise false. */
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -316,16 +299,22 @@ function startServer(cache: ISocketCache | undefined): Computable<IServer | unde
   });
 }
 
-/** One client's connection: the JSON-RPC connection it is read through, the process its token named, and the slot requests it made, by id. */
+/** One client's connection: the JSON-RPC connection it is read through, the process its token named, and the slot requests it made. */
 class Connection {
   private registered?: IProcess;
-  private readonly requests = new Map<RequestId, ISlotRequest>();
+  private readonly requests: SlotRequests<ISocketRequest>;
   private closed = false;
 
   constructor(
     private readonly server: IServer,
     private readonly stream: net.Socket
   ) {
+    this.requests = new SlotRequests<ISocketRequest>({ ask: request => this.ask(request), giveBack, withdraw }, request => ({
+      ...request,
+      connection: this,
+      waitForLimit: new AbortController(),
+      withdrawn: false,
+    }));
     const rpc = new JsonRpcConnection(stream, "fabr", LIMITS);
     rpc.serve("fabr", (method, params, context) => this.handle(method, params, context));
     rpc.listen(stream, () => this.end());
@@ -342,6 +331,11 @@ class Connection {
   /** @return the process the connection's token named. */
   public get process(): IProcess {
     return this.registered!;
+  }
+
+  /** Answer `request` granted its slots. */
+  public grant(request: ISocketRequest): void {
+    this.requests.grant(request);
   }
 
   /** Answer a message of the fabr protocol. */
@@ -367,26 +361,10 @@ class Connection {
       throw new ServerNotInitialized("send fabr/initialize first");
     }
     if (method === "slots/acquire" && id !== undefined) {
-      /* A granted request keeps its id until it is released. */
-      if (this.requests.has(id)) {
-        throw new InvalidRequest(`request ${JSON.stringify(id)} still holds its slots on this connection`);
-      }
-      const count = fields.count ?? 1;
-      if (typeof count !== "number" || !Number.isInteger(count) || count < 1) {
-        throw new InvalidParams("a slot request's count is a whole number, 1 or more");
-      }
-      return this.acquire(this.registered, id, count, signal);
+      return this.requests.acquire(id, fields, signal);
     }
     if (method === "slots/release") {
-      /* Done with the request, whichever state it is in: a granted one gives
-       * its slots back, a waiting one is withdrawn as a cancel withdraws it. */
-      const request = this.requests.get(fields.id as RequestId);
-      if (request?.slot !== undefined) {
-        this.requests.delete(request.id);
-        giveBack(request);
-      } else if (request !== undefined) {
-        this.cancel(request);
-      }
+      this.requests.release(fields.id);
       return undefined;
     }
     if (method === "cache/get" || method === "cache/put") {
@@ -408,53 +386,36 @@ class Connection {
   }
 
   /**
-   * Grant `id` the process's own slot where it is free, whatever its `count`,
-   * else wait for `count` slots of the limit together. A cancel (`signal`)
-   * withdraws it while it waits.
-   * @return the request's answer: resolved when it is granted, rejected as cancelled where it is withdrawn.
+   * Grant `request` the process's own slot where it is free, whatever its
+   * count, else wait for its count of the limit's slots together.
    */
-  private acquire(registered: IProcess, id: RequestId, count: number, signal: AbortSignal): Promise<unknown> {
-    return new Promise((answer, refuse) => {
-      const request: ISlotRequest = { connection: this, id, answer, refuse, waitForLimit: new AbortController(), withdrawn: false };
-      this.requests.set(id, request);
-      signal.addEventListener("abort", () => {
-        if (request.slot === undefined && !request.withdrawn) {
-          this.cancel(request);
-        }
-      });
-      if (registered.ownFree) {
-        registered.ownFree = false;
-        grant(request, "own");
-        return;
-      }
-      registered.waiting.push(request);
-      /* Held until given back; given back at once where the request was
-       * granted the process's own slot meanwhile, or withdrawn. */
-      void registered
-        .admit(
-          () =>
-            Computable.from<void>(resolve => {
-              if (request.withdrawn || request.slot !== undefined) {
-                resolve();
-                return;
-              }
-              registered.waiting.splice(registered.waiting.indexOf(request), 1);
-              request.release = () => resolve();
-              grant(request, "limit");
-            }),
-          count,
-          request.waitForLimit.signal
-        )
-        /* Withdrawn from the queue: nothing was taken. */
-        .catch(() => undefined);
-    });
-  }
-
-  /** Withdraw a request not yet granted, answering it as cancelled. */
-  private cancel(request: ISlotRequest): void {
-    this.requests.delete(request.id);
-    withdraw(request);
-    request.refuse(new RequestCancelled("cancelled"));
+  private ask(request: ISocketRequest): void {
+    const registered = this.process;
+    if (registered.ownFree) {
+      registered.ownFree = false;
+      grant(request, "own");
+      return;
+    }
+    registered.waiting.push(request);
+    /* Held until given back; given back at once where the request was
+     * granted the process's own slot meanwhile, or withdrawn. */
+    void registered
+      .admit(
+        () =>
+          Computable.from<void>(resolve => {
+            if (request.withdrawn || request.slot !== undefined) {
+              resolve();
+              return;
+            }
+            registered.waiting.splice(registered.waiting.indexOf(request), 1);
+            request.release = () => resolve();
+            grant(request, "limit");
+          }),
+        request.count,
+        request.waitForLimit.signal
+      )
+      /* Withdrawn from the queue: nothing was taken. */
+      .catch(() => undefined);
   }
 
   /** Give back every slot this connection holds and withdraw its requests, once. */
@@ -464,29 +425,22 @@ class Connection {
     }
     this.closed = true;
     this.registered?.connections.delete(this);
-    for (const request of this.requests.values()) {
-      if (request.slot === undefined) {
-        withdraw(request);
-      } else {
-        giveBack(request);
-      }
-    }
-    this.requests.clear();
+    this.requests.end();
   }
 }
 
 /** Grant `request` its slots, answering it. */
-function grant(request: ISlotRequest, slot: "own" | "limit"): void {
+function grant(request: ISocketRequest, slot: "own" | "limit"): void {
   request.slot = slot;
   /* Answered with the process's own slot, it no longer waits for the limit's. */
   if (slot === "own") {
     request.waitForLimit.abort();
   }
-  request.answer({});
+  request.connection.grant(request);
 }
 
 /** Withdraw a request not yet granted. */
-function withdraw(request: ISlotRequest): void {
+function withdraw(request: ISocketRequest): void {
   request.withdrawn = true;
   request.waitForLimit.abort();
   const waiting = request.connection.process.waiting;
@@ -497,7 +451,7 @@ function withdraw(request: ISlotRequest): void {
 }
 
 /** Give back a granted slot: the process's own to its oldest waiting request, or kept free; one of the limit's to the limit. */
-function giveBack(request: ISlotRequest): void {
+function giveBack(request: ISocketRequest): void {
   if (request.slot === "own") {
     const registered = request.connection.process;
     const next = registered.waiting.shift();

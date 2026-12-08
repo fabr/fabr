@@ -522,21 +522,24 @@ function registeredWhile<T>(
   return socket === undefined
     ? work({})
     : socket
-        .register((slot, count, signal) => admitted(limit, report, slot, Math.min(count, most), signal), cwd)
+        .register((slot, count, signal) => admitted(limit, report, slot, Math.min(count, most), signal, true), cwd)
         .then(registered => work(registered.env).finally(() => registered.unregister()));
 }
 
 /**
  * Take `count` slots of the funnel (one by default) for `work`, reporting
  * `queued` before asking for them and `started`/`finished` around holding
- * them, or `withdrawn` where `signal` withdraws it before it starts.
+ * them, or `withdrawn` where `signal` withdraws it before it starts. Work
+ * asked for `ahead` (a request of a process already running) is queued
+ * before work that is not.
  */
 export function admitted<T>(
   limit: Semaphore,
   report: ITaskReport,
   work: () => Computable<T>,
   count = 1,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  ahead = false
 ): Computable<T> {
   report.activity("queued");
   let started = false;
@@ -555,7 +558,8 @@ export function admitted<T>(
         }
       },
       count,
-      signal
+      signal,
+      ahead
     )
     .then(
       value => value,
