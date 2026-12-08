@@ -280,6 +280,23 @@ describe("BuildCache", () => {
     expect(rebuilt).to.equal(true);
   });
 
+  it("treats a manifest of an earlier version as a miss", async () => {
+    const cache = new BuildCache(root, NULL_LOG);
+    await toPromise(cache.getOrCreate("earlier version", () => produced(new FileSet(new Map([["x.txt", MemoryFile.from("x")]])))));
+
+    const manifestPath = path.join(root, "entries", hashString("earlier version") + ".manifest");
+    fs.writeFileSync(manifestPath, fs.readFileSync(manifestPath, "utf8").replace('{"manifest":2,', "{"));
+
+    let rebuilt = false;
+    await toPromise(
+      new BuildCache(root, NULL_LOG).getOrCreate("earlier version", () => {
+        rebuilt = true;
+        return produced(new FileSet(new Map([["x.txt", MemoryFile.from("x")]])));
+      })
+    );
+    expect(rebuilt).to.equal(true);
+  });
+
   it("treats a manifest with a corrupt mode field as a miss, not a NaN mode", async () => {
     const cache = new BuildCache(root, NULL_LOG);
     const build = (): Computable<FileSet> =>
@@ -2424,7 +2441,7 @@ describe("BuildCache non-immutable fetches", () => {
     origin.respond(serve(200, { "cache-control": "max-age=1" }, "one"));
     expect(await fetchDoc()).to.equal("one");
     const manifest = fs.readFileSync(path.join(root, "entries", hashString(`fetch:test:1 ${origin.url}`) + ".manifest"), "utf8");
-    expect(manifest.split("\n")[0]).to.equal('!meta {"entries":1,"class":"fetch"}');
+    expect(manifest.split("\n")[0]).to.equal('!meta {"manifest":2,"entries":1,"class":"fetch"}');
     clock += 1_000_000_000; /* far past any origin-declared lifetime */
     expect(await fetchDoc()).to.equal("one");
     expect(origin.requests).to.have.lengthOf(1);

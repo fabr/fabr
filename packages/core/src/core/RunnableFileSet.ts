@@ -30,6 +30,10 @@ import { FabrError } from "./Errors";
 import { Computable } from "./Computable";
 import { ownerName, TREE_MOUNT } from "./BuildCache";
 import { registerExitTeardown } from "../support/Execute";
+import { MIME_EXECUTABLE } from "../support/Mime";
+
+/** The most links {@link RunnableFileSet}'s lookup of an install file follows, as POSIX's `SYMLOOP_MAX` is at least. */
+const MAX_LINK_HOPS = 8;
 
 const NO_ENV: ReadonlyMap<string, SecureString> = new Map();
 
@@ -392,7 +396,9 @@ export class RunnableFileSet extends FileSet {
    * text with {@link toArgv}, finds argv[0] with findExecutable relative to the
    * launch directory, and spawns it.
    *
-   * An entry that is a program of the host is that program. Any other entry,
+   * An entry that is a program of the host is that program, and an entry that
+   * is a native program ({@link MIME_EXECUTABLE}) is run as itself, with no
+   * interpreter. Any other entry,
    * and every install file among the arguments, is named relative to the
    * launch directory: under `base`, where the install is staged within it (a
    * compiler mounted apart from the workspace it works on), or with no `base`,
@@ -410,6 +416,9 @@ export class RunnableFileSet extends FileSet {
       ...this.args.map(arg => placedIn(base, arg)),
       ...callerArgs,
     ];
+    if (this.interpreter === undefined || this.runsAsItself(entry)) {
+      return own;
+    }
     const line = [...this.interpreterArgs.map(arg => placedIn(base, arg)), ...own];
     if (this.interpreter instanceof RunnableFileSet) {
       return this.interpreter.toCommandLine(line, {
@@ -417,7 +426,42 @@ export class RunnableFileSet extends FileSet {
         pool: opts?.pool,
       });
     }
-    return this.interpreter === undefined ? own : [this.interpreter, ...line];
+    return [this.interpreter, ...line];
+  }
+
+  /** @return true if `entry` is an install file that is a native program, otherwise false. */
+  private runsAsItself(entry: string | HostLink): boolean {
+    return typeof entry === "string" && this.installedFile(entry)?.mime === MIME_EXECUTABLE;
+  }
+
+  /**
+   * Get the install's file at `name`, following the install's links along it
+   * (a package reached through its `node_modules/<name>` link).
+   * @return the file, or undefined where there is none or a link leads out of
+   * the install or round in a loop.
+   */
+  private installedFile(name: string): IFile | undefined {
+    let at = name;
+    for (let hops = 0; hops <= MAX_LINK_HOPS; hops++) {
+      const parts = at.split("/");
+      let followed: string | undefined;
+      for (let i = 1; i <= parts.length && followed === undefined; i++) {
+        const prefix = parts.slice(0, i).join("/");
+        const file = this.getFile(prefix);
+        if (i === parts.length && !(file instanceof SymlinkFile && !(file instanceof HostLink))) {
+          return file;
+        } else if (file instanceof HostLink) {
+          return undefined;
+        } else if (file instanceof SymlinkFile) {
+          followed = path.posix.join(path.posix.dirname(prefix), file.target, ...parts.slice(i));
+        }
+      }
+      if (followed === undefined || followed === ".." || followed.startsWith("../") || path.posix.isAbsolute(followed)) {
+        return undefined;
+      }
+      at = followed;
+    }
+    return undefined;
   }
 
   /**

@@ -294,6 +294,9 @@ const KEPT_RECORD_SUFFIX = ".record";
 const reclaimedRoots = new Set<string>();
 
 const META_PREFIX = "!meta ";
+/** The version of the manifest format, its header's `manifest` field. A
+ * manifest of another version is not read, so its entry is made again. */
+const MANIFEST_VERSION = 2;
 
 /* A symlink manifest line: `@link <encodeURI(target)> <encodeURI(name)>`. A
  * regular file line starts with a hex content hash, so the two never collide. */
@@ -1889,7 +1892,7 @@ export class BuildCache {
       try {
         entry = this.parseManifest(fs.readFileSync(file, "utf8"));
       } catch {
-        /* Gone, or damaged, which its next read deletes. */
+        /* Gone, damaged or of another version, which its next read deletes. */
         continue;
       }
       if ([...entry.files].some(([, member]) => !(member instanceof SymlinkFile) && !holds(member.hash))) {
@@ -1913,7 +1916,8 @@ export class BuildCache {
   /**
    * Read the manifest at `file`, the reader for every manifest the cache
    * stores. Resolves to undefined where there is none (ENOENT, or ENOTDIR for a
-   * path through a file) or it is damaged; a damaged manifest is deleted, by
+   * path through a file) or it is damaged or of another
+   * {@link MANIFEST_VERSION}; such a manifest is deleted, by
    * the path given, so through a symlink only the link goes. Any other IO
    * failure (permissions, a failing disk) rejects. Decide ENOENT and ENOTDIR
    * here: a rethrown fs error does not reliably keep its `code`.
@@ -1956,8 +1960,9 @@ export class BuildCache {
    * pool, to `manifestPath` atomically, and return the files as a later read
    * of it parses them (the same IFile kind either way).
    *
-   * The first line is the `!meta` header: a JSON object holding the file count
-   * `entries` ({@link parseManifest} requires it), a mutable entry's `meta`,
+   * The first line is the `!meta` header: a JSON object holding the format's
+   * {@link MANIFEST_VERSION} `manifest` and the file count `entries` (both
+   * required by {@link parseManifest}), a mutable entry's `meta`,
    * and the `class` (the key's namespace, `rule`/`memo`/`fetch`; unread, and
    * absent on a build-state record's manifests). Then one line per file: a
    * regular file as a {@link manifestLine} row (hash, the file's own mode,
@@ -1965,7 +1970,7 @@ export class BuildCache {
    * holding its target.
    */
   private storeManifest(manifestPath: string, files: FileSet, meta?: ICacheControl, cls?: string): Computable<FileSet> {
-    let manifest = `${META_PREFIX}${JSON.stringify({ entries: files.size, ...(cls === undefined ? {} : { class: cls }), ...meta })}\n`;
+    let manifest = `${META_PREFIX}${JSON.stringify({ manifest: MANIFEST_VERSION, entries: files.size, ...(cls === undefined ? {} : { class: cls }), ...meta })}\n`;
     const backed = new Map<string, IFile>();
     const record: IManifestRecord = { manifest: manifestPath, cache: this };
     for (const [name, file] of files) {
@@ -2053,10 +2058,11 @@ export class BuildCache {
    * or `@link target name` for a symlink. Only the first line is read as the
    * header.
    *
-   * Throws where the header is missing, a line is malformed (a regular file's
-   * mime is required), or the header's `entries` count differs from the lines
-   * read (a manifest cut short at a line boundary). The returned `meta` is the
-   * header's freshness fields, absent for an immutable entry.
+   * Throws where the header is missing or of another {@link MANIFEST_VERSION},
+   * a line is malformed (a regular file's mime is required), or the header's
+   * `entries` count differs from the lines read (a manifest cut short at a
+   * line boundary). The returned `meta` is the header's freshness fields,
+   * absent for an immutable entry.
    */
   private parseManifest(data: string, record?: IManifestRecord): ICacheEntry {
     const result = new Map();
@@ -2066,8 +2072,12 @@ export class BuildCache {
     }
     const eol = data.indexOf("\n");
     const header = JSON.parse(data.substring(META_PREFIX.length, eol < 0 ? end : eol)) as {
+      manifest?: unknown;
       entries?: unknown;
     } & Partial<ICacheControl>;
+    if (header.manifest !== MANIFEST_VERSION) {
+      throw new FabrError(`Cache manifest of incompatible version ${String(header.manifest ?? 1)}, not ${MANIFEST_VERSION}`);
+    }
     let pos = eol < 0 ? end : eol + 1;
     /* Scan the text in place rather than splitting it: a large build reads
      * hundreds of thousands of these lines, and each intermediate string costs
@@ -2494,7 +2504,7 @@ export class BuildCache {
   }
 
   /** List the blob hashes the manifest `file` names: empty where it is missing,
-   * undefined where it does not parse. Any other IO failure rejects, which
+   * undefined where it does not parse or is of another {@link MANIFEST_VERSION}. Any other IO failure rejects, which
    * stops the pass: sweeping without a manifest's hashes could remove its
    * blobs. */
   private async manifestBlobHashes(file: string): Promise<string[] | undefined> {

@@ -94,6 +94,30 @@ describe("RunnableFileSet.toCommandLine", () => {
     expect(argvText(RunnableFileSet.forEntry(new Map(), "tool").toCommandLine())).to.deep.equal(["./tool"]);
   });
 
+  it("runs an entry that is a native program as itself, past its interpreter", () => {
+    const elf = Buffer.alloc(64);
+    elf.writeUInt32BE(0x7f454c46, 0);
+    elf[4] = 2;
+    elf[5] = 1;
+    elf.writeUInt16LE(2, 16);
+    const runnable = RunnableFileSet.forEntry(new Map([["bin/tool", new MemoryFile(elf, 0o755)]]), "bin/tool", ["fixed"], NODE);
+    expect(argvText(runnable.toCommandLine(["extra"]))).to.deep.equal(["bin/tool", "fixed", "extra"]);
+  });
+
+  it("finds a native entry through the install's links, as a package is reached in node_modules", () => {
+    const elf = Buffer.alloc(64);
+    elf.writeUInt32BE(0x7f454c46, 0);
+    elf[4] = 2;
+    elf[5] = 1;
+    elf.writeUInt16LE(2, 16);
+    const install = new Map<string, IFile>([
+      ["node_modules/.fabr/tool@1/node_modules/tool/bin/tool", new MemoryFile(elf, 0o755)],
+      ["node_modules/tool", new SymlinkFile(".fabr/tool@1/node_modules/tool")],
+    ]);
+    const runnable = RunnableFileSet.forEntry(install, "node_modules/tool/bin/tool", [], NODE);
+    expect(argvText(runnable.toCommandLine())).to.deep.equal(["node_modules/tool/bin/tool"]);
+  });
+
   it("anchors the install files against the install dir (for a cwd-independent launch)", () => {
     const withInterp = RunnableFileSet.forEntry(new Map(), "run.js", [], NODE);
     expect(argvText(withInterp.toCommandLine(), "/staged")).to.deep.equal(["/opt/node/bin/node", path.resolve("/staged", "run.js")]);

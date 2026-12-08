@@ -232,7 +232,7 @@ export interface ISourceIndexMeta {
 
 /** The source-index magic. Bump it on any change of grammar or meaning: an
  * older record then reads as absent. */
-const SOURCE_INDEX_MAGIC = "!source-index 2 ";
+const SOURCE_INDEX_MAGIC = "!source-index 3 ";
 
 /** Serialize a source index: the magic and the header (with the row count),
  * then one `hash size mtimeMs <trust> name mime` row per file in code-unit

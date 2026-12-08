@@ -513,6 +513,17 @@ describe("withBinShebangs", () => {
     expect(await body(out.get("bin/tool.sh"))).to.equal(original);
   });
 
+  it("leaves a native program under bin/ untouched", async () => {
+    const elf = Buffer.alloc(64);
+    elf.writeUInt32BE(0x7f454c46, 0);
+    elf[4] = 2;
+    elf[5] = 1;
+    elf.writeUInt16LE(2, 16);
+    const program = new MemoryFile(elf, 0o755);
+    const out = entries(await settle(withBinShebangs(new FileSet(new Map([["bin/tool", program]])))));
+    expect(out.get("bin/tool")).to.equal(program);
+  });
+
   it("touches only files under bin/, and skips .d.ts / .map siblings", async () => {
     const out = await shebang({
       "bin/cli.js": "x\n",

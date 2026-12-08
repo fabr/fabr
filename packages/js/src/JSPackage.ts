@@ -40,6 +40,7 @@ import {
   IFile,
   isCanonicalFileName,
   isJsonObject,
+  isNativeCodeMime,
   mapComputable,
   MemoryFile,
   Name,
@@ -873,12 +874,13 @@ const NODE_SHEBANG = "#!/usr/bin/env node\n";
 /**
  * Make the package's convention bins ({@link binByConvention}) launchable as
  * npm commands: prepend `#!/usr/bin/env node` to each that does not already
- * start with `#!`. An installed npm bin is run by the OS directly. The exec bit
- * is left to npm, which sets it on install.
+ * start with `#!` and is not native code ({@link isNativeCodeMime}). An
+ * installed npm bin is run by the OS directly. The exec bit is left to npm,
+ * which sets it on install.
  */
 export function withBinShebangs(contents: FileSet): Computable<FileSet> {
   const files = new Map<string, IFile>(contents);
-  const binPaths = [...new Set(binByConvention(contents).values())];
+  const binPaths = [...new Set(binByConvention(contents).values())].filter(path => !isNativeCodeMime(files.get(path)!.mime));
   if (binPaths.length === 0) {
     return Computable.resolve(contents);
   }

@@ -150,8 +150,8 @@ format.
 
 A script directly inside the package's `bin/` directory becomes a command named after the file:
 `src/bin/acme.ts`, with `srcs = src:**/*.ts`, gives `"bin": { "acme": "bin/acme.js" }`. Fabr adds
-the `#!/usr/bin/env node` line if the file doesn't start with one. `fabr run @acme/widgets` runs
-it.
+the `#!/usr/bin/env node` line if the file doesn't start with one. A native program in `bin/` is left as it is, and runs as itself.
+`fabr run @acme/widgets` runs it.
 
 ### Other fields
 

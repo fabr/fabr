@@ -18,6 +18,10 @@ together and share a version number.
 
 - New plugin
 
+@fabr-build/js
+
+- Fix running native binaries directly from an NPM package.
+
 ## Fabr 0.4.5
 
 @fabr-build/core
