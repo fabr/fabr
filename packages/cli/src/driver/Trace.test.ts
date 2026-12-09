@@ -41,9 +41,20 @@ interface ITraced {
   args?: Record<string, unknown>;
 }
 
+/** The directories the tests made, removed when they are done. */
+const dirs: string[] = [];
+afterAll(() => dirs.splice(0).forEach(dir => fs.rmSync(dir, { recursive: true, force: true })));
+
+/** @return a new temporary directory, removed when the file's tests are done. */
+function tempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabr-trace-"));
+  dirs.push(dir);
+  return dir;
+}
+
 /** A writer over a scripted clock, writing into a temp directory. */
 function tracer(): { writer: TraceWriter; tick: (ms: number) => void; read: () => ITraced[]; send: (event: BuildEvent) => void } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabr-trace-"));
+  const dir = tempDir();
   const file = path.join(dir, "trace", "fabr-trace.json");
   let clock = 1000;
   /* The clock reads 1000 as epoch 2_000_000, so a runner's epoch time t lands at t - 1_999_000. */
@@ -153,7 +164,7 @@ describe("TraceWriter", () => {
   });
 
   it("reports a file it cannot write once, and writes nothing more, without throwing", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabr-trace-"));
+    const dir = tempDir();
     const errors: Error[] = [];
     /* The file named is a directory. */
     const writer = new TraceWriter(dir, { onError: err => errors.push(err) });

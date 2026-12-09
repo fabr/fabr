@@ -18,10 +18,8 @@
  */
 
 import { expect } from "chai";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { runFabr, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
+import { runFabr, runMarker, STUB_TSC, STUB_TSC_CONFIG } from "./harness";
 
 /*
  * `fabr test --coverage` end to end: the measured run's V8 coverage, the driver
@@ -177,12 +175,7 @@ process.on("exit", () => {
     /* The node runner, which says what each test file read. Each test records
      * that it ran in a file outside the project; the sources are unique to
      * this run, so the first is a miss. */
-    const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fabr-e2e-coverage-")), "ran");
-    const ran = (): string[] => {
-      const lines = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split("\n").filter(Boolean).sort() : [];
-      fs.rmSync(marker, { force: true });
-      return lines;
-    };
+    const { marker, ran } = runMarker();
     const unique = `${process.pid}-${Date.now()}`;
     const files = (a: string): Record<string, string> => ({
       ...STUB_TSC,
