@@ -148,6 +148,12 @@ const DIAG_SLOTS_UNSHARED = Diagnostic.Warn<{ message: string }>("{message}");
 const DIAG_TRACE_UNWRITTEN = Diagnostic.Warn<{ file: string; message: string }>("Could not write the trace to {file}: {message}");
 const DIAG_TEST_REPORT_WRITTEN = Diagnostic.Info<{ file: string }>("Test report written to {file}");
 const DIAG_ARTIFACTS_WRITTEN = Diagnostic.Info<{ count: number; dir: string }>("Copied {count} test artifact(s) to {dir}");
+const DIAG_CACHE_IN_USE = Diagnostic.Error<{ root: string; processes: string }>(
+  "fabr's cache at {root} is in use by other fabr processes ({processes})"
+);
+const DIAG_CACHE_PURGED_IN_USE = Diagnostic.Warn<{ root: string; processes: string }>(
+  "fabr's cache at {root} was in use by other fabr processes ({processes}); they may fail"
+);
 const DIAG_ARTIFACTS_NONE = Diagnostic.Info<Record<string, never>>("No test run kept any artifacts");
 const DIAG_COVERAGE_NONE = Diagnostic.Warn<Record<string, never>>("No test target measured any coverage");
 /* Measured files whose source maps name no source, which the report leaves out. */
@@ -245,15 +251,26 @@ function sharedSlots(log: Log, options: Options): SlotSource | undefined {
 
 /**
  * Run `fabr cache purge`: remove the build cache ({@link purgeCache}), or,
- * where another fabr process is using it, remove nothing and fail naming them.
+ * where another fabr process is using it, remove nothing and fail naming them,
+ * unless `force` (`-f`), which removes it anyway and warns naming them.
  */
-function purgeBuildCache(): Promise<void> {
+function purgeBuildCache(force: boolean): Promise<void> {
+  const log = new LogFormatter(
+    LogLevel.Info,
+    line => process.stderr.write(line.endsWith("\n") ? line : line + "\n"),
+    process.stderr.isTTY === true && !process.env.NO_COLOR
+  );
   const root = getBuildCacheRoot();
-  const live = purgeCache(root);
-  if (live.length > 0) {
-    process.stderr.write(
-      `error: fabr's cache at ${root} is in use by other fabr processes (${live.join(", ")}); stop them and try again\n`
-    );
+  const live = purgeCache(root, force);
+  const processes = live.join(", ");
+  if (live.length > 0 && force) {
+    log.log(DIAG_CACHE_PURGED_IN_USE, { root, processes });
+  } else if (live.length > 0) {
+    log.log(DIAG_CACHE_IN_USE, {
+      root,
+      processes,
+      help: ["stop them and try again, or remove it anyway with `fabr cache purge -f` (they may then fail)"],
+    });
     return new Promise(() => flushAndExit(1));
   }
   process.stderr.write(`Removed fabr's cache at ${root}\n`);
@@ -321,7 +338,7 @@ export function runFabr(options: Options): Promise<void> {
     case "sync":
       return runWith(options, (model, execution, site) => syncTargets(model, options, execution, site));
     case "cache":
-      return purgeBuildCache();
+      return purgeBuildCache(options.force);
     case "build-server": {
       /* One server for the run, across every model a reload makes. */
       return getSourceRoot().then(root => {

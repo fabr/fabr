@@ -293,6 +293,7 @@ describe("Command", () => {
 
   it("takes 'purge' as the cache command's one argument", () => {
     expect(parseCommandLine(["node", "fabr", "cache", "purge"]).command).to.equal("cache");
+    expect(parseCommandLine(["node", "fabr", "cache", "purge", "-f"]).force).to.equal(true);
     expect(capture(["cache", "prune"]).err.join("\n")).to.match(/'cache' command takes 'purge'/);
     expect(capture(["cache"]).err.join("\n")).to.match(/'cache' command takes 'purge'/);
   });

@@ -623,21 +623,23 @@ again, and produces the same results. The cache is at `~/Library/Caches/fabr` on
 Windows, or wherever `FABR_CACHE_DIR` says.
 
 ```sh
-fabr cache purge
+fabr cache purge [-f]
 ```
 
 Use it rather than `rm -rf`: on macOS and Linux, fabr makes the directories of the installed trees
 in its cache read-only, so that a program running from one can't change what other builds use,
 and `rm -rf` can't remove their contents. Where another fabr process is using the cache, nothing is removed
-and the command fails, naming the processes; stop them and run it again.
+and the command fails, naming the processes; stop them and run it again. With `-f` (`--force`),
+it removes the cache anyway and warns, naming them: a long-running process such as an editor's
+[build server](#build-server) may then fail and need restarting.
 
 ## Options
 
 | Option               | Applies to                                                 | Meaning                                                                                                                                                                                                                                                                         |
 | -------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-DNAME=VALUE`       | all                                                        | Set a configuration property for this run, overriding the build file and any default. `NAME` is a property's name (`BUILD_TYPE`, `my-prop`). For `run`, put it before the target.                                                                                               |
-| `-j N`, `--jobs N`   | all                                                        | Run at most `N` processes at once: build steps, tools and test files. By default, one per CPU. Every run of fabr on the machine also [shares one limit](/reference/fabr-socket/#sharing-slots-between-runs-of-fabr) of one per CPU.                                                 |
-| `-J N`               | all                                                        | Run at most `N` processes at once, as `-j N` does, without [sharing slots](/reference/fabr-socket/#sharing-slots-between-runs-of-fabr) with other runs of fabr. Can't be combined with `-j`. |
+| `-j N`, `--jobs N`   | all                                                        | Run at most `N` processes at once: build steps, tools and test files. By default, one per CPU. Every run of fabr on the machine also [shares one limit](/reference/fabr-socket/#sharing-slots-between-runs-of-fabr) of one per CPU.                                             |
+| `-J N`               | all                                                        | Run at most `N` processes at once, as `-j N` does, without [sharing slots](/reference/fabr-socket/#sharing-slots-between-runs-of-fabr) with other runs of fabr. Can't be combined with `-j`.                                                                                    |
 | `-w`                 | `build`, `test`, `run`, an operation's name                | Keep running, and rebuild, retest or restart when sources change. See [Watch mode](/guides/watch/).                                                                                                                                                                             |
 | `-u`, `--update`     | `test`                                                     | Record new and changed snapshots, and write them into your source tree.                                                                                                                                                                                                         |
 | `-t PATTERN`         | `test`                                                     | Run only the tests whose names match the regular expression `PATTERN`: for [JavaScript](/reference/js/testing/#running-tests), suite and test names joined by spaces; for [Java](/reference/java/testing/#running-some-of-the-tests), `Class#method`. Sets `TEST_NAME_PATTERN`. |

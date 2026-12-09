@@ -3072,14 +3072,15 @@ function liveFabrsOf(workRoot: string, now: number, own?: string): string[] {
 
 /**
  * Remove the build cache at `root` and everything in it, its read-only trees
- * included, where no fabr process is using it ({@link liveFabrsOf}).
+ * included, where no fabr process is using it ({@link liveFabrsOf}), or, with
+ * `force`, whether or not one is: a process using it may then fail.
  *
- * @return the work trees of the live processes using it (`<host>-<pid>`),
- *   where there are any and nothing was removed; otherwise empty.
+ * @return the work trees of the live processes using it (`<host>-<pid>`);
+ *   where there are any, nothing was removed unless `force`.
  */
-export function purgeCache(root: string): string[] {
+export function purgeCache(root: string, force = false): string[] {
   const live = liveFabrsOf(path.resolve(root, "work"), Date.now());
-  if (live.length === 0) {
+  if (live.length === 0 || force) {
     deleteTreeSync(root);
   }
   return live;

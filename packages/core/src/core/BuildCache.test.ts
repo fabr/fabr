@@ -230,7 +230,9 @@ describe("BuildCache", () => {
 
   it("reads a range of a stored file, fewer bytes where it ends first", async () => {
     const stored = await toPromise(
-      new BuildCache(root, NULL_LOG).getOrCreate("range", () => produced(new FileSet(new Map([["x.txt", MemoryFile.from("0123456789")]]))))
+      new BuildCache(root, NULL_LOG).getOrCreate("range", () =>
+        produced(new FileSet(new Map([["x.txt", MemoryFile.from("0123456789")]])))
+      )
     );
     const file = stored.getFile("x.txt")!;
     expect((await toPromise(file.getBuffer(2, 3))).toString()).to.equal("234");
@@ -2850,6 +2852,9 @@ describe("BuildCache.ensureTree (the tree pool)", () => {
     fs.mkdirSync(path.join(work, other));
     expect(purgeCache(root)).to.deep.equal([other]);
     expect(fs.existsSync(root)).to.equal(true);
+    /* Forced, it removes the cache anyway, naming the process using it. */
+    expect(purgeCache(root, true)).to.deep.equal([other]);
+    expect(fs.existsSync(root)).to.equal(false);
   });
 
   it("holds a tree's files as read-only hardlinks into the blob pool", async () => {

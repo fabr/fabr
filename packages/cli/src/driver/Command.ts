@@ -88,7 +88,8 @@ interface OptionSpec {
   /** What the option does for a particular command, where that differs from
    * `summary`, by command name. */
   summaries?: Map<string, string>;
-  /** Left out of the help (`-f`, see {@link Options.force}). */
+  /** Left out of the help of every command `summaries` does not name (`-f`,
+   * see {@link Options.force}). */
   hidden?: boolean;
 }
 
@@ -150,7 +151,13 @@ const OPTION_SPECS: OptionSpec[] = [
   { flag: "--no-progress", usage: "--no-progress", summary: "No progress display; step output streams as it arrives" },
   { flag: "--refresh", usage: "--refresh", summary: "Re-check tags and version lists, however recently fetched" },
   { flag: "--trace", usage: "--trace[=FILE]", summary: "Trace the run's work to FILE, fabr-trace.json by default" },
-  { flag: "-f", usage: "-f, --force", summary: "Rebuild the named targets even where cached", hidden: true },
+  {
+    flag: "-f",
+    usage: "-f, --force",
+    summary: "Rebuild the named targets even where cached",
+    summaries: new Map([["cache", "Remove the cache even while other fabr processes are using it"]]),
+    hidden: true,
+  },
 ];
 
 /** The options every command accepts. */
@@ -323,7 +330,7 @@ const COMMAND_SPECS: CommandSpec[] = [
     group: "Cache",
     synopsis: "purge",
     summary: "Remove fabr's cache (purge)",
-    accepts: [],
+    accepts: ["-f"],
     requiresTarget: true,
   },
 ];
@@ -366,7 +373,8 @@ export interface Options {
    * Rebuild the targets named on the command line, and the sub-targets they are
    * built from, even where their outputs are cached (`-f`/`--force`); their
    * dependencies are served from the cache as usual. Left out of the help.
-   * Exclusive with `-w`.
+   * Exclusive with `-w`. For `cache purge`, remove the cache even while other
+   * fabr processes are using it.
    */
   force: boolean;
   /** Run again the tests whose cached result failed (`--retry-failed`), rather
@@ -505,7 +513,7 @@ function renderUsageLine(command: string, synopsis: string, width: number): stri
 function optionRows(flags: Iterable<string>, command?: string): [string, string][] {
   return [...flags]
     .map(flag => OPTION_BY_FLAG.get(flag))
-    .filter((o): o is OptionSpec => o !== undefined && !o.hidden)
+    .filter((o): o is OptionSpec => o !== undefined && (!o.hidden || (command !== undefined && o.summaries?.has(command) === true)))
     .map(o => [o.usage, (command !== undefined ? o.summaries?.get(command) : undefined) ?? o.summary]);
 }
 
