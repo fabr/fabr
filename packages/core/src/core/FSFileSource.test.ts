@@ -30,6 +30,13 @@ import { Name, NamePartKind } from "./Name";
 import { parseName } from "../model/Parser";
 import { expect } from "chai";
 
+/** Wait until `condition` holds, for at most five seconds. */
+async function eventually(condition: () => boolean): Promise<void> {
+  for (let waited = 0; !condition() && waited < 5000; waited += 10) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 function toPromise<T>(computable: ComputableSource<T>): Promise<T> {
   return new Promise((resolve, reject) => computable.then(resolve, reject));
 }
@@ -281,7 +288,7 @@ describe("FSFileSource enumeration window (TreeQuery)", () => {
     expect(query.applyEvent("dir/big.ts", true)).to.equal(false);
     expect(await toPromise(query.recompute())).to.equal(null);
 
-    await new Promise(resolve => setTimeout(resolve, 25));
+    await eventually(() => seen.length > 0);
     expect(seen).to.deep.equal([["dir/small.ts"]]);
     expect(await toPromise(query.recompute())).to.equal(null);
   });
@@ -297,7 +304,7 @@ describe("FSFileSource enumeration window (TreeQuery)", () => {
 
     const dep = query.then(() => undefined); /* attach #1 */
     resolvers[0]({ names: ["dir/one.ts"], project: rel => rel });
-    await new Promise(resolve => setTimeout(resolve, 25));
+    await eventually(() => query.state === ComputableState.Valid);
 
     /* A change, recomputed into a prepared update the controller has not applied yet. */
     fs.writeFileSync(path.join(root, "dir", "two.ts"), "x");

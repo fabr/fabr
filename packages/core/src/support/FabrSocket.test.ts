@@ -29,8 +29,8 @@ import { Semaphore } from "./Semaphore";
 
 /** A client of the fabr socket: the responses it has had, by request id, and how to send requests and notifications. */
 interface IClient {
-  responses: Map<number | null, { result?: object; error?: { code: number; message: string } }>;
-  request(id: number | null, method: string, params?: object): void;
+  responses: Map<number | string | null, { result?: object; error?: { code: number; message: string } }>;
+  request(id: number | string | null, method: string, params?: object): void;
   notify(method: string, params?: object): void;
   sendRaw(text: string): void;
   closed(): boolean;
@@ -87,6 +87,22 @@ function toPromise<T>(computable: Computable<T>): Promise<T> {
   return new Promise((resolve, reject) => computable.then(resolve, reject));
 }
 
+let syncs = 0;
+
+/**
+ * Wait until the server has read every message `client` sent before this
+ * call: it answers each connection's messages in order, so the answer to a
+ * request for a method it does not serve comes after them.
+ */
+async function synced(client: IClient): Promise<void> {
+  const id = `sync-${syncs++}`;
+  client.request(id, "test/sync");
+  await eventually(() => client.responses.has(id));
+}
+
+/** Wait until `client`'s `fabr/initialize` has been answered. */
+const initialized = (client: IClient): Promise<void> => eventually(() => client.responses.has(0));
+
 /** @return true if request `id` has been granted its slot, otherwise false. */
 const granted = (client: IClient, id: number): boolean => client.responses.get(id)?.result !== undefined;
 
@@ -98,7 +114,7 @@ describe("FabrSocket.register", () => {
     try {
       expect(registered.env[FABR_SOCKET_VARIABLE]).to.match(/#[0-9a-f]{32}$/);
       const client = connect(registered);
-      await settle();
+      await initialized(client);
       expect(client.responses.get(0)).to.deep.include({
         result: { server: { name: "fabr" }, protocol: 1, capabilities: { slots: {} } },
       });
@@ -118,31 +134,31 @@ describe("FabrSocket.register", () => {
     );
     try {
       const [first, second, third] = [connect(registered), connect(registered), connect(registered)];
-      await settle();
+      await Promise.all([first, second, third].map(initialized));
       first.request(1, "slots/acquire");
-      await settle();
+      await eventually(() => granted(first, 1));
       second.request(1, "slots/acquire");
-      await settle();
+      await eventually(() => granted(second, 1));
       third.request(1, "slots/acquire");
       third.request(2, "slots/acquire");
-      await settle();
+      await synced(third);
       expect([granted(first, 1), granted(second, 1), granted(third, 1), granted(third, 2)]).to.deep.equal([true, true, false, false]);
       /* The process's own slot, given back, goes to the oldest waiting request. */
       first.notify("slots/release", { id: 1 });
-      await settle();
+      await eventually(() => granted(third, 1));
+      await synced(third);
       expect([granted(third, 1), granted(third, 2)]).to.deep.equal([true, false]);
       /* A slot of the limit, given back by closing, goes to the limit's next waiter. */
       await second.close();
       await eventually(() => granted(third, 2));
       expect(granted(third, 2)).to.equal(true);
       await Promise.all([first.close(), third.close()]);
-      await settle();
       /* Every slot back: the process's own, and the limit's free one. */
       const later = connect(registered);
-      await settle();
+      await initialized(later);
       later.request(1, "slots/acquire");
       later.request(2, "slots/acquire");
-      await settle();
+      await eventually(() => granted(later, 1) && granted(later, 2));
       expect([granted(later, 1), granted(later, 2)]).to.deep.equal([true, true]);
       await later.close();
     } finally {
@@ -158,11 +174,12 @@ describe("FabrSocket.register", () => {
     );
     try {
       const client = connect(registered);
-      await settle();
+      await initialized(client);
       client.request(1, "slots/acquire");
       client.request(2, "slots/acquire");
       client.request(3, "slots/acquire");
-      await settle();
+      await eventually(() => granted(client, 1) && granted(client, 2));
+      await synced(client);
       expect([granted(client, 1), granted(client, 2), granted(client, 3)], "the own slot, the limit's one, none").to.deep.equal([
         true,
         true,
@@ -171,27 +188,27 @@ describe("FabrSocket.register", () => {
       client.notify("$/cancelRequest", { id: 3 });
       client.request(4, "slots/unknown");
       client.request(5, "slots/acquire");
-      await settle();
+      await synced(client);
       expect(client.responses.get(3)?.error?.code).to.equal(-32800);
       /* Released while it waits, a request is withdrawn as a cancel withdraws it. */
       client.notify("slots/release", { id: 5 });
-      await settle();
+      await eventually(() => client.responses.has(5));
       expect(client.responses.get(5)?.error?.code).to.equal(-32800);
       expect(client.responses.get(4)?.error?.code).to.equal(-32601);
       const early = connect(registered, false);
       early.request(1, "slots/acquire");
-      await settle();
+      await eventually(() => early.responses.has(1));
       expect(early.responses.get(1)?.error?.code).to.equal(-32002);
       const stranger = connect({
         env: { [FABR_SOCKET_VARIABLE]: `${registered.env[FABR_SOCKET_VARIABLE].split("#")[0]}#nope` },
         unregister: () => undefined,
       });
-      await settle();
+      await initialized(stranger);
       expect(stranger.responses.get(0)?.error?.message).to.contain("unknown token");
       stranger.request(1, "slots/acquire");
-      await settle();
+      await eventually(() => stranger.responses.has(1));
       expect(stranger.responses.get(1)?.error?.code, "still not initialized").to.equal(-32002);
-      await Promise.all([client.close(), early.close()]);
+      await Promise.all([client.close(), early.close(), stranger.close()]);
     } finally {
       registered.unregister();
     }
@@ -204,25 +221,24 @@ describe("FabrSocket.register", () => {
     );
     try {
       const client = connect(registered);
-      await settle();
+      await initialized(client);
       client.request(1, "slots/acquire");
       client.request(2, "slots/acquire");
-      await settle();
+      await eventually(() => granted(client, 1) && granted(client, 2));
       expect([granted(client, 1), granted(client, 2)]).to.deep.equal([true, true]);
       /* Id 1 is still held: refused, and nothing more is taken. */
       client.request(1, "slots/acquire");
       client.request(null, "slots/acquire");
       client.request(3, "fabr/initialize", { token: registered.env[FABR_SOCKET_VARIABLE].split("#")[1] });
       client.sendRaw("Content-Length: 2\r\n\r\n[]");
-      await settle();
+      await synced(client);
       expect(client.responses.get(1)?.error?.code, "id 1 reused").to.equal(-32600);
       expect(client.responses.get(null)?.error?.code, "the batch, then the null id, refused").to.equal(-32600);
       expect(client.responses.get(3)?.error?.code).to.equal(-32600);
       /* Released, id 1 is free again, and both slots come back on closing. */
       client.notify("slots/release", { id: 1 });
-      await settle();
       client.request(1, "slots/acquire");
-      await settle();
+      await eventually(() => client.responses.get(1)?.result !== undefined);
       expect(client.responses.get(1)?.result).to.deep.equal({});
       await client.close();
       for (const [body, code] of [
@@ -232,21 +248,21 @@ describe("FabrSocket.register", () => {
       ] as const) {
         const odd = connect(registered);
         odd.sendRaw(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
-        await settle();
+        await eventually(() => odd.responses.has(null));
         expect(odd.responses.get(null)?.error?.code, body).to.equal(code);
         expect(odd.closed(), body).to.equal(false);
         await odd.close();
       }
       const huge = connect(registered, false);
       huge.sendRaw("Content-Length: 99999999999\r\n\r\n{");
-      await settle();
+      await eventually(() => huge.closed());
       expect(huge.closed(), "an oversized body").to.equal(true);
       /* The server is still serving: a new connection gets both slots. */
       const later = connect(registered);
-      await settle();
+      await initialized(later);
       later.request(1, "slots/acquire");
       later.request(2, "slots/acquire");
-      await settle();
+      await eventually(() => granted(later, 1) && granted(later, 2));
       expect([granted(later, 1), granted(later, 2)]).to.deep.equal([true, true]);
       await later.close();
     } finally {
@@ -264,22 +280,22 @@ describe("FabrSocket.register", () => {
     );
     try {
       const client = connect(registered);
-      await settle();
+      await initialized(client);
       client.request(1, "slots/acquire", { count: 2 });
-      await settle();
+      await eventually(() => granted(client, 1));
       client.request(2, "slots/acquire", { count: 2 });
-      await settle();
+      await eventually(() => granted(client, 2));
       client.request(3, "slots/acquire", { count: 3 });
       client.request(4, "slots/acquire");
       client.request(5, "slots/acquire", { count: 0 });
-      await settle();
+      await synced(client);
       expect(
         [1, 2, 3, 4].map(id => granted(client, id)),
         "own, two of four, then three waits with one behind it"
       ).to.deep.equal([true, true, false, false]);
       expect(client.responses.get(5)?.error?.code).to.equal(-32602);
       client.notify("slots/release", { id: 2 });
-      await settle();
+      await eventually(() => granted(client, 3) && granted(client, 4));
       expect([granted(client, 3), granted(client, 4)], "four free: three, then one").to.deep.equal([true, true]);
       await client.close();
     } finally {
@@ -298,26 +314,27 @@ describe("FabrSocket.register", () => {
     );
     try {
       const client = connect(registered);
-      await settle();
+      await initialized(client);
       client.request(1, "slots/acquire");
       client.request(2, "slots/acquire", { count: 3 });
-      await settle();
+      await eventually(() => granted(client, 1));
+      await synced(client);
       /* Another step's work, queued behind the request for three. */
       let ran = false;
       void limit.run(() => Computable.resolve((ran = true)));
       expect([granted(client, 1), granted(client, 2), ran]).to.deep.equal([true, false, false]);
       /* The own slot, given back, answers request 2, which leaves the queue. */
       client.notify("slots/release", { id: 1 });
-      await settle();
+      await eventually(() => granted(client, 2) && ran);
       expect([granted(client, 2), ran]).to.deep.equal([true, true]);
       client.request(3, "slots/acquire", { count: 3 });
-      await settle();
+      await synced(client);
       let ranToo = false;
       void limit.run(() => Computable.resolve((ranToo = true)));
       await settle();
       expect(ranToo, "held back by request 3").to.equal(false);
       client.notify("$/cancelRequest", { id: 3 });
-      await settle();
+      await eventually(() => ranToo);
       expect(ranToo, "request 3 withdrawn").to.equal(true);
       await client.close();
     } finally {
@@ -332,13 +349,13 @@ describe("FabrSocket.register", () => {
       new FabrSocket().register((work, count, signal) => limit.run(work, count, signal), process.cwd())
     );
     const client = connect(registered);
-    await settle();
+    await initialized(client);
     client.request(1, "slots/acquire");
     client.request(2, "slots/acquire");
-    await settle();
+    await eventually(() => granted(client, 2));
     expect(granted(client, 2), "the limit's one slot").to.equal(true);
     registered.unregister();
-    await settle();
+    await eventually(() => client.closed());
     expect(client.closed()).to.equal(true);
     let ran = false;
     await toPromise(limit.run(() => Computable.resolve((ran = true))));
@@ -357,10 +374,10 @@ describe("FabrSocket.register", () => {
     const second = await toPromise(new FabrSocket(cacheOf("second")).register(admit, process.cwd()));
     try {
       const [a, b] = [connect(first), connect(second)];
-      await settle();
+      await Promise.all([a, b].map(initialized));
       a.request(1, "cache/get", { namespace: "tool", key: "k" });
       b.request(1, "cache/get", { namespace: "tool", key: "k" });
-      await settle();
+      await eventually(() => a.responses.has(1) && b.responses.has(1));
       expect([a.responses.get(1)?.result, b.responses.get(1)?.result]).to.deep.equal([
         { hash: HASH, size: 1, path: "/first" },
         { hash: HASH, size: 1, path: "/second" },
@@ -396,14 +413,14 @@ describe("FabrSocket.register", () => {
     const registered = await toPromise(socket.register(admit, cwd));
     try {
       const client = connect(registered);
-      await settle();
+      await initialized(client);
       client.request(1, "cache/get", { namespace: "tool", key: "held" });
       client.request(2, "cache/get", { namespace: "tool", key: "missing" });
       client.request(3, "cache/put", { namespace: "tool", key: "new", file: "out.bin", hash: HASH });
       client.request(4, "cache/put", { namespace: "tool", key: "new", file: "out.bin", hash: "not hex" });
       client.request(5, "cache/get", { namespace: "", key: "held" });
       client.request(6, "cache/put", { namespace: "tool", key: "new", file: outside, hash: HASH });
-      await settle();
+      await eventually(() => [1, 2, 3, 4, 5, 6].every(id => client.responses.has(id)));
       expect(client.responses.get(1)?.result).to.deep.equal({ hash: HASH, size: 4, path: "/store/held" });
       expect(client.responses.get(2)?.result).to.equal(null);
       expect(client.responses.get(3)?.result).to.deep.equal({ hash: HASH, size: 4, path: "/store/new" });
@@ -413,9 +430,9 @@ describe("FabrSocket.register", () => {
       await client.close();
       const without = await toPromise(new FabrSocket().register(admit, cwd));
       const refused = connect(without);
-      await settle();
+      await initialized(refused);
       refused.request(1, "cache/get", { namespace: "tool", key: "held" });
-      await settle();
+      await eventually(() => refused.responses.has(1));
       expect(refused.responses.get(1)?.error?.message).to.contain("fabr serves no cache");
       await refused.close();
       without.unregister();
