@@ -89,17 +89,27 @@ const DIAG_PLUGIN_LIBS = new Diagnostic<{ loc: ISourceSpan }>(
   "A plugin's libs are paths or patterns relative to the file declaring it, as an include's are"
 );
 
+/** Core's lib files, each read with the project's files with no `include`: STD.fabr, which declares core's
+ *  rules and repository types, and GIT.fabr, which declares its git repository types. */
+const CORE_LIBS = ["lib/STD.fabr", "lib/GIT.fabr"];
+
 /**
- * @return core's own contribution to every load: STD.fabr, which declares
- * core's rules and repository types and is read with the project's files, with
- * no `include`. Where it cannot be read, core's files hold none, and the load
- * reports it as a file not found.
+ * @return core's own contribution to every load: its lib files ({@link CORE_LIBS}). Where one
+ * cannot be read, core's files hold none of that name, and the load reports it as a file not
+ * found.
  */
 export function coreContribution(): PluginContribution {
   /* This module is in model/, beside core's entry point. */
-  const std = readLibFile(getLibFile(path.dirname(__dirname), "STD.fabr"), "lib/STD.fabr");
-  const files = new FileSet(new Map(std === undefined ? [] : [["lib/STD.fabr", std]]));
-  return { includes: [{ name: libKey(CORE_PACKAGE, "lib/STD.fabr"), files }] };
+  const files = new FileSet(
+    new Map(
+      CORE_LIBS.flatMap(name => {
+        const file = readLibFile(getLibFile(path.dirname(__dirname), path.posix.basename(name)), name);
+        return file === undefined ? [] : [[name, file] as const];
+      })
+    )
+  );
+  /* One set holds every lib file, since an include's files are its package's files. */
+  return { includes: CORE_LIBS.map(name => ({ name: libKey(CORE_PACKAGE, name), files })) };
 }
 
 /** Read the file at `hostPath`, one of a package's lib files at `name` within it, as an {@link FSFile}; undefined where it cannot be read. */
@@ -623,8 +633,8 @@ class ProjectLoader {
 
 /**
  * Load the project's build files, from `startFile`, into a BuildModel. The
- * model is made in rounds: the project's files and core's (`core`, STD.fabr by
- * default) first, then each round the `.fabr` files of the plugins the files
+ * model is made in rounds: the project's files and core's (`core`, its lib files
+ * by default) first, then each round the `.fabr` files of the plugins the files
  * so far use. A `plugin <name>;` is resolved, as a reference in the model so
  * far, once the root of its name is declared there, and waits until it is. An
  * `include <package>:<path>;` of one of a plugin's `optional_libs` is resolved

@@ -1,0 +1,47 @@
+# Core's git repository types: the files of git repositories at a revision,
+# and the git fabr runs to read them. Read with every project, beside STD.fabr.
+
+#
+# The repositories under a git hosting URL, each read at a revision with no
+# checkout:
+#
+#     git_repository @corp { url = "https://git.example.com/"; }
+#
+# `@corp:team/tool:<commit hash>` is then the files of that commit of
+# `https://git.example.com/team/tool`, and `@corp:team/tool:<commit hash>:docs/**`
+# some of them. A file's content is downloaded only when something refers to it.
+# fabr declares `@github` for you.
+#
+targetdef git_repository {
+    # The URL a repository's path is appended to, to make its remote: with a
+    # `/` between, unless it ends in `/` or `:` (`"git@github.com:"`).
+    url = REQUIRED STRING;
+}
+
+#
+# git, as GitHub Desktop's dugite-native project builds it for macOS, Linux and
+# Windows: `@dugite-dist:2.56.1` is that release, and `@dugite-dist:2.56.1:git`
+# its `git` command. Each archive is checked against the digest its release
+# states. fabr declares `@dugite-dist` for you.
+#
+targetdef dugite_distribution {
+    # The releases' API root, laid out as GitHub's for a repository.
+    url = REQUIRED STRING;
+}
+
+#
+# The git fabr runs to read git repositories: a release from `@dugite-dist`, or
+# the host's (`GIT = @host:git;`, 2.44 or later).
+#
+default GIT = @dugite-dist:2.56.1:git;
+
+default dugite_distribution @dugite-dist {
+    url = "https://api.github.com/repos/desktop/dugite-native";
+}
+
+default git_repository @github {
+    url = "https://github.com/";
+}
+
+repository git_repository = @fabr-build/core:rules/GitRepository;
+repository dugite_distribution = @fabr-build/core:rules/DugiteDistribution;

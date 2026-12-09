@@ -1,0 +1,560 @@
+/*
+ * Copyright (c) 2026 Nathan Keynes <nkeynes@deadcoderemoval.net>
+ *
+ * This file is part of Fabr.
+ *
+ * Fabr is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * Fabr is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU General Public License along with
+ * Fabr. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * The object store of one git remote: a bare repository held as a kept work
+ * dir of the build cache, used only as a database of the remote's objects.
+ * A commit is fetched into it whole, as a shallow clone fetches it, in one
+ * pack; file content the store lacks all the same (a commit an earlier
+ * version fetched without it) is fetched by object id.
+ */
+
+import fs from "fs";
+import path from "path";
+import { Readable } from "stream";
+import { createHash } from "crypto";
+import { BuildCache } from "../core/BuildCache";
+import { Computable } from "../core/Computable";
+import { FabrError } from "../core/Errors";
+import { deleteFile, readFileBuffer, rename, writeFile } from "../core/FSWrapper";
+import { FileSet, IFile } from "../core/FileSet";
+import { SymlinkFile } from "../core/SymlinkFile";
+import { secure, SecureString } from "../core/SecureString";
+import { executePipeline, IOutputHandle, ITaskReport, SILENT_REPORT } from "./Execute";
+import { Semaphore } from "./Semaphore";
+
+/** How fabr runs git: its command line up to the subcommand, and the variables it is started with. */
+export interface IGitProgram {
+  readonly argv: readonly SecureString[];
+  readonly env: ReadonlyMap<string, SecureString>;
+}
+
+/** What an object store reports its network work through: runs `work` as a fetch task of `resource`. */
+export type FetchTaskRunner = <T>(resource: string, work: (report: ITaskReport) => Computable<T>) => Computable<T>;
+
+/** What a store's caller supplies for each request: how git is run in its configuration, and how fetches are reported. */
+export interface IGitHost {
+  program(): Computable<IGitProgram>;
+  readonly fetching: FetchTaskRunner;
+}
+
+/** One entry of a tree as `git ls-tree -r` lists it. */
+export interface ITreeEntry {
+  /** Its git mode: `100644`, `100755`, `120000` (a symlink) or `160000` (a submodule). */
+  readonly mode: string;
+  /** Its object id: a blob's, or a submodule's commit. */
+  readonly id: string;
+  /** Its path within the tree. */
+  readonly path: string;
+}
+
+/** The object formats a repository may use, by the length of an object id. */
+export type ObjectFormat = "sha1" | "sha256";
+
+/** @return the object format whose ids are `id`'s length, or undefined where neither's are. */
+export function objectFormatOf(id: string): ObjectFormat | undefined {
+  return id.length === 40 ? "sha1" : id.length === 64 ? "sha256" : undefined;
+}
+
+/** The repository's directory within the kept work dir. */
+const REPOSITORY_DIR = "repository.git";
+/** The git modes of an executable file, a symlink (whose blob is its target) and a submodule (whose id is a commit of another repository). */
+const EXECUTABLE_MODE = "100755";
+const SYMLINK_MODE = "120000";
+const SUBMODULE_MODE = "160000";
+/** The most files of a tree placed in the pool at once, each holding an open file while placed. */
+const PLACING_AT_ONCE = 64;
+/** The empty file git reads as the user's global configuration. */
+const EMPTY_CONFIG = "empty.gitconfig";
+
+/** The funnel a store's commands run under, which bounds nothing: the store's lock does. */
+const UNLIMITED = new Semaphore(Number.MAX_SAFE_INTEGER);
+
+/** The configuration every command runs with, over the store's own: no credential helper, protocol v2, no background maintenance. */
+const COMMAND_CONFIG = ["-c", "credential.helper=", "-c", "protocol.version=2", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+/**
+ * The object store of one remote in one object format. Its commands run one at
+ * a time, and outside the run's process limit: a file's content is read from
+ * the store while a step staging it holds a slot.
+ */
+export class GitStore {
+  /** Held while a command runs, so commands on the repository run one at a time. */
+  private readonly lock = new Semaphore(1);
+  /** The kept work dir, once taken. */
+  private slot?: string;
+  /** True once the repository in {@link slot} is known to be whole. */
+  private ready = false;
+  /** The commits known to be held. */
+  private readonly fetched = new Set<string>();
+  /** How many output files this process has named. */
+  private outputs = 0;
+  /** Each commit's tree, as listed this run. */
+  private readonly trees = new Map<string, Computable<ITreeEntry[]>>();
+
+  constructor(
+    private readonly cache: BuildCache,
+    /** The remote's URL. */
+    private readonly remote: SecureString,
+    private readonly format: ObjectFormat
+  ) {}
+
+  /** @return the key of the kept work dir holding the store of `remote` in `format`. */
+  public static keyOf(remote: SecureString, format: ObjectFormat): string {
+    const digest = createHash("sha256").update(remote.toUnmaskedString()).digest("hex");
+    return `git-${format}-${digest.substring(0, 32)}`;
+  }
+
+  /**
+   * List the tree of `commit`, fetching the commit and its trees first where
+   * the store lacks them. Submodule entries are listed; the caller decides
+   * what to do with them. Rejects where the remote has no such commit.
+   */
+  public listTree(commit: string, host: IGitHost): Computable<ITreeEntry[]> {
+    let listed = this.trees.get(commit);
+    if (listed === undefined) {
+      listed = this.locked(host, git =>
+        this.fetchCommit(git, host, commit).then(() =>
+          this.run(git, ["ls-tree", "-r", "-z", "--full-name", commit], { output: true }).then(out => parseTree(out!))
+        )
+      );
+      this.trees.set(commit, listed);
+      listed.catch(() => {
+        if (this.trees.get(commit) === listed) {
+          this.trees.delete(commit);
+        }
+      });
+    }
+    return listed;
+  }
+
+  /**
+   * Get the files of `commit`'s tree, each blob streamed into the cache's pool
+   * through a handle `open` makes, with its mode, and each symlink as a link;
+   * submodules are left out. Content the store lacks is fetched first.
+   */
+  public extractTree(commit: string, host: IGitHost, open: () => IOutputHandle): Computable<FileSet> {
+    return this.listTree(commit, host).then(entries => {
+      const kept = entries.filter(entry => entry.mode !== SUBMODULE_MODE);
+      const byId = new Map<string, ITreeEntry[]>();
+      for (const entry of kept) {
+        byId.set(entry.id, [...(byId.get(entry.id) ?? []), entry]);
+      }
+      const ids = [...byId.keys()];
+      return this.locked(host, git =>
+        this.streamObjects(git, ids, byId, open).then(first =>
+          first.missing.length === 0
+            ? first.files
+            : this.fetchObjects(git, host, first.missing)
+                .then(() => this.streamObjects(git, first.missing, byId, open))
+                .then(second => {
+                  if (second.missing.length > 0) {
+                    throw new FabrError(
+                      `${this.remote.toDisplayString()} did not send ${second.missing.length} of '${commit}'s files`
+                    );
+                  }
+                  return [...first.files, ...second.files];
+                })
+        )
+      ).then(files => new FileSet(new Map(files)));
+    });
+  }
+
+  /**
+   * Read the objects `ids` with one `cat-file --batch`, each placed into the
+   * pool once per tree entry naming it (`byId`), or read as a link's target.
+   * @return the files placed, by path, and the ids the store lacks.
+   */
+  private streamObjects(
+    git: IGitProgram,
+    ids: readonly string[],
+    byId: ReadonlyMap<string, ITreeEntry[]>,
+    open: () => IOutputHandle
+  ): Computable<{ files: Array<[string, IFile]>; missing: string[] }> {
+    const out = this.outputPath();
+    return this.run(git, ["cat-file", "--batch"], { stdin: Buffer.from(ids.map(id => `${id}\n`).join("")), stdoutFile: out }).then(
+      () =>
+        Computable.from<{ files: Array<[string, IFile]>; missing: string[] }>((resolve, reject) => {
+          const placed: Array<Computable<Array<[string, IFile]>>> = [];
+          const missing: string[] = [];
+          const input = fs.createReadStream(out);
+          let placing = 0;
+          const settled = (): void => {
+            placing--;
+            if (placing < PLACING_AT_ONCE && input.isPaused()) {
+              input.resume();
+            }
+          };
+          splitBatch(input, {
+            missing: id => missing.push(id),
+            object: id => {
+              const entries = byId.get(id) ?? [];
+              const links = entries.filter(entry => entry.mode === SYMLINK_MODE);
+              const blobs = entries.filter(entry => entry.mode !== SYMLINK_MODE);
+              const handles = blobs.map(() => open());
+              const target: Buffer[] = [];
+              return {
+                write: chunk => {
+                  handles.forEach(handle => handle.stream.write(chunk));
+                  if (links.length > 0) {
+                    target.push(chunk);
+                  }
+                },
+                end: () => {
+                  const text = Buffer.concat(target).toString("utf8");
+                  const files: Array<[string, IFile]> = links.map(entry => [entry.path, new SymlinkFile(text)]);
+                  if (handles.length === 0) {
+                    placed.push(Computable.resolve(files));
+                    return;
+                  }
+                  placing++;
+                  if (placing >= PLACING_AT_ONCE) {
+                    input.pause();
+                  }
+                  const finalized = Computable.forAll(
+                    blobs.map((entry, at) =>
+                      handles[at]
+                        .finalize(entry.path, entry.mode === EXECUTABLE_MODE ? 0o755 : 0o644)
+                        .then((file): [string, IFile] => [entry.path, file])
+                    ),
+                    (...done: Array<[string, IFile]>) => [...files, ...done]
+                  );
+                  finalized.then(settled, settled);
+                  placed.push(finalized);
+                },
+              };
+            },
+          }).then(
+            () =>
+              Computable.forAll(placed, (...lists: Array<Array<[string, IFile]>>) => lists.flat()).then(
+                files => resolve({ files, missing }),
+                reject
+              ),
+            reject
+          );
+        }).finally(() => deleteFile(out).catch(() => undefined))
+    );
+  }
+
+  /** Run `work` with git as `host` runs it, holding the store's lock, the store opened first. */
+  private locked<T>(host: IGitHost, work: (git: IGitProgram) => Computable<T>): Computable<T> {
+    return host.program().then(git => this.lock.run(() => this.open(git).then(() => work(git))));
+  }
+
+  /**
+   * Take the store's kept work dir and make the repository in it where it has
+   * none, or clear the lock files a process killed while holding the slot
+   * left in it. A failed attempt leaves the slot to be made again.
+   */
+  private open(git: IGitProgram): Computable<void> {
+    if (this.ready) {
+      return Computable.resolve(undefined);
+    }
+    const dir = (this.slot ??= this.cache.holdKeptWorkDir(GitStore.keyOf(this.remote, this.format)));
+    const repository = path.join(dir, REPOSITORY_DIR);
+    if (fs.existsSync(path.join(repository, "HEAD"))) {
+      removeLockFiles(repository);
+      this.ready = true;
+      return Computable.resolve(undefined);
+    }
+    const made = path.join(dir, `${REPOSITORY_DIR}.new`);
+    fs.rmSync(made, { recursive: true, force: true });
+    const settings = [
+      ["remote.origin.promisor", "true"],
+      ["remote.origin.partialclonefilter", "blob:none"],
+      ["extensions.partialClone", "origin"],
+      ["core.repositoryformatversion", "1"],
+      ["gc.auto", "0"],
+      ["maintenance.auto", "false"],
+      ["fetch.writeCommitGraph", "false"],
+    ];
+    return writeFile(path.join(dir, EMPTY_CONFIG), "")
+      .then(() =>
+        this.run(git, ["init", "--bare", "--quiet", `--object-format=${this.format}`, "--template=", made], { cwd: dir, bare: false })
+      )
+      .then(() =>
+        settings.reduce<Computable<unknown>>(
+          (done, [name, value]) => done.then(() => this.run(git, ["config", name, value], { cwd: made, bare: false })),
+          Computable.resolve(undefined)
+        )
+      )
+      .then(() => rename(made, repository))
+      .then(() => {
+        this.ready = true;
+      });
+  }
+
+  /**
+   * Fetch `commit` with its trees and files where the store lacks it, kept as
+   * `refs/fabr/<commit>`. Rejects where the object is no commit, or the remote
+   * does not send it.
+   */
+  private fetchCommit(git: IGitProgram, host: IGitHost, commit: string): Computable<void> {
+    if (this.fetched.has(commit)) {
+      return Computable.resolve(undefined);
+    }
+    const held = (): Computable<string | undefined> =>
+      this.run(git, ["cat-file", "-t", commit], { output: true }).then(
+        out => out!.toString("utf8").trim(),
+        () => undefined
+      );
+    const check = (type: string | undefined): void => {
+      if (type !== undefined && type !== "commit") {
+        throw new FabrError(`'${commit}' in ${this.remote.toDisplayString()} is a ${type}, not a commit`).withHelp(
+          "name a revision by a commit's hash"
+        );
+      }
+    };
+    return held()
+      .then(type => {
+        check(type);
+        if (type !== undefined) {
+          return Computable.resolve(undefined);
+        }
+        return this.fetching(host, `commit ${commit.substring(0, 12)}`, report =>
+          this.run(
+            git,
+            [
+              "fetch",
+              "--quiet",
+              "--depth=1",
+              "--no-filter",
+              "--no-tags",
+              "--no-write-fetch-head",
+              "--recurse-submodules=no",
+              "origin",
+              `${commit}:refs/fabr/${commit}`,
+            ],
+            { report }
+          )
+        )
+          .catch(err => {
+            throw new FabrError(
+              `could not fetch '${commit}' from ${this.remote.toDisplayString()}: ${(err as Error).message}`
+            ).withHelp(
+              "check that the repository has this commit, and that its server lets a commit be fetched by its hash (git's protocol v2 does)"
+            );
+          })
+          .then(held)
+          .then(check);
+      })
+      .then(() => {
+        this.fetched.add(commit);
+      });
+  }
+
+  /** Run `work` as a fetch task of `resource`, as `host` reports one. */
+  private fetching<T>(host: IGitHost, resource: string, work: (report: ITaskReport) => Computable<T>): Computable<T> {
+    return host.fetching(resource, work);
+  }
+
+  /** Fetch the objects `ids` from the remote in one request. */
+  private fetchObjects(git: IGitProgram, host: IGitHost, ids: readonly string[]): Computable<void> {
+    return this.fetching(host, ids.length === 1 ? "file" : `${ids.length} files`, report =>
+      this.run(
+        git,
+        [
+          "-c",
+          "fetch.negotiationAlgorithm=noop",
+          "fetch",
+          "--quiet",
+          "--no-tags",
+          "--no-write-fetch-head",
+          "--recurse-submodules=no",
+          "--filter=blob:none",
+          "--stdin",
+          "origin",
+        ],
+        { report, stdin: Buffer.from(ids.map(id => `${id}\n`).join("")) }
+      )
+    ).then(() => undefined);
+  }
+
+  /** @return the path of the file a command's stdout is written to, unique within this process's slot. */
+  private outputPath(): string {
+    return path.join(this.slot!, `stdout-${process.pid}-${++this.outputs}`);
+  }
+
+  /**
+   * Run `git` with `args` in the repository (or `cwd`, for a command that
+   * makes one), the remote's URL given on the command line and never stored.
+   * With `output`, resolve with what it wrote to stdout.
+   */
+  private run(
+    git: IGitProgram,
+    args: readonly (string | SecureString)[],
+    opts: { cwd?: string; bare?: boolean; stdin?: Buffer; output?: boolean; stdoutFile?: string; report?: ITaskReport }
+  ): Computable<Buffer | undefined> {
+    const dir = this.slot!;
+    const cwd = opts.cwd ?? path.join(dir, REPOSITORY_DIR);
+    const out = opts.stdoutFile ?? this.outputPath();
+    const captured = opts.output === true || opts.stdoutFile !== undefined;
+    const env = new Map<string, string | SecureString>([
+      ...git.env,
+      ["GIT_CONFIG_NOSYSTEM", "1"],
+      ["GIT_CONFIG_GLOBAL", path.join(dir, EMPTY_CONFIG)],
+      ["GIT_TERMINAL_PROMPT", "0"],
+      ["GIT_NO_LAZY_FETCH", "1"],
+      ["GIT_SSH_COMMAND", "ssh -o BatchMode=yes"],
+      ...passedThrough(),
+    ]);
+    if (opts.bare !== false) {
+      env.set("GIT_DIR", cwd);
+    }
+    const config = [...COMMAND_CONFIG, "-c", secure`remote.origin.url=${this.remote}`];
+    return executePipeline(
+      UNLIMITED,
+      undefined,
+      [{ argv: [...git.argv, ...config, ...args], ...(captured ? { stdoutFile: out } : {}) }],
+      cwd,
+      () => {
+        throw new FabrError("internal: a git command captures nothing");
+      },
+      opts.stdin,
+      opts.report ?? SILENT_REPORT,
+      env
+    ).then(() =>
+      opts.output ? readFileBuffer(out).then(content => deleteFile(out).then(() => content)) : Computable.resolve(undefined)
+    );
+  }
+}
+
+/** Remove the lock files under `dir`: git's, left by a process killed holding them. */
+function removeLockFiles(dir: string): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
+    if (entry.isFile() && entry.name.endsWith(".lock")) {
+      fs.rmSync(path.join(entry.parentPath, entry.name), { force: true });
+    }
+  }
+}
+
+/** The variables of fabr's own environment git is given: where ssh finds the user's keys,
+ *  configuration and agent, and the proxies and certificates of the network. */
+const PASSED_THROUGH = [
+  "HOME",
+  "SSH_AUTH_SOCK",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "HTTP_PROXY",
+  "http_proxy",
+  "NO_PROXY",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+];
+
+/** @return the variables of fabr's own environment in {@link PASSED_THROUGH}, those set. */
+function passedThrough(): Array<[string, string]> {
+  return PASSED_THROUGH.flatMap(name => {
+    const value = process.env[name];
+    return value === undefined ? [] : [[name, value] as [string, string]];
+  });
+}
+
+/** Parse `git ls-tree -r -z` output: `<mode> <type> <id>\t<path>`, each ended by a NUL. Throws on a path that is not UTF-8. */
+export function parseTree(out: Buffer): ITreeEntry[] {
+  const entries: ITreeEntry[] = [];
+  let at = 0;
+  while (at < out.length) {
+    const end = out.indexOf(0, at);
+    const record = out.subarray(at, end === -1 ? out.length : end);
+    at = end === -1 ? out.length : end + 1;
+    const tab = record.indexOf(9);
+    const [mode, , id] = record.subarray(0, tab).toString("latin1").split(" ");
+    const name = record.subarray(tab + 1);
+    const text = name.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(name)) {
+      throw new FabrError(`a path in the tree is not UTF-8: ${JSON.stringify(name.toString("latin1"))}`);
+    }
+    entries.push({ mode, id, path: text });
+  }
+  return entries;
+}
+
+/** What {@link splitBatch} hands each object's content to, as it arrives. */
+export interface IObjectSink {
+  write(chunk: Buffer): void;
+  end(): void;
+}
+
+/**
+ * Split `git cat-file --batch` output read from `input` into its objects as
+ * they stream: each object's content goes to the sink `handlers.object` makes
+ * for it, and each id reported missing to `handlers.missing`. Resolves once
+ * the input ends; rejects where it ends within an object.
+ */
+export function splitBatch(
+  input: Readable,
+  handlers: { object(id: string, size: number): IObjectSink; missing(id: string): void }
+): Computable<void> {
+  return Computable.from<void>((resolve, reject) => {
+    let header = Buffer.alloc(0);
+    let sink: IObjectSink | undefined;
+    /* Bytes of the current object still to come, then its ending newline. */
+    let remaining = 0;
+    let newline = false;
+    input.on("data", (data: Buffer) => {
+      let at = 0;
+      while (at < data.length) {
+        if (sink !== undefined) {
+          const take = Math.min(remaining, data.length - at);
+          if (take > 0) {
+            sink.write(data.subarray(at, at + take));
+          }
+          at += take;
+          remaining -= take;
+          if (remaining === 0) {
+            sink.end();
+            sink = undefined;
+            newline = true;
+          }
+        } else if (newline) {
+          at++;
+          newline = false;
+        } else {
+          const eol = data.indexOf(10, at);
+          header = Buffer.concat([header, data.subarray(at, eol === -1 ? data.length : eol)]);
+          if (eol === -1) {
+            break;
+          }
+          at = eol + 1;
+          const [id, type, size] = header.toString("latin1").split(" ");
+          header = Buffer.alloc(0);
+          if (type === "missing" || size === undefined) {
+            handlers.missing(id);
+          } else {
+            remaining = Number(size);
+            sink = handlers.object(id, remaining);
+            if (remaining === 0) {
+              sink.end();
+              sink = undefined;
+              newline = true;
+            }
+          }
+        }
+      }
+    });
+    input.on("error", reject);
+    input.on("end", () =>
+      sink === undefined && header.length === 0
+        ? resolve(undefined)
+        : reject(new FabrError("internal: git cat-file ended within an object"))
+    );
+  });
+}

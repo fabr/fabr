@@ -18,8 +18,8 @@
  */
 
 /* The package's public API. Core's own rules and repository types are
- * declared in lib/STD.fabr, which `coreContribution()` (model/Loader) adds to
- * every load; each plugin's rules are declared in its own `.fabr` files. */
+ * declared in its lib files (lib/STD.fabr, lib/GIT.fabr), which
+ * `coreContribution()` (model/Loader) adds to every load; each plugin's rules are declared in its own `.fabr` files. */
 
 export * from "./core/Constants";
 export * from "./Audit";

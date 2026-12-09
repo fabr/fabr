@@ -336,7 +336,7 @@ export interface RepositoryRegistration extends RepositoryImplementation {
 
 /**
  * Rules, repository types and `.fabr` files given to a load in code, beside
- * those its `.fabr` files declare: core's contribution (STD.fabr, see
+ * those its `.fabr` files declare: core's contribution (its lib files, see
  * `coreContribution`), or what a test lists.
  */
 export interface PluginContribution {

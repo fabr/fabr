@@ -16,6 +16,7 @@ together and share a version number.
 - Introduce `variants` for publishing multiple versions of a single target.
 - Add global (host-wide) process slot management.
 - Add force (-f) option to fabr cache purge.
+- Add git support
 
 @fabr-build/go
 

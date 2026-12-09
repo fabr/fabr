@@ -181,7 +181,7 @@ export abstract class Distribution<V, C> implements Namespace, TargetSource {
               tag: this.archiveTag,
               report: { resource: this.title, role: "content" },
               source: () => Computable.resolve(source),
-              keep: stripArchiveRoot,
+              keep: files => this.keepArchive(files),
             });
           const pkg = (): Computable<PackageFileSet> => release().then(files => new PackageFileSet(files, this.packageName, version));
           return this.underOperation(new ResolvedNode({ key, files: pkg }, this.packageName, version));
@@ -200,6 +200,11 @@ export abstract class Distribution<V, C> implements Namespace, TargetSource {
     return Computable.resolve(
       new ResolvedNode({ key: `runnable ${node.content.key}`, plain: true, files }, node.packageName, node.version)
     );
+  }
+
+  /** @return the files of a release's archive as the release holds them: by default, its one top directory stripped. */
+  protected keepArchive(files: FileSet): FileSet {
+    return stripArchiveRoot(files);
   }
 
   /** Make a release runnable (see {@link releaseRunnable}). */

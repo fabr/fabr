@@ -114,7 +114,7 @@ export class Fabr {
   public readonly sourceFileSource: SourceFileSource;
   /** The host's files read in place, whose index this run keeps (see {@link ExecutionContext.hostFileSource}). */
   private readonly hostFileSource: AbsolutePathSource<IndexedFileSource>;
-  /** Core's contribution to the model: STD.fabr, and the declarations of the machine fabr runs on (`HOST`, `ENV`). */
+  /** Core's contribution to the model: its lib files (STD.fabr, GIT.fabr), and the declarations of the machine fabr runs on (`HOST`, `ENV`). */
   private readonly core: PluginContribution;
   /** How the project is read. */
   private readonly loadOptions: ILoadOptions;
