@@ -116,8 +116,11 @@ export class SlotServer {
   private connections = 0;
   private idleTimer?: NodeJS.Timeout;
   private readonly startedAt = Date.now();
-  /** Until when only what is held and first requests are granted, once a reconnecting client has said so. */
-  private recoveringUntil?: number;
+  /**
+   * Whether only what is held and first requests are granted: `recovering` from
+   * when a reconnecting client says so until {@link RECOVERY_MS} later, then `over`.
+   */
+  private recovery?: "recovering" | "over";
 
   constructor(
     public readonly capacity: number,
@@ -157,9 +160,12 @@ export class SlotServer {
         initialized = true;
         this.clients.push(client);
         const now = Date.now();
-        if (fields.reconnecting === true && this.recoveringUntil === undefined && now - this.startedAt < RECOVERY_MS) {
-          this.recoveringUntil = now + RECOVERY_MS;
-          setTimeout(() => this.serve(), RECOVERY_MS).unref();
+        if (fields.reconnecting === true && this.recovery === undefined && now - this.startedAt < RECOVERY_MS) {
+          this.recovery = "recovering";
+          setTimeout(() => {
+            this.recovery = "over";
+            this.serve();
+          }, RECOVERY_MS).unref();
         }
         return {
           server: { name: "fabr-slot-server" },
@@ -254,7 +260,7 @@ export class SlotServer {
         this.grant(client.waiting.shift()!);
       }
     }
-    if (this.recoveringUntil !== undefined && Date.now() < this.recoveringUntil) {
+    if (this.recovery === "recovering") {
       return;
     }
     for (;;) {
