@@ -67,7 +67,9 @@ describe("e2e: driver CLI", () => {
       "fabr_home h/home { }\n" +
       "H = h/*;\n" +
       "catalog cats/c { deps = @fabr-home:@fabr-build/core; }\n" +
-      /* Host programs every platform has: the node running this suite. */
+      /* Host programs every platform has: the node running this suite, as the
+       * shell too, which nothing here runs (Windows' default is `sh` on PATH). */
+      `SHELL = ${HOST_NODE};\n` +
       `script host_s { entry = src/a.txt; deps = ${HOST_NODE}; }\n` +
       `patched box { srcs = src:**/*; run = ${HOST_NODE} -e 0; }\n` +
       "sync empty { }\n" +
