@@ -127,6 +127,28 @@ exports = src:index.ts src:server.ts src:lib/api.ts;
 A stylesheet or data file can be listed too, and is exported under its built name:
 `src:theme.scss` as `"./theme.css"`.
 
+To publish an entry point at another subpath, rename it in `exports`. The file stays where `srcs`
+or `resources` put it; only the subpath changes. Keep the file's extension in the new name: the
+subpath is made from it as from any other name, so `index` at the top is the package's root.
+
+```
+srcs = src:**/*.ts;
+resources = lib/version.cjs lib/version.d.cts;
+exports = lib/version.cjs -> index.cjs src:api/sync/api.ts -> sync.ts src:ast/*.ts -> ast/*.ts;
+```
+
+```json
+"exports": {
+  ".":        { "types": "./lib/version.d.cts", "default": "./lib/version.cjs" },
+  "./ast/is": { "types": "./ast/is.d.ts",       "default": "./ast/is.js" },
+  "./sync":   { "types": "./api/sync/api.d.ts", "default": "./api/sync/api.js" },
+  "./package.json": "./package.json"
+}
+```
+
+A renamed entry point is found among `srcs` and `resources` as the same file, from the same source,
+that the renamed reference names. A file neither holds is compiled under its new name.
+
 ### Both module formats
 
 With a `dual` module format (`JS_TARGET = es2022-dual;`), the package holds both: CommonJS as
@@ -566,6 +588,9 @@ can publish to several registries.
 | `metadata key 'x' is set by fabr and cannot be overridden` | A generated field in `metadata` | Remove it; set the corresponding property instead. |
 | `metadata key 'x' is not carried into a published package` | A checkout-only field in `metadata` | Remove it. |
 | `'x' is named in exports, but produces nothing importable in the built package` | An `exports` entry such as a `.d.ts` file | List a source that compiles to JavaScript. |
+| `'x' is exported as 'y', which names no module` | A module renamed in `exports` to a name without a module's extension | Keep the extension: `src:x.ts -> y.ts`. |
+| `'a' and 'b' are both exported at './x'` | Two `exports` entries whose names give one subpath | Rename one of them. |
+| `'x' in exports is the file the package holds at 'a', 'b'` | A renamed entry that `srcs` and `resources` hold at two names | Rename it from the name it has in one of them. |
 | `publishing … failed (401)` or `(403)` | No credential for the registry, or one that can't publish this package | Check the `.npmrc` entry and that the environment variable it names is set. |
 | `trusted publishing was refused for x` | No trusted publisher is configured for the package, or it names another repository or workflow | Configure the workflow or pipeline as the package's trusted publisher, or give a credential in `.npmrc`. |
 | `cannot publish x with provenance: its package.json names no repository` | The package would be published with provenance, which npm accepts only from the repository the package names | Add `repository` to the target's `metadata`, or set `provenance = off;` on the registry. |

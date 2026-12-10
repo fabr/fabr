@@ -43,6 +43,7 @@ import {
   FileSet,
   FileSource,
   Flag,
+  type IFile,
   getNativeCodeTriple,
   isNativeCodeMime,
   mapComputable,
@@ -81,7 +82,7 @@ import {
   withBinShebangs,
 } from "../JSPackage";
 import { assertPackageVersion, NPM_FORMAT, platformGatesOf } from "../NPMProtocol";
-import { createPackageJson } from "../PackageJson";
+import { createPackageJson, type IExportedFile } from "../PackageJson";
 
 /** The requirements of a package's build. */
 type PackageRequirements = {
@@ -171,6 +172,7 @@ function describePackage(
 ): Computable<RuleResult> {
   const { exported, compileSources, compileDeps } = packageCompileInputs({
     srcs: sets.srcs,
+    resources: sets.resources,
     tests: sets.tests,
     exports: sets.exports,
     deps: [...sets.dependencies, ...sets.provided, ...sets.optional_provided, ...sets.compile_deps],
@@ -185,7 +187,7 @@ function describePackage(
       return compileContents(context, compileSources, compileDeps, { packageName: context.name, constraints, describe: true }).then(
         contents => {
           const manifest = createPackageJson({
-            files: conventionalEmit(compileSources, jsTarget),
+            files: FileSet.unionAll(conventionalEmit(compileSources, jsTarget), ...sets.resources),
             name: context.name,
             version: version?.toString().toUnmaskedString(),
             declared: [],
@@ -193,7 +195,7 @@ function describePackage(
             optionalProvided: [],
             jsTarget,
             metadata,
-            exports: [...exported].map(([sourceName]) => sourceName),
+            exports: exported,
             rewrites: contents.rewrites,
           });
           const laidOut = layOutUnits(new Map([["build", contents.compiled]]));
@@ -223,9 +225,9 @@ function describePackage(
 
 /** What a package's compile is made from. */
 export interface IPackageCompileInputs {
-  /** The sources the target names as its entry points. */
-  exported: FileSet;
-  /** `srcs` with the entry points. */
+  /** The files the target names in `exports`, each with where the package holds it. */
+  exported: IExportedFile[];
+  /** `srcs` with the entry points neither it nor `resources` holds. */
   sources: FileSet;
   /** What the package's compile compiles: the sources, less everything test-only. */
   compileSources: FileSet;
@@ -240,16 +242,17 @@ export interface IPackageCompileInputs {
  */
 export function packageCompileInputs(parts: {
   srcs: FileSet[];
+  resources: FileSet[];
   tests: FileSet[];
   exports: FileSet[];
   deps: FileSet[];
   testOnly: FileSet[];
 }): IPackageCompileInputs {
-  /* The entry points are compile inputs of their own, so one need not be in
-   * `srcs` (as js_bundle's `entry` need not be in its `srcs`). A file named in
-   * both is one file, not a conflict. */
-  const exported = FileSet.unionAll(...parts.exports);
-  const sources = FileSet.unionAll(...parts.srcs, exported);
+  /* An entry point the sources and resources do not hold is a compile input
+   * of its own, so one need not be in `srcs` (as js_bundle's `entry` need not
+   * be in its `srcs`). */
+  const { exported, unheld } = locateExports(FileSet.unionAll(...parts.exports), [...parts.srcs, ...parts.resources]);
+  const sources = FileSet.unionAll(...parts.srcs, unheld);
   const tests = FileSet.unionAll(...parts.tests);
   /* `srcs` less everything test-only: `tests`, and the source files among
    * the test-only lists (`test_deps`' test support, such as a harness,
@@ -259,6 +262,43 @@ export function packageCompileInputs(parts: {
   const compileSources = compileSourcesOf(sources.minus(tests).minus(FileSet.unionAll(...testOnlySources)));
   const compileDeps = parts.deps.filter((dep): dep is FileSet => dep instanceof FileSet);
   return { exported, sources, compileSources, compileDeps };
+}
+
+/**
+ * Find where the package holds each file `exports` names, among `held` (its
+ * sources and resources): at its name in `exports` where `held` has that file
+ * there, else wherever `held` has the same file, which is where `exports`
+ * renames it (`src/api/sync/api.ts -> sync.ts`). Where the file's source path
+ * is known, only a file of `held` at that source path is the same file. A
+ * file `held` has nowhere is held at its name in `exports`, and returned in
+ * `unheld`. Throws where `held` has the same file at several names.
+ */
+function locateExports(exports: FileSet, held: FileSet[]): { exported: IExportedFile[]; unheld: FileSet } {
+  const located = new Map<string, IFile>();
+  const exported = [...exports].map(([name, file]): IExportedFile => {
+    if (held.some(set => set.getFile(name)?.isSameFile(file))) {
+      located.set(name, file);
+      return { name, source: name };
+    }
+    const sourcePath = exports.sourcePathOf(name);
+    const matches = held.flatMap(set =>
+      [...set]
+        .filter(([source, other]) => other.isSameFile(file) && (sourcePath === undefined || set.sourcePathOf(source) === sourcePath))
+        .map(([source]) => source)
+    );
+    const sources = [...new Set(matches)].sort();
+    if (sources.length > 1) {
+      throw new FabrError(`'${name}' in exports is the file the package holds at ${sources.map(source => `'${source}'`).join(", ")}`).withHelp(
+        "export the one meant by the name it has there, renamed"
+      );
+    }
+    if (sources.length === 0) {
+      return { name, source: name };
+    }
+    located.set(name, file);
+    return { name, source: sources[0] };
+  });
+  return { exported, unheld: exports.minus(new FileSet(located)) };
 }
 
 /**
@@ -327,6 +367,7 @@ function buildJsPackage(
         }) => {
           const { exported, sources, compileSources, compileDeps } = packageCompileInputs({
             srcs: srcSets,
+            resources: resourceSets,
             tests: testSets,
             exports: exportSets,
             deps: [...deps, ...provided, ...optionalProvided, ...compileOnly],
@@ -404,9 +445,8 @@ function buildJsPackage(
                     optional: variantDependencies(edges.dependencies),
                     jsTarget,
                     metadata,
-                    /* Named by their source names; the manifest maps each to the
-                     * files emitted for it. */
-                    exports: [...exported].map(([sourceName]) => sourceName),
+                    /* The manifest maps each to the files emitted for it. */
+                    exports: exported,
                     rewrites,
                     platform,
                   });

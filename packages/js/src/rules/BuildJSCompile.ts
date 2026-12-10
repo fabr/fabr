@@ -239,6 +239,9 @@ export function makeTsConfig(
        * names' type. This only makes the import resolve; what the output names
        * in its place is the `rewrite_imports` property's. */
       allowArbitraryExtensions: true,
+      /* Accept a relative import written with a TypeScript extension
+       * (`./x.ts`); the driver names the emitted file in its place. */
+      allowImportingTsExtensions: true,
       target: jsTarget.version,
       ...(needsDownlevelIteration(jsTarget.version) ? { downlevelIteration: true } : {}),
       /* `lib` is what the sources may use, `target` what is emitted: the

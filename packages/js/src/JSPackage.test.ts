@@ -334,6 +334,10 @@ describe("resolveSourceMode", () => {
     });
   });
 
+  it("leaves @internal declarations out of the emitted declarations for ts/strip_internal", () => {
+    expect(resolveSourceMode([new Flag("ts/strip_internal", [])])).to.deep.equal({ stripInternal: true });
+  });
+
   it("expands ts/emit_decorator_metadata through its provides (tsc rejects it on its own)", () => {
     const metadata = new Flag("ts/emit_decorator_metadata", [new Flag("ts/experimental_decorators", [])]);
     expect(resolveSourceMode([metadata])).to.deep.equal({

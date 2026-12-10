@@ -24,6 +24,7 @@ import {
   declaredDependencies,
   dependencyBlock,
   dependencyRequirement,
+  type IExportedFile,
   optionalPeers,
   requirementSpec,
 } from "./PackageJson";
@@ -64,10 +65,11 @@ async function generate(
 
 /** Generate a package.json for a package whose built contents are `files`
  *  (name → anything; only the names are read) and whose declared entry points
- *  are the sources `exports`. */
+ *  are `exports`: a source exported under its own name, or a source with the
+ *  name `exports` gives it. */
 async function generateExports(
   files: string[],
-  exports: string[],
+  exports: Array<string | IExportedFile>,
   module: JSTarget["module"] = "commonjs",
   rewrites: ReadonlyArray<Name> = []
 ): Promise<Record<string, unknown>> {
@@ -79,7 +81,7 @@ async function generateExports(
     provided: [],
     jsTarget: { ...JS_TARGET, module },
     metadata: new Map(),
-    exports,
+    exports: exports.map(entry => (typeof entry === "string" ? { name: entry, source: entry } : entry)),
     rewrites,
   });
   return JSON.parse(await file.readString());
@@ -460,6 +462,69 @@ describe("createPackageJson", () => {
     const pkg = await generateExports(["index.js", "100%.json"], ["index.ts", "100%.json"], "commonjs");
     const exports = pkg.exports as Record<string, unknown>;
     expect(exports["./100%.json"]).to.equal("./100%25.json");
+  });
+
+  it("publishes a renamed entry point at the subpath its name in exports gives, mapped to its own files", async () => {
+    const files = ["src/api/sync/api.js", "src/api/sync/api.d.ts", "src/ast/is.js", "src/ast/is.d.ts", "lib/version.cjs", "lib/version.d.cts"];
+    const pkg = await generateExports(files, [
+      { name: "sync.ts", source: "src/api/sync/api.ts" },
+      { name: "ast/is.ts", source: "src/ast/is.ts" },
+      { name: "index.cjs", source: "lib/version.cjs" },
+    ]);
+    expect(pkg.exports).to.deep.equal({
+      ".": { types: "./lib/version.d.cts", default: "./lib/version.cjs" },
+      "./ast/is": { types: "./src/ast/is.d.ts", default: "./src/ast/is.js" },
+      "./package.json": "./package.json",
+      "./sync": { types: "./src/api/sync/api.d.ts", default: "./src/api/sync/api.js" },
+    });
+  });
+
+  it("publishes a renamed resource at its name in exports", async () => {
+    const pkg = await generateExports(["index.js", "schemas/tsconfig.schema.json"], [
+      { name: "tsconfig.json", source: "schemas/tsconfig.schema.json" },
+    ]);
+    expect((pkg.exports as Record<string, unknown>)["./tsconfig.json"]).to.equal("./schemas/tsconfig.schema.json");
+  });
+
+  it("publishes a renamed css-module under each spelling of its name in exports", async () => {
+    const pkg = await generateExports(
+      ["styles/foo.css", "styles/foo.css.js", "styles/foo.css.d.ts"],
+      [{ name: "theme.module.scss", source: "styles/foo.module.scss" }],
+      "commonjs",
+      cssImportRewrites()
+    );
+    const exports = pkg.exports as Record<string, unknown>;
+    expect(exports["./theme.css"]).to.equal("./styles/foo.css");
+    expect(exports["./theme.css.js"]).to.deep.equal({ types: "./styles/foo.css.d.ts", default: "./styles/foo.css.js" });
+  });
+
+  it("rejects a module renamed to a name that is no module's", async () => {
+    try {
+      await generateExports(["src/api.js"], [{ name: "sync", source: "src/api.ts" }]);
+      expect.fail("expected the rename to be rejected");
+    } catch (err) {
+      expect((err as Error).message).to.equal("'src/api.ts' is exported as 'sync', which names no module");
+    }
+  });
+
+  it("publishes two entry points answered by one target once", async () => {
+    const pkg = await generateExports(["index.mjs", "index.d.mts"], ["index.mts", "index.cts"]);
+    expect((pkg.exports as Record<string, unknown>)["."]).to.deep.equal({ types: "./index.d.mts", default: "./index.mjs" });
+  });
+
+  it("rejects two entry points published at one subpath", async () => {
+    try {
+      await generateExports(
+        ["a.js", "b.js"],
+        [
+          { name: "x.ts", source: "a.ts" },
+          { name: "x.js", source: "b.js" },
+        ]
+      );
+      expect.fail("expected the collision to be rejected");
+    } catch (err) {
+      expect((err as Error).message).to.equal("'x.ts' and 'x.js' are both exported at './x'");
+    }
   });
 
   it("rejects an entry point nothing importable answers", async () => {

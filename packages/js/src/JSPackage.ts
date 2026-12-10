@@ -265,7 +265,8 @@ export function resolveJsxImportSource(directDeps: FileSet[]): Computable<string
  * The `compilerOptions` each source-mode flag sets, by the flag's qualified
  * name ({@link Flag.name}); the flags are declared in JS.fabr, and a target
  * lists them in its `deps`. The compile is strict by default, and these
- * relax it or select a source dialect (CommonJS interop, legacy decorators).
+ * relax it, select a source dialect (CommonJS interop, legacy decorators) or
+ * leave `@internal` declarations out of the emitted declarations.
  *
  * A flag is named for the option it sets, snake_cased: `no_` turns one off, a
  * bare name turns one on, and `allow_` turns off one of tsc's negative options
@@ -291,6 +292,7 @@ const SOURCE_MODE_OPTIONS: Record<string, Record<string, unknown>> = {
   "ts/experimental_decorators": { experimentalDecorators: true, useDefineForClassFields: false },
   /* tsc requires experimentalDecorators with this; the flag `provides` it (JS.fabr). */
   "ts/emit_decorator_metadata": { emitDecoratorMetadata: true },
+  "ts/strip_internal": { stripInternal: true },
 };
 
 /** @return the rank of an ES level, es5 < es2015 < … < esnext, `es6` ranking as

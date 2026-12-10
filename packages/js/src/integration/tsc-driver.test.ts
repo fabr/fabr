@@ -229,6 +229,79 @@ describe("the tsc driver", () => {
     expect(fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8")).to.contain("padded");
   });
 
+  it("leaves @internal declarations out of the emitted declarations under stripInternal", () => {
+    stage(work.root, [], [], []);
+    const config = path.join(work.root, "tsconfig.json");
+    const project = JSON.parse(fs.readFileSync(config, "utf8")) as { compilerOptions: Record<string, unknown> };
+    fs.writeFileSync(config, JSON.stringify({ ...project, compilerOptions: { ...project.compilerOptions, stripInternal: true } }));
+    fs.writeFileSync(
+      path.join(work.root, "src/index.ts"),
+      "/** @internal */\nexport function hidden(): number {\n  return 1;\n}\nexport const shown = hidden();\n"
+    );
+
+    const { status, output } = compile(work.root);
+    expect(output).to.equal("");
+    expect(status).to.equal(0);
+    const declaration = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(declaration).to.contain("shown");
+    expect(declaration).to.not.contain("hidden");
+    expect(fs.readFileSync(path.join(work.root, "build/index.js"), "utf8")).to.contain("function hidden");
+  });
+
+  /** Stage a project allowing imports written with a TypeScript extension,
+   * under `module` and the further `options`. */
+  const stageTsExtensions = (module: string, options: Record<string, unknown> = {}): void => {
+    stage(work.root, [], [], [], undefined, module);
+    const config = path.join(work.root, "tsconfig.json");
+    const project = JSON.parse(fs.readFileSync(config, "utf8")) as { compilerOptions: Record<string, unknown> };
+    fs.writeFileSync(
+      config,
+      JSON.stringify({ ...project, compilerOptions: { ...project.compilerOptions, allowImportingTsExtensions: true, ...options } })
+    );
+    fs.writeFileSync(path.join(work.root, "src/a.ts"), "export const a = 1;\n");
+  };
+
+  for (const module of ["commonjs", "es2022"]) {
+    it(`emits a ${module} import written with a TypeScript extension as the emitted file`, () => {
+      stageTsExtensions(module);
+      fs.writeFileSync(
+        path.join(work.root, "src/index.ts"),
+        'import { a } from "./a.ts";\nexport { a };\nexport type A = typeof import("./a.ts");\n'
+      );
+
+      const { status, output } = compile(work.root);
+      expect(output).to.equal("");
+      expect(status).to.equal(0);
+      const emitted = fs.readFileSync(path.join(work.root, "build/index.js"), "utf8");
+      expect(emitted).to.contain('"./a.js"');
+      expect(emitted).to.not.contain("./a.ts");
+      const declaration = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+      expect(declaration).to.contain('"./a.js"');
+      expect(declaration).to.not.contain("./a.ts");
+    });
+  }
+
+  it("emits an import-require written with a TypeScript extension as the emitted file", () => {
+    stageTsExtensions("commonjs");
+    fs.writeFileSync(path.join(work.root, "src/index.ts"), 'import a = require("./a.ts");\nexport const b = a.a;\n');
+
+    const { status, output } = compile(work.root);
+    expect(output).to.equal("");
+    expect(status).to.equal(0);
+    const emitted = fs.readFileSync(path.join(work.root, "build/index.js"), "utf8");
+    expect(emitted).to.contain('require("./a.js")');
+    expect(emitted).to.not.contain("./a.ts");
+  });
+
+  it("reports the refusal of TypeScript-extension imports where it stops the emit under noEmitOnError", () => {
+    stageTsExtensions("commonjs", { noEmitOnError: true });
+    fs.writeFileSync(path.join(work.root, "src/index.ts"), 'export { a } from "./a.ts";\n');
+
+    const { status, output } = compile(work.root);
+    expect(output).to.contain("TS5096");
+    expect(status).to.not.equal(0);
+  });
+
   it("takes a dependency's types from the fallback pool when the dependency itself declares none", () => {
     /* A phantom typings edge: `postprocessing`'s typings import `three`,
      * which ships no types of its own; the types live in a SIDECAR

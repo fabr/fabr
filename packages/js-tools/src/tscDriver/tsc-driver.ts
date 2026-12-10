@@ -180,6 +180,17 @@ interface IImportDeclarationNode extends INode {
   attributes?: unknown;
   assertClause?: unknown;
 }
+interface IImportEqualsDeclarationNode extends INode {
+  modifiers?: unknown;
+  isTypeOnly: boolean;
+  name: INode;
+  moduleReference: INode;
+}
+
+interface IExternalModuleReferenceNode extends INode {
+  expression: INode;
+}
+
 interface IExportDeclarationNode extends INode {
   modifiers?: unknown;
   isTypeOnly: boolean;
@@ -399,6 +410,8 @@ export interface ITypeScript {
       moduleSpecifier: INode,
       attributes: unknown
     ): INode;
+    updateImportEqualsDeclaration(node: INode, modifiers: unknown, isTypeOnly: boolean, name: INode, moduleReference: INode): INode;
+    updateExternalModuleReference(node: INode, expression: INode): INode;
     updateExportDeclaration(
       node: INode,
       modifiers: unknown,
@@ -424,6 +437,8 @@ export interface ITypeScript {
   visitEachChild(node: INode, visitor: (node: INode) => INode, context: unknown): INode;
   isImportDeclaration(node: INode): boolean;
   isExportDeclaration(node: INode): boolean;
+  isImportEqualsDeclaration(node: INode): boolean;
+  isExternalModuleReference(node: INode): boolean;
   isCallExpression(node: INode): boolean;
   isStringLiteral(node: INode): boolean;
   isImportTypeNode(node: INode): boolean;
@@ -1441,6 +1456,12 @@ interface IEmitLayout {
    * Rewrite rules apply either way.
    */
   rewriteExtensions: boolean;
+  /**
+   * Whether a relative specifier written with a TypeScript extension (`./x.ts`)
+   * is rewritten to name the file this compile emits, under any module
+   * system: set where the compile accepts such imports.
+   */
+  rewriteTsExtensions?: boolean;
   /** What a package specifier the resolution completed is written as instead
    * (`three/src/math/MathUtils` → `three/src/math/MathUtils.js`), whatever the
    * module system: an `exports` target names a file exactly, for `require` as
@@ -1590,7 +1611,9 @@ export function emittedSpecifier(from: string, target: string): string {
  * - Otherwise, where `layout.rewriteExtensions` is set, a relative specifier is
  *   rewritten to name the file this compile emits for what it resolves to
  *   (`./bar` → `./bar.js`, `./dir` → `./dir/index.js`), as node's ES-module
- *   loader requires and `tsc` does not write. One that resolves nowhere, or to
+ *   loader requires and `tsc` does not write; where `layout.rewriteTsExtensions`
+ *   is set, so is one written with a TypeScript extension (`./bar.ts` →
+ *   `./bar.js`), under any module system. One that resolves nowhere, or to
  *   a file this compile does not emit, or that names an existing file exactly
  *   other than the one it resolves to, is left as written.
  *
@@ -1656,7 +1679,7 @@ function specifierRewriter(
       if (matched !== undefined) {
         return prefix + renamedIfEmitted(matched, layout!);
       }
-      if (!layout!.rewriteExtensions) {
+      if (!layout!.rewriteExtensions && !(layout!.rewriteTsExtensions && TS_EXTENSION_SPECIFIER.test(specifier))) {
         return undefined;
       }
       const resolved = resolve(specifier, sourceFile.fileName);
@@ -1699,6 +1722,24 @@ function specifierRewriter(
               decl.exportClause,
               next,
               decl.attributes ?? decl.assertClause
+            )
+          );
+        }
+      ),
+      /* `import x = require("./x")`. */
+      forForm<IImportEqualsDeclarationNode>(
+        node => ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference((node as IImportEqualsDeclarationNode).moduleReference),
+        decl => {
+          const reference = decl.moduleReference as IExternalModuleReferenceNode;
+          const next = rewrite(reference.expression);
+          return (
+            next &&
+            ts.factory.updateImportEqualsDeclaration(
+              decl,
+              decl.modifiers,
+              decl.isTypeOnly,
+              decl.name,
+              ts.factory.updateExternalModuleReference(reference, next)
             )
           );
         }
@@ -2126,7 +2167,8 @@ function defaultImportInterop(ts: ITypeScript): TransformerFactory {
  * @return the layout this compile's specifiers are rewritten in, or undefined
  * where nothing would be rewritten. The extension rewrite is set for an
  * ES-module emit only (not CommonJS, `preserve`, or `node16`/`nodenext`, which
- * decide each file's format); rewrite rules, completed package specifiers and
+ * decide each file's format); the rewrite of a specifier written with a
+ * TypeScript extension, rewrite rules, completed package specifiers and
  * own-package specifiers apply under any module system.
  */
 function emitLayoutOf(
@@ -2140,7 +2182,14 @@ function emitLayoutOf(
   exists?: (file: string) => boolean
 ): IEmitLayout | undefined {
   const rewriteExtensions = emitsEsModules(ts, options);
-  if (!rewriteExtensions && rewrites === undefined && packageSpecifier === undefined && ownSpecifier === undefined) {
+  const rewriteTsExtensions = options[IMPORT_TS_EXTENSIONS] === true;
+  if (
+    !rewriteExtensions &&
+    !rewriteTsExtensions &&
+    rewrites === undefined &&
+    packageSpecifier === undefined &&
+    ownSpecifier === undefined
+  ) {
     return undefined;
   }
   const directory = (value: unknown): string | undefined => (typeof value === "string" ? path.resolve(root, value) : undefined);
@@ -2151,6 +2200,7 @@ function emitLayoutOf(
     jsExtension,
     rewrites,
     rewriteExtensions,
+    rewriteTsExtensions,
     packageSpecifier,
     ownSpecifier,
     exists,
@@ -2312,7 +2362,10 @@ export function renderDiagnostics(ts: ITypeScript, diagnostics: readonly Diagnos
  * `argv` holds the arguments after the program name. The project is the one
  * `-p`/`--project` names, else `tsconfig.json`. Where the project states none,
  * the driver sets `moduleResolution` ({@link resolutionFor}) and, where the
- * compiler has the option, `noUncheckedSideEffectImports: true`. Where a PnP
+ * compiler has the option, `noUncheckedSideEffectImports: true`. Where the
+ * project sets `allowImportingTsExtensions`, the compiler's refusal of it in a
+ * compile that emits JavaScript (TS5096) is dropped, and the specifier rewrite
+ * names the emitted file for each import written with a TypeScript extension. Where a PnP
  * table (`.pnp.data.json`) is staged, modules resolve through it
  * ({@link installResolution}) and emitted declarations are rewritten
  * ({@link rewriteDeclaration}). The emit also gets the specifier rewrite
@@ -2517,8 +2570,8 @@ export function main(argv: string[]): number {
    * ambient test asks the checker about original nodes. */
   const crossFormat = crossFormatGlobals(ts, parsed.options, () => program);
   /* In incremental mode the declaration traversal also records forwarding
-   * edges, so it runs even where nothing is rewritten (under a CommonJS emit
-   * `layout` is undefined and it only observes). */
+   * edges, so it runs even where nothing is rewritten (where `layout` is
+   * undefined it only observes). */
   const declarations =
     graph === undefined ? rewriter : specifierRewriter(ts, resolve, layout, (file, specifier) => graph.forwards(file, specifier));
   const before = [crossFormat?.transformer, rewriter].filter((entry): entry is TransformerFactory => entry !== undefined);
@@ -2600,7 +2653,7 @@ export function main(argv: string[]): number {
    * diagnostics are the wave's, with the compilation's option and global
    * diagnostics. Finished after emit, once the cross-format transform has seen
    * every `import.meta` it replaced. */
-  const collected = [
+  const collected = withoutTsExtensionsRefusal(parsed.options, [
     ...parsed.errors,
     ...(graph !== undefined
       ? graph.diagnostics(program)
@@ -2612,7 +2665,7 @@ export function main(argv: string[]): number {
             ...checked.flatMap(file => [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)]),
           ]),
     ...emitted.diagnostics,
-  ];
+  ]);
   const bridged = crossFormat === undefined ? collected : crossFormat.finishDiagnostics(collected);
   const diagnostics = ts.sortAndDeduplicateDiagnostics(installed === undefined ? bridged : installed.finishDiagnostics(bridged));
   if (diagnostics.length > 0) {
@@ -2646,6 +2699,27 @@ export function conditionsOf(ts: ITypeScript, options: CompilerOptions, mode?: n
 /** The option that makes an unresolvable side-effect import an error. Added in
  * TypeScript 5.6, so a compile may be driven by a compiler without it. */
 export const CHECK_SIDE_EFFECT_IMPORTS = "noUncheckedSideEffectImports";
+
+/** The option accepting relative imports written with a TypeScript extension. */
+const IMPORT_TS_EXTENSIONS = "allowImportingTsExtensions";
+
+/** The compiler's refusal of {@link IMPORT_TS_EXTENSIONS} in a compile that
+ *  emits JavaScript (TS5096). */
+const TS_EXTENSIONS_REFUSED = 5096;
+
+/** @return `diagnostics` without the compiler's refusal of
+ *  {@link IMPORT_TS_EXTENSIONS} where JavaScript is emitted: the specifier
+ *  rewrite names the emitted file for such an import. Not for a compile under
+ *  `noEmitOnError`, whose emit the refusal stops. */
+function withoutTsExtensionsRefusal(options: CompilerOptions, diagnostics: readonly Diagnostic[]): readonly Diagnostic[] {
+  return options.noEmitOnError === true
+    ? diagnostics
+    : diagnostics.filter(diagnostic => (diagnostic as IDiagnosticInfo).code !== TS_EXTENSIONS_REFUSED);
+}
+
+/** A relative specifier written with a TypeScript extension (`./x.ts`,
+ *  `./x.mts`, `./x.tsx`). */
+const TS_EXTENSION_SPECIFIER = /\.[cm]?tsx?$/;
 
 /** @return true if this compiler declares the option `name`, otherwise false;
  * false for every option where the compiler does not expose

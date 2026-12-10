@@ -353,33 +353,46 @@ function conditionsFor(names: ReadonlySet<string>, stem: string, formats: Readon
   return published.length === 1 ? published[0][1] : new Map(published.map(([format, answer]) => [format.condition, answer]));
 }
 
+/** A file a target names in `exports`: `name`, its name there, which its
+ *  subpath is made from, and `source`, the name the package's sources or
+ *  resources give it, which the files built for it are found by. The two
+ *  differ where `exports` renames it (`src/api/sync/api.ts -> sync.ts`). */
+export interface IExportedFile {
+  name: string;
+  source: string;
+}
+
 /**
- * Make the `exports` map for the sources a target names in `exports`, or
- * undefined where it names none. Each source is published at the subpath its
- * built file has without a map, so the map only makes the files it leaves out
+ * Make the `exports` map for the files a target names in `exports`, or
+ * undefined where it names none. Each is published at the subpath its name in
+ * `exports` gives it, which is the subpath its built file has without a map
+ * unless `exports` renames it, so the map only makes the files it leaves out
  * private.
  *
- * - A source's built name is the first of the compile's `rewrites` that
- *   matches it, else its own name (`foo.module.scss` → `foo.css.js`).
- * - A built JavaScript module is published at its stem: `.` for the root
- *   `index`, else `./<stem>`, with each format's conditions
- *   ({@link conditionsFor}).
+ * - A file's built name is the first of the compile's `rewrites` that matches
+ *   it, else its own name (`foo.module.scss` → `foo.css.js`); a name in
+ *   `exports` is rewritten alike.
+ * - A built JavaScript module is published at the stem of its name in
+ *   `exports`: `.` for the root `index`, else `./<stem>`, with each format's
+ *   conditions for the files built for it ({@link conditionsFor}).
  * - Where the stem is itself a built file (a css module's `foo.css.js` beside
  *   the stylesheet `foo.css`), `./<stem>` maps to that file, and the module is
  *   published under each spelling it has (`./foo.css.js`).
- * - A source whose built file is no module, declaration, map or manifest (a
- *   stylesheet, a JSON resource) maps that file to itself.
+ * - A file whose built file is no module, declaration, map or manifest (a
+ *   stylesheet, a JSON resource) maps its name in `exports` to that file.
  * - `./package.json` is always published.
  *
- * Throws where a source builds to nothing the package can publish.
+ * Throws where a file builds to nothing the package can publish, where a
+ * module is renamed to a name that is no module's, or where two files publish
+ * different targets at one subpath.
  */
 function exportsByConvention(
   files: FileSet,
-  sources: string[],
+  exported: ReadonlyArray<IExportedFile>,
   formats: ReadonlyArray<IExportFormat>,
   rewrites: ReadonlyArray<Name>
 ): Record<string, unknown> | undefined {
-  if (sources.length === 0) {
+  if (exported.length === 0) {
     return undefined;
   }
   const names = new Set([...files].map(([filename]) => filename));
@@ -394,21 +407,40 @@ function exportsByConvention(
     return source;
   };
   const entries = new Map<string, ExportConditions | string>();
-  for (const source of sources) {
+  const publishers = new Map<string, string>();
+  const publish = (subpath: string, target: ExportConditions | string, name: string): void => {
+    const other = entries.get(subpath);
+    if (other !== undefined && JSON.stringify(renderTarget(other)) !== JSON.stringify(renderTarget(target))) {
+      throw new FabrError(`'${publishers.get(subpath)}' and '${name}' are both exported at '${subpath}'`);
+    }
+    publishers.set(subpath, name);
+    entries.set(subpath, target);
+  };
+  for (const { name, source } of exported) {
     const delivered = deliveredNameOf(source);
+    const published = name === source ? delivered : deliveredNameOf(name);
     const stem = emittedStem(delivered);
     const conditions = stem === undefined ? undefined : conditionsFor(names, stem, formats);
     if (stem !== undefined && conditions !== undefined) {
+      const publishedStem = emittedStem(published);
+      if (publishedStem === undefined) {
+        throw new FabrError(`'${source}' is exported as '${name}', which names no module`).withHelp(
+          "keep the extension of the file's own name in the name it is exported as"
+        );
+      }
+      /* The subpaths a spelling of the built stem is published at, under the
+       * stem of the name in `exports`. */
+      const renamedSubpath = (subpath: string): string => `./${publishedStem}${subpath.slice(`./${stem}`.length)}`;
       if (names.has(stem)) {
-        entries.set(`./${stem}`, `./${stem}`);
+        publish(`./${publishedStem}`, `./${stem}`, name);
         for (const [subpath, target] of spellingSubpaths(names, stem, conditions)) {
-          entries.set(subpath, target);
+          publish(renamedSubpath(subpath), target, name);
         }
       } else {
-        entries.set(subpathOf(stem), conditions);
+        publish(subpathOf(publishedStem), conditions, name);
       }
     } else if (names.has(delivered) && isOpaqueContent(delivered)) {
-      entries.set(`./${delivered}`, `./${delivered}`);
+      publish(`./${published}`, `./${delivered}`, name);
     } else {
       throw new FabrError(`'${source}' is named in exports, but produces nothing importable in the built package`);
     }
@@ -574,6 +606,11 @@ function isOpaqueContent(name: string): boolean {
   return deliveredStem(name) === undefined && !name.endsWith(".map") && !DECLARATION_FILE.test(name) && name !== "package.json";
 }
 
+/** Render one subpath's target as the manifest writes it. */
+function renderTarget(target: ExportConditions | string): unknown {
+  return typeof target === "string" ? encodeTargetPath(target) : renderConditions(target);
+}
+
 /** Render a subpath→conditions table as the manifest's `exports` object, with
  *  `./package.json` added. Each target is written as the URL-relative path node
  *  reads it as ({@link encodeTargetPath}); keys are written as they are. Keys
@@ -583,7 +620,7 @@ function renderExports(entries: Map<string, ExportConditions | string>): Record<
   const map = new Map<string, unknown>(
     [...entries.keys()].sort().map(subpath => {
       const value = entries.get(subpath)!;
-      return [subpath, typeof value === "string" ? encodeTargetPath(value) : renderConditions(value)];
+      return [subpath, renderTarget(value)];
     })
   );
   map.set("./package.json", "./package.json");
@@ -609,10 +646,10 @@ export interface IPackageJsonInputs {
   optional?: ReadonlyMap<string, string>;
   jsTarget: JSTarget;
   metadata: PropertyMap;
-  /** The sources named in `exports`, by the name they compile under. Empty for
-   *  a target naming none: a single-format package then gets no map, and a dual
-   *  one the map {@link exhaustiveExports} makes. */
-  exports?: string[];
+  /** The files named in `exports`. Empty for a target naming none: a
+   *  single-format package then gets no map, and a dual one the map
+   *  {@link exhaustiveExports} makes. */
+  exports?: ReadonlyArray<IExportedFile>;
   /** The rewrite rules the compile applied (`ICompiledContents.rewrites`), each
    *  pairing a source name with the built file that answers it. */
   rewrites?: ReadonlyArray<Name>;
@@ -640,7 +677,8 @@ export interface IPackageJsonInputs {
  *
  * Each requirement is written as declared ({@link requirementSpec}), not as
  * resolved. Throws where a `metadata` key names a computed or stripped field,
- * a command two bins claim, or an `exports` source building to nothing.
+ * a command two bins claim, or an `exports` entry {@link exportsByConvention}
+ * refuses.
  */
 export function createPackageJson({
   files,

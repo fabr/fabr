@@ -55,4 +55,29 @@ describe("e2e: js_package exports", () => {
     const pkg = JSON.parse(runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]).stdout);
     expect(Object.keys(pkg.exports)).to.deep.equal([".", "./api/v1", "./package.json"]);
   });
+
+  it("publishes an entry point renamed in exports at the subpath its new name gives", () => {
+    /* The renamed files stay where `srcs` and `resources` put them; only the
+     * subpaths they are published at change. */
+    const project = {
+      ...base,
+      "lib/version.cjs": "exports.version = 1;\n",
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\njs_package thing { srcs = src:**/*.ts; resources = lib/version.cjs;\n" +
+        "  exports = src:api/v1.ts -> v1.ts lib/version.cjs -> index.cjs; }\n",
+    };
+    const listed = runFabr(project, ["-DJS_TARGET=es2020", "ls", "thing"]);
+    expect(listed.status, listed.stderr).to.equal(0);
+    const files = listed.stdout.split("\n");
+    expect(files).to.contain("api/v1.js");
+    expect(files).to.contain("lib/version.cjs");
+    expect(files).to.not.contain("v1.js");
+
+    const pkg = JSON.parse(runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]).stdout);
+    expect(Object.keys(pkg.exports)).to.deep.equal([".", "./v1", "./package.json"]);
+    expect(pkg.exports["."]).to.equal("./lib/version.cjs");
+    expect(JSON.stringify(pkg.exports["./v1"])).to.contain('"./api/v1.js"');
+  });
 });

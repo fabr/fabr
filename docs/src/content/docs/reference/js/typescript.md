@@ -28,7 +28,9 @@ your build file:
 | `strict` and the options it enables | On. Relax them per target with `ts/…` flags in `deps` (see below). |
 | `esModuleInterop` | On. Add `ts/no_es_module_interop` for code written with `import * as x` of a callable CommonJS module. |
 | `experimentalDecorators`, `emitDecoratorMetadata` | Off. Add `ts/experimental_decorators` or `ts/emit_decorator_metadata` (which implies the first). |
+| `stripInternal` | Off. Add `ts/strip_internal` to leave declarations marked `@internal` out of the package's `.d.ts` files. Its tests are compiled against those files, so they can't use those declarations either. |
 | `noUncheckedSideEffectImports` | On wherever the compiler supports it (TypeScript 5.6 and later). Add `ts/allow_unchecked_side_effect_imports` to turn it off. |
+| `allowImportingTsExtensions` | On. A relative import may name a TypeScript file by its own extension (`"./util.ts"`); the output names the emitted file ([Import extensions](#imports-get-the-file-extension-their-target-needs)). |
 | `jsx`, `jsxImportSource` | Set automatically when a target has `.tsx` or `.jsx` sources: the automatic runtime (`react-jsx`, or `react-jsxdev` in a `debug` build), imported from whichever of your direct dependencies publishes `./jsx-runtime`, such as `react` or `preact`. |
 | `sourceMap` | On, with sources inlined, for `BUILD_TYPE=debug` (the default) and `relwithdebinfo`; off for `release`. Each map names its source by its path in your project; see [Source maps](#source-maps). |
 | `moduleResolution` | Chosen for your compiler version. Imports resolve as described in [How imports resolve](#how-imports-resolve), whatever the output format. |
@@ -90,7 +92,7 @@ Anything else that differs from `tsc` is a bug, and we'd like to hear about it.
 | Imports resolve by the same rules for ES-module and CommonJS output | Output fix | [How imports resolve](#how-imports-resolve) |
 | `exports` maps are read as the specification requires | Spec fix | [`exports` maps](#exports-maps-are-read-as-the-specification-requires) |
 | More packages' type declarations are found | Output fix | [Finding declarations](#more-packages-type-declarations-are-found) |
-| Imports get the file extension their target needs | Output fix | [Import extensions](#imports-get-the-file-extension-their-target-needs) |
+| Imports get the file extension their target needs, including imports written with a TypeScript extension | Output fix | [Import extensions](#imports-get-the-file-extension-their-target-needs) |
 | Imports of your own package are written as relative paths | Output fix | [Own-package imports](#imports-of-your-own-package-are-written-as-relative-paths) |
 | `__dirname` and `import.meta` convert between module systems | Output fix | [Module-system globals](#__dirname-and-importmeta-convert-between-module-systems) |
 | Default imports of CommonJS packages bind the value their types describe | Output fix | [CommonJS default imports](#default-imports-of-commonjs-packages-bind-the-value-their-types-describe) |
@@ -180,6 +182,12 @@ import { parse } from "./parser";   // parser/index.ts
 import { format } from "./format.js";
 import { parse } from "./parser/index.js";
 ```
+
+An import written with a TypeScript extension (`"./format.ts"`) is rewritten the same way, in
+CommonJS output too. `tsc` accepts such imports only with `allowImportingTsExtensions`, which it
+refuses in a compile that emits JavaScript unless `rewriteRelativeImportExtensions` (TypeScript 5.7
+and later) is also set; fabr turns `allowImportingTsExtensions` on and rewrites the imports itself,
+whatever the compiler version.
 
 Imports you already wrote with the output extension (`"./format.js"`) are left unchanged, and so
 is an import that names an existing file exactly, such as `"./theme.css"`, even where a module of a

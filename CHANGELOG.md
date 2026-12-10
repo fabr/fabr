@@ -27,6 +27,9 @@ together and share a version number.
 - Fix running native binaries directly from an NPM package.
 - Label packages containing native code with the correct platform.
 - Add variant publishing support for npm.
+- js_package exports now accept renames eg `src:foo.ts -> bar.ts`
+- Add the `ts/strip_internal` flag, leaving `@internal` declarations out of a package's `.d.ts` files.
+- Allow relative imports by .ts by default.
 
 @fabr-build/java
 

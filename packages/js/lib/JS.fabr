@@ -176,6 +176,10 @@ default flag ts/experimental_decorators { }
 # only as types in decorated signatures are kept at run time. Turns on
 # `ts/experimental_decorators` too.
 default flag ts/emit_decorator_metadata { provides = ts/experimental_decorators; }
+# Leave declarations marked `@internal` in their doc comment out of the emitted
+# `.d.ts` files (`stripInternal: true`). The package's own tests are compiled
+# against those files, so they cannot use them either.
+default flag ts/strip_internal { }
 
 ################## Source version flags ###################
 
@@ -309,8 +313,9 @@ targetdef js_package extends npm_package {
     # does not need, such as one imported only for its types. Not written to
     # `package.json`.
     compile_deps = PACKAGES;
-    # The package's public entry points, named by the sources they compile
-    # from. They are compiled even if `srcs` doesn't list them.
+    # The package's public entry points, each published at the subpath its
+    # name here gives (`src:api/sync.ts -> sync.ts` as `./sync`). They are
+    # compiled even if `srcs` and `resources` don't hold them.
     exports = FILES;
     # Files to ship in the package as they are, without compiling or checking
     # them. The tests find them where the package ships them.
