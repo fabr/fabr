@@ -1728,7 +1728,8 @@ function specifierRewriter(
       ),
       /* `import x = require("./x")`. */
       forForm<IImportEqualsDeclarationNode>(
-        node => ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference((node as IImportEqualsDeclarationNode).moduleReference),
+        node =>
+          ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference((node as IImportEqualsDeclarationNode).moduleReference),
         decl => {
           const reference = decl.moduleReference as IExternalModuleReferenceNode;
           const next = rewrite(reference.expression);

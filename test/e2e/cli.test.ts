@@ -18,7 +18,8 @@
  */
 
 import { expect } from "chai";
-import { FabrResult, runFabr, runFabrClosingStream } from "./harness";
+import * as path from "node:path";
+import { FabrResult, HOST_NODE, runFabr, runFabrClosingStream } from "./harness";
 
 /**
  * Get what `fabr ls` of `name` alone lists, from the output of one `fabr ls` of
@@ -66,8 +67,9 @@ describe("e2e: driver CLI", () => {
       "fabr_home h/home { }\n" +
       "H = h/*;\n" +
       "catalog cats/c { deps = @fabr-home:@fabr-build/core; }\n" +
-      "script host_s { entry = src/a.txt; deps = @host:sh; }\n" +
-      "patched box { srcs = src:**/*; run = @host:true; }\n" +
+      /* Host programs every platform has: the node running this suite. */
+      `script host_s { entry = src/a.txt; deps = ${HOST_NODE}; }\n` +
+      `patched box { srcs = src:**/*; run = ${HOST_NODE} -e 0; }\n` +
       "sync empty { }\n" +
       "EMPTY = empty;\n",
     "src/a.txt": "AAA\n",
@@ -281,7 +283,7 @@ describe("e2e: driver CLI", () => {
   });
 
   it("lists a host program in a list read for its files as its one link", () => {
-    expect(listing("host_s")).to.equal("sh\nsrc/a.txt\n");
+    expect(listing("host_s")).to.equal(`${path.basename(process.execPath)}\nsrc/a.txt\n`);
   });
 
   it("prefers a declared name over a same-named directory", () => {

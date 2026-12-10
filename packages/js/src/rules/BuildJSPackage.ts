@@ -288,9 +288,9 @@ function locateExports(exports: FileSet, held: FileSet[]): { exported: IExported
     );
     const sources = [...new Set(matches)].sort();
     if (sources.length > 1) {
-      throw new FabrError(`'${name}' in exports is the file the package holds at ${sources.map(source => `'${source}'`).join(", ")}`).withHelp(
-        "export the one meant by the name it has there, renamed"
-      );
+      throw new FabrError(
+        `'${name}' in exports is the file the package holds at ${sources.map(source => `'${source}'`).join(", ")}`
+      ).withHelp("export the one meant by the name it has there, renamed");
     }
     if (sources.length === 0) {
       return { name, source: name };

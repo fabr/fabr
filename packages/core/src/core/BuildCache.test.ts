@@ -902,7 +902,10 @@ describe("BuildCache", () => {
     const content = Buffer.concat([SPOOLED, Buffer.from("tail")]);
     expect(file.hash).to.equal(hashString(content));
     expect(fs.readFileSync(path.join(root, "blob", file.hash)).equals(content)).to.equal(true);
-    expect(fs.statSync(path.join(root, "blob", file.hash)).mode & 0o777).to.equal(0o555);
+    /* NTFS has no exec bit: Windows reports a read-only file as 0o444 whatever its mode. */
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(root, "blob", file.hash)).mode & 0o777).to.equal(0o555);
+    }
     expect(spoolFiles(root)).to.deep.equal([]);
   });
 
@@ -915,7 +918,10 @@ describe("BuildCache", () => {
     };
     const [plain, exec] = await Promise.all([write(0o644), write(0o755)]);
     expect(plain.hash).to.equal(exec.hash);
-    expect(fs.statSync(path.join(root, "blob", exec.hash)).mode & 0o777).to.equal(0o555);
+    /* NTFS has no exec bit: Windows reports a read-only file as 0o444 whatever its mode. */
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(root, "blob", exec.hash)).mode & 0o777).to.equal(0o555);
+    }
     expect(spoolFiles(root)).to.deep.equal([]);
   });
 

@@ -465,7 +465,14 @@ describe("createPackageJson", () => {
   });
 
   it("publishes a renamed entry point at the subpath its name in exports gives, mapped to its own files", async () => {
-    const files = ["src/api/sync/api.js", "src/api/sync/api.d.ts", "src/ast/is.js", "src/ast/is.d.ts", "lib/version.cjs", "lib/version.d.cts"];
+    const files = [
+      "src/api/sync/api.js",
+      "src/api/sync/api.d.ts",
+      "src/ast/is.js",
+      "src/ast/is.d.ts",
+      "lib/version.cjs",
+      "lib/version.d.cts",
+    ];
     const pkg = await generateExports(files, [
       { name: "sync.ts", source: "src/api/sync/api.ts" },
       { name: "ast/is.ts", source: "src/ast/is.ts" },
@@ -480,9 +487,10 @@ describe("createPackageJson", () => {
   });
 
   it("publishes a renamed resource at its name in exports", async () => {
-    const pkg = await generateExports(["index.js", "schemas/tsconfig.schema.json"], [
-      { name: "tsconfig.json", source: "schemas/tsconfig.schema.json" },
-    ]);
+    const pkg = await generateExports(
+      ["index.js", "schemas/tsconfig.schema.json"],
+      [{ name: "tsconfig.json", source: "schemas/tsconfig.schema.json" }]
+    );
     expect((pkg.exports as Record<string, unknown>)["./tsconfig.json"]).to.equal("./schemas/tsconfig.schema.json");
   });
 
