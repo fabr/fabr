@@ -20,13 +20,47 @@
 import { expect } from "chai";
 import { SecureString } from "../core/SecureString";
 import { Readable } from "stream";
-import { GitStore, objectFormatOf, parseTree, splitBatch } from "./GitStore";
+import { HttpStatusError, NoCredentialError } from "../core/Errors";
+import { GitStore, objectFormatOf, parseTree, splitBatch, unreachable } from "./GitStore";
 
 const BLOB = "0123456789abcdef0123456789abcdef01234567";
 const OTHER = "89abcdef0123456789abcdef0123456789abcdef";
 const SHA256 = "a".repeat(64);
 
 describe("GitStore", () => {
+  describe("unreachable", () => {
+    it("reads a failure to reach the remote as the system error it is", () => {
+      const cases: Array<[string, string]> = [
+        ["fatal: unable to access 'https://x/': Could not resolve host: x", "ENOTFOUND"],
+        ["ssh: Could not resolve hostname x: nodename nor servname provided, or not known", "ENOTFOUND"],
+        ["fatal: unable to access 'https://x/': Failed to connect to x port 443: Connection refused", "ECONNREFUSED"],
+        ["ssh: connect to host x port 22: Operation timed out", "ETIMEDOUT"],
+        ["fatal: unable to access 'https://x/': Recv failure: Connection reset by peer", "ECONNRESET"],
+        ["ssh: connect to host x port 22: Network is unreachable", "ENETUNREACH"],
+        ["ssh: connect to host x port 22: No route to host", "EHOSTUNREACH"],
+        ["error: RPC failed; curl 56 Recv failure\nfatal: early EOF", "ECONNRESET"],
+      ];
+      for (const [stderr, code] of cases) {
+        expect((unreachable(stderr) as { code?: string } | undefined)?.code, stderr).to.equal(code);
+      }
+    });
+
+    it("reads an HTTP status git reports as that status", () => {
+      const error = unreachable("fatal: unable to access 'https://x/': The requested URL returned error: 503");
+      expect(error).to.be.instanceOf(HttpStatusError);
+      expect((error as HttpStatusError).statusCode).to.equal(503);
+    });
+
+    it("reads a remote asking for a credential git was not given as no credential", () => {
+      const error = unreachable("fatal: could not read Username for 'https://x': terminal prompts disabled");
+      expect(error).to.be.instanceOf(NoCredentialError);
+    });
+
+    it("reads any other failure as no failure to reach the remote", () => {
+      expect(unreachable("fatal: 'x' does not appear to be a git repository")).to.equal(undefined);
+    });
+  });
+
   describe("parseTree", () => {
     it("reads each entry's mode, id and path, NUL-separated", () => {
       const out = Buffer.from(
@@ -113,6 +147,7 @@ describe("GitStore", () => {
       expect(key).to.match(/^git-sha1-[0-9a-f]{32}$/);
       expect(GitStore.keyOf(remote, "sha256")).to.not.equal(key);
       expect(GitStore.keyOf(SecureString.of("https://example.com/other"), "sha1")).to.not.equal(key);
+      expect(GitStore.keyOf(remote, "sha1", "history")).to.not.equal(key);
     });
   });
 });

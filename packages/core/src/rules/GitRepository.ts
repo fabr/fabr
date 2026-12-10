@@ -21,9 +21,10 @@
  * The `git_repository` repository: the files of git repositories at a
  * revision, read from their remotes with no checkout. A name is
  * `<repository path>:<revision>[:<path>]`; the repository path is appended to
- * the declaration's `url` to make the remote. A revision is a full commit hash.
- * A read of a revision fetches and writes into the cache only the files it
- * selects.
+ * the declaration's `url` to make the remote. A revision is a full commit
+ * hash, a tag, or an abbreviated hash; a tag or abbreviated hash is read as
+ * the commit it names, held for a day. A read of a revision fetches and writes
+ * into the cache only the files it selects.
  */
 
 import { Computable } from "../core/Computable";
@@ -37,7 +38,7 @@ import { IncompleteRef } from "../core/IncompleteRef";
 import { Reference } from "../core/Reference";
 import { INamespaceMatch, matchAt, Namespace } from "../core/Namespace";
 import { TargetRef, TargetSource } from "../core/TargetRef";
-import { SecureString } from "../core/SecureString";
+import { secure, SecureString } from "../core/SecureString";
 import { shownUrl } from "../core/Fetch";
 import { ISourcePathStep, SOURCE_PATH_PROVENANCE } from "../core/Provenance";
 import { toArgv } from "../core/RunnableFileSet";
@@ -45,7 +46,21 @@ import { FILES_OPERATION } from "../model/Constraints";
 import { PluginKey } from "../model/ExecutionContext";
 import { publishesNothingFor } from "../resolver/PackageResolver";
 import { TargetContext } from "../context/index";
-import { GitStore, IGitHost, IGitProgram, ITreeEntry, objectFormatOf, parseTree, serializeTree } from "../support/GitStore";
+import {
+  GitStore,
+  IGitHost,
+  IGitProgram,
+  ITreeEntry,
+  listTags,
+  MINIMUM_ABBREVIATION,
+  ObjectFormat,
+  objectFormatOf,
+  parseTree,
+  readObjectFormat,
+  readTag,
+  serializeTree,
+  StoreKind,
+} from "../support/GitStore";
 import { RepositoryImplementation } from "./Types";
 
 /** The operations a revision's files are answered under: built with, and read for their files. */
@@ -60,11 +75,20 @@ const LISTING = "tree";
 /** The cache tag the files a read selects from a revision are kept under, by its commit and the paths selected. */
 const FILES_TAG = "git:files:1";
 
-/** The run's object stores, one per remote and object format. */
+/** The cache tag the commit a tag or abbreviated hash names is kept under, by its remote and the revision. */
+const REVISION_TAG = "git:revision:1";
+
+/** The name of that commit's file in its entry. */
+const COMMIT = "commit";
+
+/** The run's object stores, one per remote, object format and kind. */
 const GIT_STORES = new PluginKey<Map<string, GitStore>>("git-stores");
 
 /** A commit hash: a SHA-1 or SHA-256 object id, in lowercase hex. */
 const COMMIT_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** An abbreviated hash: a shorter run of lowercase hex digits, at least {@link MINIMUM_ABBREVIATION}. */
+const ABBREVIATION = new RegExp(`^[0-9a-f]{${MINIMUM_ABBREVIATION},63}$`);
 
 /**
  * The namespace a `git_repository` declaration is: every repository under its
@@ -97,12 +121,12 @@ export class GitRepository implements Namespace, TargetSource {
     const end = pathEnd === -1 ? written.length : revisionEnd === -1 ? written.length : revisionEnd;
     if (literal.length < end) {
       throw new FabrError(`'${name.toDisplayString()}' does not name its repository and revision literally`).withHelp(
-        `a repository is named as '${this.context.name}:<repository path>:<commit hash>', without a pattern; a pattern may follow, as in ':<commit hash>:src/**'`
+        `a repository is named as '${this.context.name}:<repository path>:<revision>', without a pattern; a pattern may follow, as in ':<revision>:src/**'`
       );
     }
     if (repository === "") {
       throw new FabrError(`'${name.toDisplayString()}' names no repository`).withHelp(
-        `name a repository by its path under ${shownUrl(this.url)}, as in '${this.context.name}:<owner>/<repository>:<commit hash>'`
+        `name a repository by its path under ${shownUrl(this.url)}, as in '${this.context.name}:<owner>/<repository>:<revision>'`
       );
     }
     if (pathEnd === -1) {
@@ -112,32 +136,43 @@ export class GitRepository implements Namespace, TargetSource {
     return [matchAt(name, end, new TargetRef(this, `${repository}:${revision}`), "a git revision")];
   }
 
-  /** Refuse to take children: a repository's revisions are named one at a time, and the repositories under `url` cannot be listed. */
+  /** Refuse to take children: a repository's revisions are named one at a time ({@link list} lists its tags), and the repositories under `url` cannot be listed. */
   public children(within: string): Computable<Map<string, Reference>> {
-    return Computable.reject(this.unlisted(within));
-  }
-
-  /** Refuse to list: neither the repositories under `url` nor a repository's revisions are listed. */
-  public list(within: string): Computable<string[]> {
-    return Computable.reject(this.unlisted(within));
-  }
-
-  /** Make the error refusing to list `within`. */
-  private unlisted(within: string): FabrError {
     return within === ""
-      ? new FabrError(`${this.context.name} cannot list the repositories it holds`).withHelp(
-          `name a repository and a revision, as in '${this.context.name}:<repository path>:<commit hash>'`
-        )
-      : new FabrError(`'${this.context.name}:${within}' names no revision, and its revisions cannot be listed`).withHelp(
-          `name one revision by its commit hash, as in '${this.context.name}:${within}:<commit hash>'`
-        );
+      ? Computable.reject(this.unlisted())
+      : this.list(within).then(() => {
+          throw new FabrError(`'${this.context.name}:${within}' names no revision`).withHelp(
+            `name one revision, as in '${this.context.name}:${within}:<tag or commit hash>'; 'fabr ls ${this.context.name}:${within}' lists its tags`
+          );
+        });
+  }
+
+  /** List the tags of the repository `within` names, as the remote has them now; the repositories under `url` cannot be listed. */
+  public list(within: string): Computable<string[]> {
+    if (within === "") {
+      return Computable.reject(this.unlisted());
+    }
+    const remote = remoteOf(this.url, within);
+    const cache = this.context.execution.buildCache;
+    return this.program().then(git => {
+      const dir = cache.createWorkDir();
+      return listTags(git, remote, dir, this.hostOf(remote)).finally(() => cache.releaseWorkDir(dir));
+    });
+  }
+
+  /** Make the error refusing to list the repositories under `url`. */
+  private unlisted(): FabrError {
+    return new FabrError(`${this.context.name} cannot list the repositories it holds`).withHelp(
+      `name a repository and a revision, as in '${this.context.name}:<repository path>:<tag or commit hash>'`
+    );
   }
 
   /**
    * Get the node of the revision `name` names (`<repository path>:<revision>`):
-   * plain files, a source over the revision's tree ({@link RevisionSource}).
-   * Rejects where the revision is not a full commit hash, and under an
-   * operation other than `build` and `files`.
+   * plain files, a source over the revision's tree ({@link RevisionSource}). A
+   * tag or abbreviated hash is read as the commit it names ({@link commitOf}).
+   * Rejects where the revision is none of a commit hash, a tag name or an
+   * abbreviated hash, and under an operation other than `build` and `files`.
    */
   public resolvedTarget(name: string): Computable<ResolvedNode> {
     const at = name.indexOf(":");
@@ -147,35 +182,85 @@ export class GitRepository implements Namespace, TargetSource {
     if (!GIT_OPERATIONS.has(operation)) {
       return Computable.reject(publishesNothingFor({ name: this.context.name }, "its revisions' files", operation));
     }
-    if (!COMMIT_HASH.test(revision)) {
+    if (revision.includes("/") && COMMIT_HASH.test(revision.substring(0, revision.indexOf("/")))) {
       return Computable.reject(
-        new FabrError(`'${revision}' in '${this.context.name}:${name}' is not a commit hash`).withHelp(
-          revision.includes("/")
-            ? "write ':' after the commit hash to name a path in it, as in ':<commit hash>:docs/**'"
-            : "name a revision by its full commit hash, 40 lowercase hex digits (64 in a SHA-256 repository)"
+        new FabrError(`'${revision}' in '${this.context.name}:${name}' is not a revision`).withHelp(
+          "write ':' after the commit hash to name a path in it, as in ':<commit hash>:docs/**'"
         )
       );
     }
-    return this.context.resolvedTarget(`${this.context.name}:${name}`, () => {
-      const store = this.storeOf(repository, revision);
-      const host = this.hostOf(remoteOf(this.url, repository));
-      const origin: ISourcePathStep = { kind: SOURCE_PATH_PROVENANCE, sourcePath: `${this.context.name}:${name}` };
-      const source = new RevisionSource(this.context, store, host, revision, origin);
-      return Computable.resolve(
-        new ResolvedNode({ key: `git ${revision}`, plain: true, files: () => Computable.resolve([source]) }, this.context.name)
+    const refused = COMMIT_HASH.test(revision) ? undefined : tagNameError(revision);
+    if (refused !== undefined) {
+      return Computable.reject(
+        new FabrError(`'${revision}' in '${this.context.name}:${name}' is not a revision: ${refused}`).withHelp(
+          "name a revision by its commit hash, a tag, or an abbreviated hash"
+        )
       );
-    });
+    }
+    return this.context.resolvedTarget(`${this.context.name}:${name}`, () =>
+      (COMMIT_HASH.test(revision) ? Computable.resolve(revision) : this.commitOf(repository, revision)).then(commit => {
+        const store = this.storeOf(repository, objectFormatOf(commit)!, "objects");
+        const host = this.hostOf(remoteOf(this.url, repository));
+        const origin: ISourcePathStep = { kind: SOURCE_PATH_PROVENANCE, sourcePath: `${this.context.name}:${name}` };
+        const source = new RevisionSource(this.context, store, host, commit, origin);
+        return new ResolvedNode({ key: `git ${commit}`, plain: true, files: () => Computable.resolve([source]) }, this.context.name);
+      })
+    );
   }
 
-  /** Get the run's object store of the remote `repository` names, in the object format of `commit`. */
-  private storeOf(repository: string, commit: string): GitStore {
+  /**
+   * Get the commit `revision`, a tag or abbreviated hash, names in the
+   * repository at `repository`: the tag of that name where the remote has one,
+   * as git reads a name, otherwise the one commit of its branches and tags an
+   * abbreviated hash begins. Kept in the cache as a pointer, read again once a
+   * day and under `--refresh`.
+   */
+  private commitOf(repository: string, revision: string): Computable<string> {
     const remote = remoteOf(this.url, repository);
-    const format = objectFormatOf(commit)!;
+    const host = this.hostOf(remote);
+    return this.context
+      .memoize(
+        REVISION_TAG,
+        secure`${remote} ${revision}`.toUnmaskedString(),
+        dir =>
+          this.program()
+            .then(git =>
+              readTag(git, remote, revision, dir, host).then(tagged => {
+                if (tagged !== undefined) {
+                  return tagged;
+                }
+                if (!ABBREVIATION.test(revision)) {
+                  throw new FabrError(`${shownUrl(remote)} has no tag '${revision}'`).withHelp(
+                    "name a revision by a tag the repository has, or by its commit hash"
+                  );
+                }
+                return readObjectFormat(git, remote, dir, host).then(format => {
+                  if (format === undefined) {
+                    throw new FabrError(`${shownUrl(remote)} has no branches or tags for '${revision}' to name a commit of`);
+                  }
+                  return this.storeOf(repository, format, "history").findAbbreviated(revision, host);
+                });
+              })
+            )
+            .then(commit => {
+              if (objectFormatOf(commit) === undefined) {
+                throw new FabrError(`${shownUrl(remote)} named '${commit}' for '${revision}', which is not a commit hash`);
+              }
+              return new FileSet(new Map([[COMMIT, MemoryFile.from(commit)]]));
+            }),
+        { immutable: false, resource: `revision '${revision}' of ${shownUrl(remote)}` }
+      )
+      .then(kept => kept.getFile(COMMIT)!.readString());
+  }
+
+  /** Get the run's `kind` store of the remote `repository` names, in `format`. */
+  private storeOf(repository: string, format: ObjectFormat, kind: StoreKind): GitStore {
+    const remote = remoteOf(this.url, repository);
     const stores = this.context.execution.getOrCreatePluginContext(GIT_STORES, () => new Map<string, GitStore>());
-    const key = GitStore.keyOf(remote, format);
+    const key = GitStore.keyOf(remote, format, kind);
     let store = stores.get(key);
     if (store === undefined) {
-      store = new GitStore(this.context.execution.buildCache, remote, format);
+      store = new GitStore(this.context.execution.buildCache, remote, format, kind);
       stores.set(key, store);
     }
     return store;
@@ -185,7 +270,7 @@ export class GitRepository implements Namespace, TargetSource {
   private hostOf(remote: SecureString): IGitHost {
     return {
       program: () => this.program(),
-      fetching: (resource, work) => this.context.runTask({ kind: "fetch", url: shownUrl(remote), resource, role: "content" }, work),
+      fetching: (resource, role, work) => this.context.runTask({ kind: "fetch", url: shownUrl(remote), resource, role }, work),
     };
   }
 
@@ -278,6 +363,28 @@ class RevisionSource implements FileSource {
 export function remoteOf(url: SecureString, repository: string): SecureString {
   const text = url.toUnmaskedString();
   return url.concat(text.endsWith("/") || text.endsWith(":") ? repository : `/${repository}`);
+}
+
+/** The characters git refuses in a ref name, and those fabr reads as syntax in a name. */
+// eslint-disable-next-line no-control-regex -- git refuses control characters in a ref name
+const REFUSED_IN_TAG = /[\x00-\x20\x7f~^:?*[\\$<,;]/;
+
+/**
+ * @return why `tag` cannot be a tag's name, by git's rules for a ref name
+ * (`git check-ref-format`) and fabr's for a name, or undefined where it can.
+ */
+export function tagNameError(tag: string): string | undefined {
+  const refused = REFUSED_IN_TAG.exec(tag);
+  if (refused !== null) {
+    return `a tag name cannot hold ${refused[0] <= " " || refused[0] === "\x7f" ? "a space or control character" : `'${refused[0]}'`}`;
+  }
+  if (tag === "" || tag === "@" || tag.includes("..") || tag.includes("@{") || tag.endsWith(".")) {
+    return "git refuses it as a ref name";
+  }
+  if (tag.split("/").some(part => part === "" || part.startsWith(".") || part.endsWith(".lock"))) {
+    return "git refuses it as a ref name";
+  }
+  return undefined;
 }
 
 /** Make the namespace of the `git_repository` declaration `context` reads. */

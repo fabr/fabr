@@ -24,7 +24,7 @@ import { TargetRef, holdsNodes } from "../core/TargetRef";
 import { SecureString } from "../core/SecureString";
 import { parseName } from "../model/Parser";
 import { TargetContext } from "../context/index";
-import { GitRepository, remoteOf } from "./GitRepository";
+import { GitRepository, remoteOf, tagNameError } from "./GitRepository";
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
@@ -80,17 +80,34 @@ describe("GitRepository", () => {
       expect(node.content.plain).to.equal(true);
     });
 
-    it("refuses a revision that is not a full commit hash", () =>
-      expectRejection(repository().resolvedTarget("owner/repo:v1.0"), /'v1.0' in '@gh:owner\/repo:v1.0' is not a commit hash/));
+    it("refuses a revision that can be no tag's name", () =>
+      expectRejection(repository().resolvedTarget("owner/repo:v1..0"), /'v1..0' in '@gh:owner\/repo:v1..0' is not a revision/));
 
     it("refuses an operation other than build and files", () =>
       expectRejection(repository("run").resolvedTarget(`owner/repo:${COMMIT}`), /publishes nothing for 'run'/));
   });
 
   describe("list", () => {
-    it("refuses to list the repositories under the URL, or a repository's revisions", async () => {
-      await expectRejection(repository().list(""), /cannot list the repositories/);
-      await expectRejection(repository().list("owner/repo"), /names no revision/);
+    it("refuses to list the repositories under the URL", () => expectRejection(repository().list(""), /cannot list the repositories/));
+  });
+
+  describe("tagNameError", () => {
+    it("accepts what git accepts as a tag's name", () => {
+      for (const tag of ["v1.0", "rel/1.0", "1.0-rc.1", "abc1234", "@x"]) {
+        expect(tagNameError(tag), tag).to.equal(undefined);
+      }
+    });
+
+    it("refuses what git refuses as a ref name", () => {
+      for (const tag of ["v1..0", "a b", "a~1", "a^", "x.lock", ".hidden", "a//b", "a/", "end.", "a@{1}", "@", "a\\b"]) {
+        expect(tagNameError(tag), tag).to.not.equal(undefined);
+      }
+    });
+
+    it("refuses what fabr reads as syntax in a name", () => {
+      for (const tag of ["a$b", "a<b", "a,b", "a;b"]) {
+        expect(tagNameError(tag), tag).to.match(/cannot hold/);
+      }
     });
   });
 

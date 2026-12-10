@@ -131,8 +131,8 @@ export interface IFetchContext {
   readonly createOutput: () => IOutputHandle;
 }
 
-const DIAG_SERVING_STALE = Diagnostic.Warn<{ url: string; reason: string }>(
-  "cannot refresh {url} ({reason}); serving the cached copy"
+const DIAG_SERVING_STALE = Diagnostic.Warn<{ resource: string; reason: string }>(
+  "cannot refresh {resource} ({reason}); serving the cached copy"
 );
 
 /** The shortest time a mutable entry is served without revalidation, whatever
@@ -265,6 +265,17 @@ export interface ICreateOptions {
    * ({@link preciseActionKey}), never under the anchor itself.
    */
   discoverable?: ActionFileInputs;
+  /**
+   * False where what the entry holds may change though its key does not (a
+   * pointer: a git tag's commit): the entry is fresh for
+   * {@link MINIMUM_FRESHNESS_MS}, then made again; under the cache's `refresh`
+   * it is made again the first time it is asked for; and where making it again
+   * fails as a download's refresh may (see {@link BuildCache.getOrFetch}), the
+   * held entry is served with a warning naming {@link resource}. Default true.
+   */
+  immutable?: boolean;
+  /** What the entry holds, as a warning names it. */
+  resource?: string;
 }
 
 /* The files of a build-state generation (see {@link BuildCache.readBuildState}).
@@ -468,8 +479,8 @@ export class BuildCache {
    * Open the store at `cachePath`, taking ownership of this process's work tree
    * and waiting for any collection another live process is running.
    *
-   * @param refresh revalidate every mutable fetched entry (`immutable: false`)
-   * and every secret record once in this cache's life, whatever its freshness
+   * @param refresh revalidate every mutable entry (`immutable: false`, fetched
+   * or made) and every secret record once in this cache's life, whatever its freshness
    * (`--refresh`).
    */
   constructor(cachePath: string, log: Log, now: () => number = Date.now, refresh = false) {
@@ -810,11 +821,23 @@ export class BuildCache {
         );
       }
       return this.cacheGet(anchorKey).then(entry => {
-        if (entry && isFresh(entry, this.now())) {
+        if (entry && isFresh(entry, this.now()) && !this.mustRefresh(anchorKey, entry)) {
           this.noteEntryServed(anchorKey, options?.targetKey);
           return entry.files;
         }
-        return this.createEntry(anchorKey, inContext, options, undefined, action, discoverable, cls);
+        if (options?.immutable !== false) {
+          return this.createEntry(anchorKey, inContext, options, undefined, action, discoverable, cls);
+        }
+        if (this.refresh) {
+          this.refreshed.add(anchorKey);
+        }
+        const meta = { expires: this.now() + MINIMUM_FRESHNESS_MS };
+        return this.refreshing(
+          entry?.files,
+          () => this.createEntry(anchorKey, inContext, options, meta, action, discoverable, cls),
+          options.resource ?? "a cached entry",
+          () => this.noteEntryServed(anchorKey, options.targetKey)
+        );
       });
     });
   }
@@ -948,8 +971,8 @@ export class BuildCache {
     return made;
   }
 
-  /** @return true if `entry`, a fetched entry under `key`, is mutable and not
-   * yet revalidated this run under {@link refresh}, otherwise false. */
+  /** @return true if `entry`, the entry under `key`, is mutable and not yet
+   * refreshed this run under {@link refresh}, otherwise false. */
   private mustRefresh(key: string, entry: ICacheEntry): boolean {
     return this.refresh && entry.meta !== undefined && !this.refreshed.has(key);
   }
@@ -997,16 +1020,11 @@ export class BuildCache {
       this.refreshed.add(key);
     }
     const result = settledFrom(
-      (held === undefined ? retryingTransient(fetch) : fetch()).then(
-        record => this.writeSecretRecord(file, record).then(() => record),
-        err => {
-          if (held !== undefined && servesHeldCopy(err)) {
-            this.log.log(DIAG_SERVING_STALE, { url: resource, reason: err instanceof Error ? err.message : String(err) });
-            this.noteSecretServed(file);
-            return held.record;
-          }
-          throw err;
-        }
+      this.refreshing(
+        held?.record,
+        () => fetch().then(record => this.writeSecretRecord(file, record).then(() => record)),
+        resource,
+        () => this.noteSecretServed(file)
       )
     );
     this.inflightSecrets.set(key, result);
@@ -1112,15 +1130,23 @@ export class BuildCache {
             control.digest === held ? this.cachePut(key, entry!.files, withMinimumFreshness(control, this.now()), "fetch") : get()
           )
         : get();
-    /* Retry the whole attempt, request and body, so a transfer that failed part
-     * way starts again. With a held copy, serve it at once instead. */
-    return (entry ? attempt() : retryingTransient(attempt)).catch(err => {
-      if (entry && servesHeldCopy(err)) {
-        /* Stale-if-error (RFC 9111), with a warning. Touch the copy as served,
-         * so it does not age out while the origin cannot replace it. */
-        this.log.log(DIAG_SERVING_STALE, { url: shownUrl(url), reason: err instanceof Error ? err.message : String(err) });
-        this.noteEntryServed(key);
-        return entry.files;
+    return this.refreshing(entry?.files, attempt, shownUrl(url), () => this.noteEntryServed(key));
+  }
+
+  /**
+   * Make what `attempt` makes, a refresh of `held` where one is held. With no
+   * held copy a transient failure is retried, the whole attempt again (a
+   * transfer that failed part way starts again). With one, a failure that
+   * {@link servesHeldCopy} serves it instead (stale-if-error, RFC 9111), with a
+   * warning naming `resource`, `served` marking it used so it does not age out
+   * while it cannot be replaced. Any other failure rejects.
+   */
+  private refreshing<T>(held: T | undefined, attempt: () => Computable<T>, resource: string, served: () => void): Computable<T> {
+    return (held === undefined ? retryingTransient(attempt) : attempt()).catch(err => {
+      if (held !== undefined && servesHeldCopy(err)) {
+        this.log.log(DIAG_SERVING_STALE, { resource, reason: err instanceof Error ? err.message : String(err) });
+        served();
+        return held;
       }
       throw err;
     });
@@ -2959,12 +2985,12 @@ function servesHeldCopy(err: unknown): boolean {
  * transient failure is retried, or a held copy served instead.
  */
 function isTransientFetchError(err: unknown): boolean {
-  if (err instanceof HttpStatusError) {
-    return err.statusCode >= 500 || err.statusCode === 408 || err.statusCode === 429;
-  }
   /* Walk the chain by shape, not `instanceof Error`, so an error from another
    * realm (a test's VM context) counts. */
   for (let cause: unknown = err; typeof cause === "object" && cause !== null; cause = (cause as { cause?: unknown }).cause) {
+    if (cause instanceof HttpStatusError) {
+      return cause.statusCode >= 500 || cause.statusCode === 408 || cause.statusCode === 429;
+    }
     const { code, message } = cause as { code?: unknown; message?: unknown };
     if (
       (typeof code === "string" && TRANSIENT_ERROR_CODES.has(code)) ||

@@ -69,6 +69,9 @@ withGit("e2e: git_repository", () => {
     git(work, "add", "-A");
     git(work, "commit", "-qm", "second");
     second = git(work, "rev-parse", "HEAD");
+    git(work, "tag", "v1", commit);
+    git(work, "tag", "-a", "-m", "release 2", "v2", second);
+    git(work, "tag", "moving", commit);
     git(root, "clone", "-q", "--bare", work, "repo.git");
     git(path.join(root, "repo.git"), "config", "uploadpack.allowFilter", "true");
     git(path.join(root, "repo.git"), "config", "uploadpack.allowAnySHA1InWant", "true");
@@ -175,9 +178,54 @@ withGit("e2e: git_repository", () => {
     expect(result.stderr).to.match(/is a tree, not a commit/);
   });
 
-  it("refuses a revision that is not a commit hash", () => {
+  it("reads a tag's files, and an annotated tag's commit", () => {
+    const lightweight = runFabr(project, ["cat", "@local:repo.git:v1:README.md"]);
+    expect(lightweight.status, lightweight.stderr).to.equal(0);
+    expect(lightweight.stdout).to.equal("hello\n");
+    const annotated = runFabr(project, ["cat", "@local:repo.git:v2:docs/c.md"]);
+    expect(annotated.status, annotated.stderr).to.equal(0);
+    expect(annotated.stdout).to.equal("doc c\n");
+  });
+
+  it("lists a repository's tags", () => {
+    const result = runFabr(project, ["ls", "@local:repo.git"]);
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout.split("\n").filter(line => line !== "")).to.deep.equal(["moving", "v1", "v2"]);
+  });
+
+  it("holds the commit a tag names until --refresh reads it again", () => {
+    const bare = path.join(root, "repo.git");
+    const [before, held, refreshed] = runFabrSequence(project, [
+      ["ls", "@local:repo.git:moving"],
+      () => git(bare, "tag", "-f", "moving", second),
+      ["ls", "@local:repo.git:moving"],
+      ["ls", "--refresh", "@local:repo.git:moving"],
+    ]);
+    expect(before.status, before.stderr).to.equal(0);
+    expect(before.stdout).to.not.match(/docs\/c\.md/);
+    expect(held.status, held.stderr).to.equal(0);
+    expect(held.stdout).to.not.match(/docs\/c\.md/);
+    expect(held.stderr).to.not.match(/Fetching/);
+    expect(refreshed.status, refreshed.stderr).to.equal(0);
+    expect(refreshed.stdout).to.match(/docs\/c\.md/);
+  });
+
+  it("reads an abbreviated hash as the commit it begins", () => {
+    const result = runFabr(project, ["cat", `@local:repo.git:${second.substring(0, 8)}:docs/c.md`]);
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout).to.equal("doc c\n");
+  });
+
+  it("refuses an abbreviated hash that begins no commit", () => {
+    const unknown = ["0000", "1111", "2222", "3333"].find(prefix => !commit.startsWith(prefix) && !second.startsWith(prefix))!;
+    const result = runFabr(project, ["ls", `@local:repo.git:${unknown}`]);
+    expect(result.status).to.not.equal(0);
+    expect(result.stderr).to.match(/names no commit of a branch or tag/);
+  });
+
+  it("refuses a name the repository has no tag of", () => {
     const result = runFabr(project, ["ls", "@local:repo.git:main"]);
     expect(result.status).to.not.equal(0);
-    expect(result.stderr).to.match(/'main' in '@local:repo.git:main' is not a commit hash/);
+    expect(result.stderr).to.match(/has no tag 'main'/);
   });
 });

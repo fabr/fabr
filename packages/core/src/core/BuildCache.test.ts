@@ -2157,7 +2157,7 @@ describe("BuildCache non-immutable fetches", () => {
     clock += STALE;
     expect(await fetchLogged()).to.equal("one");
     expect(warnings).to.have.lengthOf(1);
-    expect(warnings[0].url).to.equal(origin.url);
+    expect(warnings[0].resource).to.equal(origin.url);
   });
 
   it("counts a stale-if-error serve as served, for the trim's recency", async () => {
@@ -2585,7 +2585,7 @@ describe("BuildCache secrets store", () => {
     const warnings: unknown[] = [];
     const stale = new BuildCache(root, { log: (_diag, data) => warnings.push(data) } as Log, () => clock + 2 * MINIMUM_FRESHNESS_MS);
     expect(await get(stale, () => Computable.reject(new HttpStatusError(503, "http://ssm")))).to.equal("param:1=one");
-    expect(warnings).to.deep.equal([{ url: "ssm:param", reason: "503 Service Unavailable: http://ssm" }]);
+    expect(warnings).to.deep.equal([{ resource: "ssm:param", reason: "503 Service Unavailable: http://ssm" }]);
     const signedOut = new BuildCache(root, NULL_LOG, () => clock + 20 * MINIMUM_FRESHNESS_MS);
     const noCredential = new FabrError("cannot sign", new NoCredentialError("the SSO session has expired"));
     expect(await get(signedOut, () => Computable.reject(noCredential))).to.equal("param:1=one");
@@ -2648,6 +2648,71 @@ describe("BuildCache secrets store", () => {
  * nothing rebuilds is never cleaned — and what keeps two fabr processes sharing
  * a cache out of each other's way.
  */
+describe("BuildCache entries made with immutable: false", () => {
+  let root: string;
+  let clock: number;
+  let made: number;
+
+  /** Make the entry holding `value`, counting each time it is made. */
+  const making = (value: string) => (): Computable<BuildResult> => {
+    made++;
+    return produced(new FileSet(new Map([["commit", MemoryFile.from(value)]])));
+  };
+  const get = (cache: BuildCache, create: () => Computable<BuildResult>, immutable = false): Promise<string> =>
+    toPromise(
+      cache
+        .getOrCreate("memo:test:1 pointer", create, { immutable, resource: "tag v1" })
+        .then(files => files.getFile("commit")!.readString())
+    );
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "fabr-expiring-test-"));
+    clock = 1_000_000;
+    made = 0;
+  });
+
+  afterEach(() => {
+    deleteTreeSync(root);
+  });
+
+  it("keeps an entry for a day, then makes it again", async () => {
+    expect(await get(new BuildCache(root, NULL_LOG, () => clock), making("one"))).to.equal("one");
+    const later = new BuildCache(root, NULL_LOG, () => clock + MINIMUM_FRESHNESS_MS - 1_000);
+    expect(await get(later, making("two"))).to.equal("one");
+    const stale = new BuildCache(root, NULL_LOG, () => clock + MINIMUM_FRESHNESS_MS + 1_000);
+    expect(await get(stale, making("two"))).to.equal("two");
+    expect(made).to.equal(2);
+  });
+
+  it("makes a fresh entry again once per run under refresh", async () => {
+    await get(new BuildCache(root, NULL_LOG, () => clock), making("one"));
+    const refreshing = new BuildCache(root, NULL_LOG, () => clock, true);
+    expect(await get(refreshing, making("two"))).to.equal("two");
+    expect(await get(refreshing, making("three"))).to.equal("two");
+    expect(made).to.equal(2);
+  });
+
+  it("never makes an immutable entry again, past its day or under refresh", async () => {
+    await get(new BuildCache(root, NULL_LOG, () => clock), making("one"), true);
+    const later = new BuildCache(root, NULL_LOG, () => clock + 20 * MINIMUM_FRESHNESS_MS, true);
+    expect(await get(later, making("two"), true)).to.equal("one");
+    expect(made).to.equal(1);
+  });
+
+  it("serves the held entry where making it again fails transiently, and not where it is refused", async () => {
+    await get(new BuildCache(root, NULL_LOG, () => clock), making("one"));
+    const warnings: unknown[] = [];
+    const stale = new BuildCache(root, { log: (_diag, data) => warnings.push(data) } as Log, () => clock + 2 * MINIMUM_FRESHNESS_MS);
+    const unreachable = new FabrError("git ls-remote failed", Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }));
+    expect(await get(stale, () => Computable.reject(unreachable))).to.equal("one");
+    expect(warnings).to.deep.equal([{ resource: "tag v1", reason: "git ls-remote failed" }]);
+    const unavailable = new FabrError("git ls-remote failed", new HttpStatusError(503, "the remote"));
+    expect(await get(stale, () => Computable.reject(unavailable)), "a status wrapped as a cause").to.equal("one");
+    const refused = await get(stale, () => Computable.reject(new FabrError("no tag 'v1'"))).catch((err: Error) => err.message);
+    expect(refused).to.equal("no tag 'v1'");
+  });
+});
+
 describe("owner names", () => {
   it("names this process by host and pid, which is not reapable while it lives", () => {
     const owner = ownerName();

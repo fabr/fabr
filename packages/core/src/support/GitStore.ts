@@ -22,7 +22,10 @@
  * dir of the build cache, used only as a database of the remote's objects.
  * A commit is fetched into it with its trees and no file content, as a
  * shallow blob-less clone fetches it; the content of the files a read
- * selects is fetched by object id, in one request per read.
+ * selects is fetched by object id, in one request per read. A remote's
+ * history store holds every commit of its branches and tags, with no trees
+ * or files, to find the commit an abbreviated hash names. The remote's tags
+ * are read with no store at all ({@link readTag}).
  */
 
 import fs from "fs";
@@ -31,11 +34,12 @@ import { Readable } from "stream";
 import { createHash } from "crypto";
 import { BuildCache } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
-import { FabrError } from "../core/Errors";
+import { FabrError, HttpStatusError, NoCredentialError } from "../core/Errors";
 import { rename, writeFile } from "../core/FSWrapper";
 import { FileSet, IFile } from "../core/FileSet";
 import { SymlinkFile } from "../core/SymlinkFile";
 import { secure, SecureString } from "../core/SecureString";
+import { FetchRole } from "../core/Fetch";
 import { executeInternalStream, IOutputHandle, ITaskReport } from "./Execute";
 import { Semaphore } from "./Semaphore";
 
@@ -45,8 +49,8 @@ export interface IGitProgram {
   readonly env: ReadonlyMap<string, SecureString>;
 }
 
-/** What an object store reports its network work through: runs `work` as a fetch task of `resource`. */
-export type FetchTaskRunner = <T>(resource: string, work: (report: ITaskReport) => Computable<T>) => Computable<T>;
+/** What an object store reports its network work through: runs `work` as a fetch task of `resource`, a read of `role`. */
+export type FetchTaskRunner = <T>(resource: string, role: FetchRole, work: (report: ITaskReport) => Computable<T>) => Computable<T>;
 
 /** What a store's caller supplies for each request: how git is run in its configuration, and how fetches are reported. */
 export interface IGitHost {
@@ -71,6 +75,19 @@ export type ObjectFormat = "sha1" | "sha256";
 export function objectFormatOf(id: string): ObjectFormat | undefined {
   return id.length === 40 ? "sha1" : id.length === 64 ? "sha256" : undefined;
 }
+
+/**
+ * What a store holds: `objects`, the commits read and their trees and the
+ * files selected from them, shallow; `history`, every commit of the remote's
+ * branches and tags, without trees or files.
+ */
+export type StoreKind = "objects" | "history";
+
+/** The partial-clone filter of each kind of store: what its fetches leave out. */
+const FILTERS: Readonly<Record<StoreKind, string>> = { objects: "blob:none", history: "tree:0" };
+
+/** The shortest abbreviated hash git reads: 4 hex digits. */
+export const MINIMUM_ABBREVIATION = 4;
 
 /** The repository's directory within the kept work dir. */
 const REPOSITORY_DIR = "repository.git";
@@ -110,13 +127,63 @@ export class GitStore {
     private readonly cache: BuildCache,
     /** The remote's URL. */
     private readonly remote: SecureString,
-    private readonly format: ObjectFormat
+    private readonly format: ObjectFormat,
+    private readonly kind: StoreKind = "objects"
   ) {}
 
-  /** @return the key of the kept work dir holding the store of `remote` in `format`. */
-  public static keyOf(remote: SecureString, format: ObjectFormat): string {
+  /** @return the key of the kept work dir holding the `kind` store of `remote` in `format`. */
+  public static keyOf(remote: SecureString, format: ObjectFormat, kind: StoreKind = "objects"): string {
     const digest = createHash("sha256").update(remote.toUnmaskedString()).digest("hex");
-    return `git-${format}-${digest.substring(0, 32)}`;
+    return `git-${kind === "objects" ? "" : `${kind}-`}${format}-${digest.substring(0, 32)}`;
+  }
+
+  /**
+   * Find the commit `prefix`, an abbreviated hash, names among the commits the
+   * remote's branches and tags reach now, fetching them, without their trees,
+   * first (refs the remote no longer has are pruned, and a commit no ref
+   * reaches is not found). Rejects where it names none, or several. For a
+   * `history` store.
+   */
+  public findAbbreviated(prefix: string, host: IGitHost): Computable<string> {
+    return this.locked(host, git =>
+      this.fetching(host, "branches and tags", "index", () =>
+        this.run(
+          git,
+          [
+            "fetch",
+            "--quiet",
+            "--prune",
+            `--filter=${FILTERS.history}`,
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+            "+refs/tags/*:refs/tags/*",
+          ],
+          {}
+        )
+      )
+        .then(() => this.run<Buffer>(git, ["rev-list", "--all"], {}))
+        .then(out =>
+          out
+            .toString("utf8")
+            .split("\n")
+            .filter(id => id.startsWith(prefix))
+            .sort()
+        )
+    ).then(commits => {
+      if (commits.length === 1) {
+        return commits[0];
+      }
+      if (commits.length === 0) {
+        throw new FabrError(`'${prefix}' names no commit of a branch or tag of ${this.remote.toDisplayString()}`).withHelp(
+          "name a revision by its full commit hash, or by a tag"
+        );
+      }
+      throw new FabrError(
+        `'${prefix}' is ambiguous in ${this.remote.toDisplayString()}: it begins ${commits.length} commits`
+      ).withHelp(`name the revision by its full commit hash: ${commits.join(", ")}`);
+    });
   }
 
   /**
@@ -295,7 +362,7 @@ export class GitStore {
     if (this.ready) {
       return Computable.resolve(undefined);
     }
-    const dir = (this.slot ??= this.cache.holdKeptWorkDir(GitStore.keyOf(this.remote, this.format)));
+    const dir = (this.slot ??= this.cache.holdKeptWorkDir(GitStore.keyOf(this.remote, this.format, this.kind)));
     const repository = path.join(dir, REPOSITORY_DIR);
     if (fs.existsSync(path.join(repository, "HEAD"))) {
       removeLockFiles(repository);
@@ -306,7 +373,7 @@ export class GitStore {
     fs.rmSync(made, { recursive: true, force: true });
     const settings = [
       ["remote.origin.promisor", "true"],
-      ["remote.origin.partialclonefilter", "blob:none"],
+      ["remote.origin.partialclonefilter", FILTERS[this.kind]],
       ["extensions.partialClone", "origin"],
       ["core.repositoryformatversion", "1"],
       ["gc.auto", "0"],
@@ -356,7 +423,7 @@ export class GitStore {
         if (type !== undefined) {
           return Computable.resolve(undefined);
         }
-        return this.fetching(host, `commit ${commit.substring(0, 12)}`, () =>
+        return this.fetching(host, `commit ${commit.substring(0, 12)}`, "content", () =>
           this.run(
             git,
             [
@@ -388,14 +455,14 @@ export class GitStore {
       });
   }
 
-  /** Run `work` as a fetch task of `resource`, as `host` reports one. */
-  private fetching<T>(host: IGitHost, resource: string, work: (report: ITaskReport) => Computable<T>): Computable<T> {
-    return host.fetching(resource, work);
+  /** Run `work` as a fetch task of `resource`, a read of `role`, as `host` reports one. */
+  private fetching<T>(host: IGitHost, resource: string, role: FetchRole, work: (report: ITaskReport) => Computable<T>): Computable<T> {
+    return host.fetching(resource, role, work);
   }
 
   /** Fetch the objects `ids` from the remote in one request. */
   private fetchObjects(git: IGitProgram, host: IGitHost, ids: readonly string[]): Computable<void> {
-    return this.fetching(host, ids.length === 1 ? "file" : `${ids.length} files`, () =>
+    return this.fetching(host, ids.length === 1 ? "file" : `${ids.length} files`, "content", () =>
       this.run(
         git,
         [
@@ -417,11 +484,8 @@ export class GitStore {
 
   /**
    * Run `git` with `args` in the repository (or `cwd`, for a command that
-   * makes one), the remote's URL given on the command line and never stored,
-   * `stdin` on its stdin. Its stdout is handed to `consume` as it is written,
-   * and the result is what `consume` resolves with; without `consume`, its
-   * stdout read whole. Rejects where it exits with a failure status, naming
-   * the command and what it wrote to stderr.
+   * makes one), as {@link runGit} runs it, with the remote's URL given on the
+   * command line and never stored.
    */
   private run<T = Buffer>(
     git: IGitProgram,
@@ -430,32 +494,172 @@ export class GitStore {
   ): Computable<T> {
     const dir = this.slot!;
     const cwd = opts.cwd ?? path.join(dir, REPOSITORY_DIR);
-    const env = new Map<string, string | SecureString>([
-      ...git.env,
-      ["GIT_CONFIG_NOSYSTEM", "1"],
-      ["GIT_CONFIG_GLOBAL", path.join(dir, EMPTY_CONFIG)],
-      ["GIT_TERMINAL_PROMPT", "0"],
-      ["GIT_NO_LAZY_FETCH", "1"],
-      ["GIT_SSH_COMMAND", "ssh -o BatchMode=yes"],
-      ...passedThrough(),
-    ]);
-    if (opts.bare !== false) {
-      env.set("GIT_DIR", cwd);
-    }
-    const argv = [...git.argv, ...COMMAND_CONFIG, "-c", secure`remote.origin.url=${this.remote}`, ...args];
-    const consume = opts.consume ?? ((stdout: Readable) => readAll(stdout) as Computable<T>);
-    return executeInternalStream(UNLIMITED, argv[0], argv.slice(1), opts.stdin, Object.fromEntries(env), cwd, consume).then(
-      ({ status, stderr, result }) => {
-        if (status !== 0) {
-          const shown = args.map(arg => (typeof arg === "string" ? arg : arg.toDisplayString())).join(" ");
-          throw new FabrError(
-            `git ${shown} failed (${status === null ? "killed" : `exit status ${status}`})${stderr.trim() === "" ? "" : `: ${stderr.trim()}`}`
-          );
-        }
-        return result;
-      }
-    );
+    return runGit(git, args, {
+      settings: ["-c", secure`remote.origin.url=${this.remote}`],
+      cwd,
+      gitDir: opts.bare === false ? undefined : cwd,
+      config: path.join(dir, EMPTY_CONFIG),
+      stdin: opts.stdin,
+      consume: opts.consume,
+    });
   }
+}
+
+/**
+ * Read the commit the tag `tag` names in `remote` (an annotated tag's peeled
+ * commit), with no store, or undefined where the remote has no such tag.
+ * `dir` is a directory the command may write its configuration into.
+ */
+export function readTag(
+  git: IGitProgram,
+  remote: SecureString,
+  tag: string,
+  dir: string,
+  host: IGitHost
+): Computable<string | undefined> {
+  const ref = `refs/tags/${tag}`;
+  const config = path.join(dir, EMPTY_CONFIG);
+  return writeFile(config, "")
+    .then(() =>
+      host.fetching(`tag ${tag}`, "index", () =>
+        runGit<Buffer>(git, ["ls-remote", "--tags", remote, ref, `${ref}^{}`], { cwd: dir, config })
+      )
+    )
+    .then(out => {
+      const refs = new Map(
+        out
+          .toString("utf8")
+          .split("\n")
+          .filter(line => line !== "")
+          .map(line => {
+            const tab = line.indexOf("\t");
+            return [line.substring(tab + 1), line.substring(0, tab)] as const;
+          })
+      );
+      return refs.get(`${ref}^{}`) ?? refs.get(ref);
+    });
+}
+
+/**
+ * List the names of `remote`'s tags, with no store, sorted. `dir` is as
+ * {@link readTag}'s.
+ */
+export function listTags(git: IGitProgram, remote: SecureString, dir: string, host: IGitHost): Computable<string[]> {
+  const config = path.join(dir, EMPTY_CONFIG);
+  return writeFile(config, "")
+    .then(() =>
+      host.fetching("tags", "index", () => runGit<Buffer>(git, ["ls-remote", "--tags", "--refs", remote], { cwd: dir, config }))
+    )
+    .then(out =>
+      out
+        .toString("utf8")
+        .split("\n")
+        .filter(line => line !== "")
+        .map(line => line.substring(line.indexOf("\t") + 1).replace(/^refs\/tags\//, ""))
+        .sort()
+    );
+}
+
+/**
+ * Read the object format of `remote` from the ids its branches and tags are
+ * listed with, or undefined where it has none. `dir` is as {@link readTag}'s.
+ */
+export function readObjectFormat(
+  git: IGitProgram,
+  remote: SecureString,
+  dir: string,
+  host: IGitHost
+): Computable<ObjectFormat | undefined> {
+  const config = path.join(dir, EMPTY_CONFIG);
+  return writeFile(config, "")
+    .then(() =>
+      host.fetching("branches and tags", "index", () =>
+        runGit<Buffer>(git, ["ls-remote", "--heads", "--tags", remote], { cwd: dir, config })
+      )
+    )
+    .then(out => {
+      const first = out.toString("utf8").split("\n")[0];
+      return first === "" ? undefined : objectFormatOf(first.substring(0, first.indexOf("\t")));
+    });
+}
+
+/**
+ * Run `git` with `args` in `cwd` (the repository `gitDir`, where given), with
+ * `config` as the user's configuration and none of the system's, `stdin` on
+ * its stdin. Its stdout is handed to `consume` as it is written, and the
+ * result is what `consume` resolves with; without `consume`, its stdout read
+ * whole. Rejects where it exits with a failure status, naming the command and
+ * what it wrote to stderr; where that says the remote could not be reached,
+ * the error is transient ({@link unreachable}).
+ */
+function runGit<T = Buffer>(
+  git: IGitProgram,
+  args: readonly (string | SecureString)[],
+  opts: {
+    cwd: string;
+    gitDir?: string;
+    config: string;
+    /** Configuration given before `args`, left out where the command is shown. */
+    settings?: readonly (string | SecureString)[];
+    stdin?: Buffer;
+    consume?: (stdout: Readable) => Computable<T>;
+  }
+): Computable<T> {
+  const env = new Map<string, string | SecureString>([
+    ...git.env,
+    ["GIT_CONFIG_NOSYSTEM", "1"],
+    ["GIT_CONFIG_GLOBAL", opts.config],
+    ["GIT_TERMINAL_PROMPT", "0"],
+    ["GIT_NO_LAZY_FETCH", "1"],
+    ["GIT_SSH_COMMAND", "ssh -o BatchMode=yes"],
+    ...passedThrough(),
+  ]);
+  if (opts.gitDir !== undefined) {
+    env.set("GIT_DIR", opts.gitDir);
+  }
+  const argv = [...git.argv, ...COMMAND_CONFIG, ...(opts.settings ?? []), ...args];
+  const consume = opts.consume ?? ((stdout: Readable) => readAll(stdout) as Computable<T>);
+  return executeInternalStream(UNLIMITED, argv[0], argv.slice(1), opts.stdin, Object.fromEntries(env), opts.cwd, consume).then(
+    ({ status, stderr, result }) => {
+      if (status !== 0) {
+        const shown = args.map(arg => (typeof arg === "string" ? arg : arg.toDisplayString())).join(" ");
+        throw new FabrError(
+          `git ${shown} failed (${status === null ? "killed" : `exit status ${status}`})${stderr.trim() === "" ? "" : `: ${stderr.trim()}`}`,
+          unreachable(stderr)
+        );
+      }
+      return result;
+    }
+  );
+}
+
+/** What git, curl and ssh write where a remote could not be reached, and the system error each is. */
+const UNREACHABLE: ReadonlyArray<readonly [RegExp, string]> = [
+  [/Could not resolve host|Temporary failure in name resolution|nodename nor servname provided/i, "ENOTFOUND"],
+  [/Connection refused/i, "ECONNREFUSED"],
+  [/timed out/i, "ETIMEDOUT"],
+  [/Connection reset|Connection closed by remote host|early EOF|RPC failed|unexpected disconnect/i, "ECONNRESET"],
+  [/Network is unreachable/i, "ENETUNREACH"],
+  [/No route to host/i, "EHOSTUNREACH"],
+];
+
+/**
+ * @return the error a failed command's `stderr` says reached no remote, or
+ * could not sign in to it: a system error with the `code` it is
+ * ({@link UNREACHABLE}), an {@link HttpStatusError} for an HTTP status git
+ * reports, or a {@link NoCredentialError} where git wanted a credential and
+ * had none; otherwise undefined.
+ */
+export function unreachable(stderr: string): Error | undefined {
+  if (/could not read (?:Username|Password)|terminal prompts disabled/i.test(stderr)) {
+    return new NoCredentialError("the remote asked for a credential, and none is given");
+  }
+  const status = /The requested URL returned error: (\d{3})/.exec(stderr);
+  if (status !== null) {
+    return new HttpStatusError(Number(status[1]), "the remote");
+  }
+  const found = UNREACHABLE.find(([pattern]) => pattern.test(stderr));
+  return found === undefined ? undefined : Object.assign(new Error(found[1]), { code: found[1] });
 }
 
 /** Read `stream` to its end. */

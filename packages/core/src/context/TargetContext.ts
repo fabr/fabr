@@ -17,7 +17,7 @@
  * Fabr. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { FetchOptions, IFetchRequest, ISecretRecord } from "../core/BuildCache";
+import { FetchOptions, ICreateOptions, IFetchRequest, ISecretRecord } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
 import { Flag } from "../core/Flag";
 import { ITaskReport } from "../support/Execute";
@@ -475,10 +475,18 @@ export abstract class TargetContext {
    * with `create` (given a work directory) if it is not there: for pure
    * resolution work, such as a joint version selection. `tag` is a stable
    * `name:version`; bump its version when the computation's behaviour
-   * changes. A memo is never reported as a task.
+   * changes. A memo is never reported as a task. With `options.immutable`
+   * false the memo is a pointer, made again once a day and under `--refresh`
+   * ({@link ICreateOptions.immutable}), `options.resource` naming it in a
+   * warning.
    */
-  public memoize(tag: string, key: string, create: (targetDir: string) => Computable<FileSet>): Computable<FileSet> {
-    return this.context.getCachedOrBuild(`memo:${tag} ${key}`, ctx => create(ctx.workDir).then(result => ({ result })));
+  public memoize(
+    tag: string,
+    key: string,
+    create: (targetDir: string) => Computable<FileSet>,
+    options?: Pick<ICreateOptions, "immutable" | "resource">
+  ): Computable<FileSet> {
+    return this.context.getCachedOrBuild(`memo:${tag} ${key}`, ctx => create(ctx.workDir).then(result => ({ result })), options);
   }
 
   /**
