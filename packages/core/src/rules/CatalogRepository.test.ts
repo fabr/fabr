@@ -3712,10 +3712,7 @@ describe("CatalogRepository (through the model)", () => {
       const both = lastDepSets[0];
       expect([...both].map(([name]) => name).sort()).to.deep.equal(["bin/run.sh", "foo/moved/data.txt"]);
       expect(await text(both, "foo/moved/data.txt")).to.equal("moved\n");
-      /* The patched files are collected from disk, and NTFS has no exec bit to read back. */
-      if (process.platform !== "win32") {
-        expect(both.getFile("bin/run.sh")!.mode).to.equal(0o755);
-      }
+      expect(both.getFile("bin/run.sh")!.mode).to.equal(0o755);
       expect(both.getFile("foo/moved/data.txt")!.mode).to.equal(0o644);
     });
 
@@ -3738,6 +3735,88 @@ describe("CatalogRepository (through the model)", () => {
         });
       expect(failure).to.contain("patch 'one.patch' does not apply to 'missing/data.txt': there is no such file");
       expect(failure).to.contain("patch 'two.patch' does not apply to 'foo/data.txt': the file it creates already exists");
+    });
+
+    it("refuses a file where a directory is, or under a file", async () => {
+      const create = (name: string): string[] => [`--- /dev/null`, `+++ b/${name}`, "@@ -0,0 +1 @@", "+new"];
+      const model = build(
+        "package_repo @backing { }\n" +
+          "test_patch fix { }\n" +
+          "patched foo { srcs = @backing:foo; patches = fix; }\n" +
+          "test_deps a { deps = foo; }\n"
+      );
+      patchTexts.set("fix", [...create("foo"), ...create("foo/data.txt/x"), ""].join("\n"));
+      let failure = "";
+      await model
+        .getConfig(Constraints.of({}), execution)
+        .materialize(writtenOnCommandLine("a"))
+        .catch(err => {
+          failure = messagesOf(err).join("\n");
+        });
+      expect(failure).to.contain("patch 'fix.patch' does not apply to 'foo': there is a directory of that name");
+      expect(failure).to.contain("patch 'fix.patch' does not apply to 'foo/data.txt/x': 'foo/data.txt' is a file");
+    });
+
+    it("refuses a file where a directory is when it runs a command, and makes way where a deleted file leaves its directory empty", async () => {
+      const create = (name: string): string[] => [`--- /dev/null`, `+++ b/${name}`, "@@ -0,0 +1 @@", "+new"];
+      const model = build(
+        "package_repo @backing { }\n" +
+          "test_patch fix { }\n" +
+          "test_node edit { }\n" +
+          "patched foo { srcs = @backing:foo @backing:bar; patches = fix; run = edit; }\n" +
+          "test_deps a { deps = foo; }\n"
+      );
+      patchTexts.set(
+        "fix",
+        [
+          "--- a/bar/data.txt",
+          "+++ /dev/null",
+          "@@ -1 +0,0 @@",
+          "-bar",
+          "\\ No newline at end of file",
+          ...create("bar"),
+          ...create("foo"),
+          "",
+        ].join("\n")
+      );
+      scriptTexts.set("edit", "");
+      let failure = "";
+      await model
+        .getConfig(Constraints.of({}), execution)
+        .materialize(writtenOnCommandLine("a"))
+        .catch(err => {
+          failure = messagesOf(err).join("\n");
+        });
+      expect(failure).to.contain("patch 'fix.patch' does not apply to 'foo': there is a directory of that name");
+      expect(failure).not.to.contain("'bar'");
+    });
+
+    it("renames a file to a name under its own", async () => {
+      const model = build(
+        "package_repo @backing { }\n" +
+          "test_patch fix { }\n" +
+          "patched foo { srcs = @backing:foo; patches = fix; }\n" +
+          "test_deps a { deps = foo; }\n"
+      );
+      patchTexts.set(
+        "fix",
+        [
+          "diff --git a/foo/data.txt b/foo/data.txt/inner",
+          "rename from foo/data.txt",
+          "rename to foo/data.txt/inner",
+          "--- a/foo/data.txt",
+          "+++ b/foo/data.txt/inner",
+          "@@ -1 +1 @@",
+          "-foo",
+          "\\ No newline at end of file",
+          "+inner",
+          "\\ No newline at end of file",
+          "",
+        ].join("\n")
+      );
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+      const [foo] = lastDepSets;
+      expect(await text(foo, "foo/data.txt/inner")).to.equal("inner");
     });
 
     it("fails naming the patch, the file and the hunk that does not apply", async () => {

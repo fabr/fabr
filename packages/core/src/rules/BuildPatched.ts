@@ -46,7 +46,8 @@ import {
 } from "../core/BuildAction";
 import { Computable } from "../core/Computable";
 import { FabrError, MultiError, toError } from "../core/Errors";
-import { EMPTY_FILESET, FileSet } from "../core/FileSet";
+import { DEFAULT_FILE_MODE, EMPTY_FILESET, FileSet, IFile } from "../core/FileSet";
+import { MemoryFile } from "../core/MemoryFS";
 import { PackageFileSet } from "../core/PackageFileSet";
 import { getResultFileSet, writeFileSet } from "../core/Staging";
 import { SymlinkFile } from "../core/SymlinkFile";
@@ -137,72 +138,99 @@ function patched(context: TargetContext, { srcs, patches }: { srcs: FileSet[]; p
   );
 }
 
-/** Stage the files, apply the patches, run the command, and collect the files as changed with the command's captures. */
+/**
+ * Apply the patches, then run the command, if there is one, over the files as
+ * they leave them, and collect the files with the command's captures.
+ */
 function runPatch(action: BuildAction, ctx: ActionContext, report: ITaskReport): Computable<BuildResult> {
-  const links = linksOf(action);
+  const patching = ctx.admit(report, () => patchedFiles(action));
+  if (typeof action.config.spec !== "string") {
+    return patching.then(result => ({ result }));
+  }
   const dir = path.join(ctx.workDir, FILES_DIR);
-  return applyPatches(action, dir, staging => ctx.admit(report, staging))
-    .then(() => runCommand(action, ctx, dir, report))
-    .then(captured =>
-      ctx
-        .admit(report, () => getResultFileSet(dir, "**"))
-        .then(result => {
-          const written = FileSet.unionAll(result, links);
-          return { result: FileSet.unionAll(written, selectedCaptures(captured, written)) };
-        })
-    );
+  return patching.then(patched => {
+    const links = linksOf(patched);
+    return ctx
+      .admit(report, () => stageFiles(patched, dir))
+      .then(() => ctx.admit(report, () => writeFileSet(ctx.workDir, fileSetInput(action, "tools"))))
+      .then(() => runCommandList(action, ctx, pipelineSpecs(action), dir, report))
+      .then(({ captured }) =>
+        ctx
+          .admit(report, () => getResultFileSet(dir, "**"))
+          .then(result => {
+            const written = FileSet.unionAll(result, links);
+            return { result: FileSet.unionAll(written, selectedCaptures(captured, written)) };
+          })
+      );
+  });
 }
 
-/** @return the symbolic links among the action's files, which are staged nowhere and kept as they are. */
-function linksOf(action: BuildAction): FileSet {
-  return new FileSet(new Map([...fileSetInput(action, "files")].filter(([, file]) => file instanceof SymlinkFile)));
+/** @return the symbolic links among `files`, which are staged nowhere and kept as they are. */
+function linksOf(files: FileSet): FileSet {
+  return new FileSet(new Map([...files].filter(([, file]) => file instanceof SymlinkFile)));
+}
+
+/** Write `files` except their symbolic links into `dir`, as writable copies. */
+function stageFiles(files: FileSet, dir: string): Computable<void> {
+  fs.mkdirSync(dir, { recursive: true });
+  return writeFileSet(dir, new FileSet(new Map([...files].filter(([, file]) => !(file instanceof SymlinkFile)))), { copy: true });
 }
 
 /**
- * Stage the action's files but its symbolic links at `dir`, as writable
- * copies, through `admit`, and apply its patches to them in written order.
- * Every failed change is reported together.
+ * Apply the action's patches to its files, in written order, each to what the
+ * ones before it left. Only the files a patch changes are read; every other
+ * file is passed through as it is. Every failed change is reported together.
+ * @return the files as the patches leave them.
  */
-function applyPatches(
-  action: BuildAction,
-  dir: string,
-  admit: (staging: () => Computable<void>) => Computable<void>
-): Computable<void> {
+function patchedFiles(action: BuildAction): Computable<FileSet> {
   const files = fileSetInput(action, "files");
   const patches = fileSetInput(action, "patches");
   const strip = Number(stringConfig(action, "strip"));
-  const links = linksOf(action);
-  const regular = new FileSet(new Map([...files].filter(([, file]) => !(file instanceof SymlinkFile))));
   const texts = stringListConfig(action, "order").map(name =>
     patches
       .getFile(name)!
       .readString()
       .then(text => ({ name, text }))
   );
-  return admit(() => {
-    fs.mkdirSync(dir, { recursive: true });
-    return writeFileSet(dir, regular, { copy: true });
-  })
-    .then(() => Computable.forAll(texts, (...read) => read))
-    .then(read => {
+  return Computable.forAll(texts, (...read: { name: string; text: string }[]) =>
+    read.map(({ name, text }) => {
+      try {
+        return { name, changes: parsePatchFile(text, `patch '${name}'`, strip) };
+      } catch (err) {
+        return { name, error: toError(err) };
+      }
+    })
+  ).then(parsed => {
+    const changed = new Set(
+      parsed.flatMap(patch => patch.changes?.flatMap(change => (change.from === undefined ? [] : [change.from])) ?? [])
+    );
+    const reads = [...changed].flatMap(name => {
+      const file = files.getFile(name);
+      return file === undefined || file instanceof SymlinkFile
+        ? []
+        : [file.getBuffer().then((buffer): [string, Buffer] => [name, buffer])];
+    });
+    return Computable.forAll(reads, (...contents: [string, Buffer][]) => {
+      const tree: PatchTree = { files: new Map(files), contents: new Map(contents) };
       const failures: Error[] = [];
-      for (const { name, text } of read) {
-        try {
-          for (const change of parsePatchFile(text, `patch '${name}'`, strip)) {
-            try {
-              applyChange(dir, links, change, name);
-            } catch (err) {
-              failures.push(toError(err));
-            }
+      for (const patch of parsed) {
+        for (const change of patch.changes ?? []) {
+          try {
+            applyChange(tree, change, patch.name);
+          } catch (err) {
+            failures.push(toError(err));
           }
-        } catch (err) {
-          failures.push(toError(err));
+        }
+        if (patch.error !== undefined) {
+          failures.push(patch.error);
         }
       }
       if (failures.length > 0) {
         throw MultiError.of(failures);
       }
+      return new FileSet(tree.files);
     });
+  });
 }
 
 /** Stage the step into `dir` as it runs: the files, patched, in its files
@@ -221,7 +249,7 @@ function stagePatchStep(
   return Computable.forAll(
     [
       stagedStdins(action, specs.length, path.posix.join("..", TREE_MOUNT), ensureTree),
-      applyPatches(action, cwd, staging => staging()),
+      patchedFiles(action).then(patched => stageFiles(patched, cwd)),
       tools,
     ],
     (stdins: (string | undefined)[]): IStagedStep => ({
@@ -235,62 +263,60 @@ function stagePatchStep(
   );
 }
 
-/**
- * Run the action's command, if it has one, in `dir`, which holds the files, its
- * tools staged beside it under `.fabr-cmd-<n>/` ({@link runCommandList}).
- * @return what its last pipeline's redirections captured: what the ones
- * before it captured is among the files in `dir`.
- */
-function runCommand(action: BuildAction, ctx: ActionContext, dir: string, report: ITaskReport): Computable<FileSet> {
-  if (typeof action.config.spec !== "string") {
-    return Computable.resolve(EMPTY_FILESET);
-  }
-  return ctx
-    .admit(report, () => writeFileSet(ctx.workDir, fileSetInput(action, "tools")))
-    .then(() => runCommandList(action, ctx, pipelineSpecs(action), dir, report))
-    .then(({ captured }) => captured);
+/** The files patches are applied to, by name, and the content of every file a change reads or writes. */
+interface PatchTree {
+  readonly files: Map<string, IFile>;
+  readonly contents: Map<string, Buffer>;
 }
 
-/** Apply one file's change to the tree staged at `root`. */
-function applyChange(root: string, links: FileSet, change: FilePatch, patch: string): void {
+/** Apply one file's change to `tree`. */
+function applyChange(tree: PatchTree, change: FilePatch, patch: string): void {
   const refuse = (name: string, why: string): never => {
     throw new FabrError(`patch '${patch}' does not apply to '${name}': ${why}`);
   };
-  const located = (name: string): string => {
-    if (links.getFile(name) !== undefined) {
+  const { from, to } = change;
+  for (const name of [from, to]) {
+    if (name !== undefined && tree.files.get(name) instanceof SymlinkFile) {
       refuse(name, "it is a symbolic link");
     }
-    return path.join(root, name);
-  };
-  const exists = (file: string): boolean => fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true;
-  const { from, to } = change;
-  const source = from === undefined ? undefined : located(from);
-  const target = to === undefined ? undefined : located(to);
-  if (source !== undefined && !exists(source)) {
-    refuse(from!, "there is no such file");
   }
-  if (target !== undefined && target !== source && exists(target)) {
-    refuse(to!, from === undefined ? "the file it creates already exists" : `the file it renames '${from}' to already exists`);
+  if (from !== undefined && !tree.files.has(from)) {
+    refuse(from, "there is no such file");
   }
-  const before = source === undefined ? Buffer.alloc(0) : fs.readFileSync(source);
+  if (to !== undefined && to !== from && tree.files.has(to)) {
+    refuse(to, from === undefined ? "the file it creates already exists" : `the file it renames '${from}' to already exists`);
+  }
+  const before = from === undefined ? Buffer.alloc(0) : tree.contents.get(from)!;
   const text = before.toString("utf8");
   if (!Buffer.from(text, "utf8").equals(before)) {
     refuse(from!, "it is not a text file");
   }
-  const after = change.apply(text);
-  if (target === undefined) {
-    fs.rmSync(source!);
+  const after = Buffer.from(change.apply(text), "utf8");
+  const mode = change.mode ?? (from === undefined ? undefined : tree.files.get(from)!.mode);
+  if (to !== undefined && to !== from) {
+    /* A renamed file's own name makes way for its new one. */
+    const prefix = `${to}/`;
+    const parts = to.split("/");
+    const above = parts
+      .slice(1)
+      .map((_, index) => parts.slice(0, index + 1).join("/"))
+      .find(dir => dir !== from && tree.files.has(dir));
+    if (above !== undefined) {
+      refuse(to, `'${above}' is ${tree.files.get(above) instanceof SymlinkFile ? "a symbolic link" : "a file"}`);
+    }
+    if ([...tree.files.keys()].some(name => name !== from && name.startsWith(prefix))) {
+      refuse(to, "there is a directory of that name");
+    }
+  }
+  if (from !== undefined && from !== to) {
+    tree.files.delete(from);
+    tree.contents.delete(from);
+  }
+  if (to === undefined) {
     return;
   }
-  const mode = change.mode ?? (source === undefined ? undefined : fs.statSync(source).mode & 0o7777);
-  if (source !== undefined && source !== target) {
-    fs.rmSync(source);
-  }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, after, "utf8");
-  if (mode !== undefined) {
-    fs.chmodSync(target, mode);
-  }
+  tree.files.set(to, new MemoryFile(after, mode !== undefined && (mode & 0o100) !== 0 ? 0o755 : DEFAULT_FILE_MODE));
+  tree.contents.set(to, after);
 }
 
-export const PATCH_ACTION: IBuildActionDefinition = { id: "core:patch", version: 5, run: runPatch, stage: stagePatchStep };
+export const PATCH_ACTION: IBuildActionDefinition = { id: "core:patch", version: 6, run: runPatch, stage: stagePatchStep };
