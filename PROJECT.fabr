@@ -144,7 +144,7 @@ js_script prettier_all {
 # reports what ESLint finds, and fails where a source has a lint error.
 js_script ESLINT {
   entry = @npm:eslint:9.1.1;
-  deps = @npm:@eslint/js:9.1.1 @npm:typescript-eslint:7.8.0 ${TYPESCRIPT};
+  deps = @npm:@eslint/js:9.1.1 @npm:typescript-eslint:7.8.0 ${TYPESCRIPT} @fabr-build/core @fabr-build/js-tools;
 }
 generate eslint_check {
   srcs = packages/*/src/**/*.ts test/**/*.ts ./eslint.config.js packages/*/tsconfig.json ./tsconfig.base.json;
