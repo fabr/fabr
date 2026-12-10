@@ -1542,7 +1542,9 @@ export class BuildContextImpl implements InternalBuildContext {
   ): Computable<{ key: Name; decl: IPropertyDecl }[]> {
     const context = this.getContextWithOverrides(callerOverrides);
     return Computable.forAll(
-      props.map(prop => (deferGuards ? Computable.resolve(true) : context.inFile(prop.source.file).guardAdmits(prop.name.getConstraints(), stack))),
+      props.map(prop =>
+        deferGuards ? Computable.resolve(true) : context.inFile(prop.source.file).guardAdmits(prop.name.getConstraints(), stack)
+      ),
       (...admitted: boolean[]) => props.filter((_, i) => admitted[i])
     ).then(members =>
       Computable.forAll(

@@ -52,6 +52,7 @@ import {
   PublishMember,
   helpOf,
   toError,
+  checkSelectedByTarget,
   PublishStatus,
   readJsonFile,
   RepositoryImplementation,
@@ -156,7 +157,11 @@ function uniqueTargets(targets: ReadonlyMap<string, readonly RepositoryPublishRe
  * configuration setting nothing but `TARGET`. Throws where npm cannot express
  * the selection, or the guard admits nowhere the build runs.
  */
-function withVariantGates(manifest: Record<string, unknown>, name: string, variant: PublishMember["variant"]): Record<string, unknown> {
+function withVariantGates(
+  manifest: Record<string, unknown>,
+  name: string,
+  variant: PublishMember["variant"]
+): Record<string, unknown> {
   if (variant === undefined) {
     return manifest;
   }
@@ -165,19 +170,17 @@ function withVariantGates(manifest: Record<string, unknown>, name: string, varia
     throw new FabrError(`cannot publish ${name}: ${reason.message}`).withHelp(helpOf(reason));
   };
   if (variant.guard === undefined) {
-    const other = variant.configuration.find(([key]) => key !== "TARGET");
-    if (other !== undefined) {
-      refused(
-        new FabrError(`npm cannot publish a variant selected by ${other[0]}`).withHelp(
-          "guard the variant on TARGET (`name<TARGET=…> = …`), which then selects it alone"
-        )
-      );
+    /* Selected by its configuration's TARGET, its gates are those read off its content. */
+    try {
+      checkSelectedByTarget(variant, "npm");
+    } catch (error) {
+      refused(error);
     }
     return manifest;
   }
   let gates: NpmGates;
   try {
-    gates = guardGatesOf(variant.guard);
+    gates = guardGatesOf({ ...variant, guard: variant.guard });
   } catch (error) {
     return refused(error);
   }
@@ -208,7 +211,11 @@ function withVariantGates(manifest: Record<string, unknown>, name: string, varia
 
 /** @return a manifest gate's values: a list's strings, or a bare string as one. */
 function gateList(gate: unknown): string[] {
-  return typeof gate === "string" ? [gate] : Array.isArray(gate) ? gate.filter((value): value is string => typeof value === "string") : [];
+  return typeof gate === "string"
+    ? [gate]
+    : Array.isArray(gate)
+      ? gate.filter((value): value is string => typeof value === "string")
+      : [];
 }
 
 /**
@@ -313,9 +320,19 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
     return new PackagePublishRef(this, this.format.parsePublishCoordinate(name));
   }
 
-  /** Get the coordinate of the variant `variant` of a set published at `destination`: the package of the variant's name at `destination`'s version. */
-  public variantRef(destination: RepositoryPublishRef, variant: string): RepositoryPublishRef {
-    const { version } = packageCoordinateOf(destination);
+  /**
+   * Get the coordinate of the variant `variant` of the set `set` published at
+   * `destination`: the package of the variant's name in place of the set's, at
+   * `destination`'s version. Throws where `destination` does not name the set,
+   * or the variant's name is no package name.
+   */
+  public variantRef(destination: RepositoryPublishRef, set: string, variant: string): RepositoryPublishRef {
+    const { name, version } = packageCoordinateOf(destination);
+    if (name !== set) {
+      throw new FabrError(`'${destination.toString()}' publishes the variant set ${set}, so must name it`).withHelp(
+        `write @npm:${set}:${version}: each variant is published as a package of its own name in place of the set's`
+      );
+    }
     return new PackagePublishRef(
       this,
       this.format.parsePublishCoordinate(Name.fromLiteral(`${variant}:${version}`)),
@@ -350,8 +367,7 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
   public package(
     member: PublishMember,
     release: readonly RepositoryPublishRef[],
-    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map(),
-    variants: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map()
+    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]> = new Map()
   ): Computable<PublishableFileSet> {
     /* The release's coordinates at any repository whose format is
      * NPM_FORMAT, this one or another, each with the name and version it
@@ -373,23 +389,16 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
       ...[...published].map(([target, { name }]): [string, string] => [target, name]),
       ...npmRelease.map(({ name }): [string, string] => [name, name]),
     ]);
-    /* Each variant set's packages at npm registries, by the set's name and each variant's. */
-    const variantPackages = new Map(
-      [...variants].map(([name, coordinates]): [string, NpmPublishIdentity[]] => [
-        name,
-        packageCoordinates(coordinates)
-          .filter(coordinate => isRepositoryReader(coordinate.source) && coordinate.source.format === NPM_FORMAT)
-          .map(({ name, version }) => ({ name, version })),
-      ])
-    );
-    return this.packageMember(member, coMembers, memberNames, variantPackages);
+    /* A variant is pinned at the exact version published, as its dependent's code expects that build. */
+    const variants = new Set((member.variantSets ?? []).flatMap(set => set.variants.map(variant => variant.name)));
+    return this.packageMember(member, coMembers, memberNames, variants);
   }
 
   private packageMember(
     member: PublishMember,
     coMembers: ReadonlyMap<string, NpmPublishIdentity>,
     memberNames: ReadonlyMap<string, string>,
-    variantPackages: ReadonlyMap<string, readonly NpmPublishIdentity[]>
+    variants: ReadonlySet<string>
   ): Computable<PublishableFileSet> {
     const identity = packageCoordinateOf(member.destination);
     const { content } = member;
@@ -398,7 +407,7 @@ export class NPMRepository extends DefaultRepository<SemverVersion, SemverConstr
         throw new FabrError(`cannot publish ${identity.name}: the built package has no package.json`);
       }
       return readJsonFile(manifestFile, toJsonObject).then(built => {
-        const manifest = withVariantGates(rewriteManifest(built, identity, coMembers, variantPackages), identity.name, member.variant);
+        const manifest = withVariantGates(rewriteManifest(built, identity, coMembers, variants), identity.name, member.variant);
         const dangling = unresolvableDependencies(manifest);
         if (dangling.length > 0) {
           throw new FabrError(

@@ -22,7 +22,10 @@ import { FabrError } from "../core/Errors";
 import { DefaultNamespace } from "../core/DefaultNamespace";
 import { Name } from "../core/Name";
 import type { Namespace } from "../core/Namespace";
+import { NamespaceRef } from "../core/NamespaceRef";
+import type { Reference } from "../core/Reference";
 import { ResolvedNode } from "../core/PackageFileSet";
+import type { VariantSelection } from "../core/RepositoryWriter";
 import { soleWholeTarget, TargetRef, TargetSource } from "../core/TargetRef";
 import { TargetContext } from "../context/index";
 import { declPosn, INameValue, IPropertyDecl, isNameValue } from "../model/AST";
@@ -47,13 +50,9 @@ export default {
   },
 } satisfies RepositoryImplementation;
 
-/** One variant of a set: its declaration, the configuration its reference sets, and the guard written on its name. */
-export interface Variant {
+/** One variant of a set: its declaration, and what selects it ({@link VariantSelection}), each value and pattern substituted. */
+export interface Variant extends VariantSelection {
   readonly decl: IPropertyDecl;
-  /** Each property its reference sets, with the value it sets, substituted. */
-  readonly configuration: ReadonlyArray<readonly [key: string, value: string]>;
-  /** Each property the guard on its name constrains, with the pattern it admits, substituted; undefined where none is written. */
-  readonly guard?: ReadonlyArray<readonly [key: string, pattern: string]>;
 }
 
 /**
@@ -61,7 +60,10 @@ export interface Variant {
  * substituted as the reference's configuration is made. Rejects where a
  * variant's value is not one reference.
  */
-function variantsOf(context: TargetContext, props: ReadonlyArray<{ key: Name; decl: IPropertyDecl }>): Computable<Map<string, Variant>> {
+function variantsOf(
+  context: TargetContext,
+  props: ReadonlyArray<{ key: Name; decl: IPropertyDecl }>
+): Computable<Map<string, Variant>> {
   const written: Array<{ name: string; decl: IPropertyDecl; value: INameValue }> = [];
   for (const { key, decl } of props) {
     const name = key.toBaseString();
@@ -83,29 +85,32 @@ function variantsOf(context: TargetContext, props: ReadonlyArray<{ key: Name; de
    * a value as its text, a pattern as the glob a guard is matched with. */
   const substituted = (value: INameValue, name: Name, pattern: boolean): Computable<Array<readonly [string, string]>> =>
     Computable.forAll(
-      name
-        .getConstraints()
-        .map(([key, set]) =>
-          context.ownConfiguration
-            .inFile(value.source.file)
-            .substituteName({ ...value, value: set })
-            .then(text => [key, pattern ? text.toGlobString() : text.toBaseString()] as const)
-        ),
+      name.getConstraints().map(([key, set]) =>
+        context.ownConfiguration
+          .inFile(value.source.file)
+          .substituteName({ ...value, value: set })
+          .then(text => [key, pattern ? text.toGlobString() : text.toBaseString()] as const)
+      ),
       (...pairs: Array<readonly [string, string]>) => pairs
     );
   return Computable.forAll(
     written.map(({ decl, value }) =>
-      Computable.forAll([substituted(value, value.value, false), substituted(value, decl.name, true)] as const, (configuration, guard) => ({
-        configuration,
-        guard,
-      }))
+      Computable.forAll(
+        [substituted(value, value.value, false), substituted(value, decl.name, true)] as const,
+        (configuration, guard) => ({
+          configuration,
+          guard,
+        })
+      )
     ),
     (...read: Array<{ configuration: Array<readonly [string, string]>; guard: Array<readonly [string, string]> }>) =>
       new Map(
-        written.map(({ name, decl }, index): [string, Variant] => [
-          name,
-          { decl, configuration: read[index].configuration, ...(read[index].guard.length > 0 ? { guard: read[index].guard } : {}) },
-        ])
+        written
+          .map(({ name, decl }, index): [string, Variant] => [
+            name,
+            { decl, configuration: read[index].configuration, ...(read[index].guard.length > 0 ? { guard: read[index].guard } : {}) },
+          ])
+          .sort(([a], [b]) => compareText(a, b))
       )
   );
 }
@@ -123,7 +128,7 @@ export class VariantSet extends DefaultNamespace implements TargetSource {
   constructor(
     /** The set's declaration's context, in the configuration this instance was made in. */
     private readonly context: TargetContext,
-    /** Each variant, by name. */
+    /** Each variant, by name, in code-unit order. */
     public readonly variants: ReadonlyMap<string, Variant>
   ) {
     super();
@@ -142,7 +147,7 @@ export class VariantSet extends DefaultNamespace implements TargetSource {
 
   /** Get the variants' names, in code-unit order. */
   protected override getNames(): string[] {
-    return [...this.variants.keys()].sort(compareText);
+    return [...this.variants.keys()];
   }
 
   /** Make the error for a name that is no variant, listing the variants. */
@@ -211,9 +216,9 @@ export class VariantSet extends DefaultNamespace implements TargetSource {
    */
   private matching(): Computable<string> {
     const variants = [...this.variants];
-    const keys = [
-      ...new Set(variants.flatMap(([, variant]) => (variant.guard ?? variant.configuration).map(([key]) => key))),
-    ].sort(compareText);
+    const keys = [...new Set(variants.flatMap(([, variant]) => (variant.guard ?? variant.configuration).map(([key]) => key)))].sort(
+      compareText
+    );
     return Computable.forAll(
       [
         Computable.forAll(
@@ -277,4 +282,29 @@ export class VariantSet extends DefaultNamespace implements TargetSource {
         }
       });
   }
+}
+
+/**
+ * @return the variant set `reference` names whole: its root target or the
+ * namespace itself, selecting none of its files; undefined where it names
+ * anything else, one variant of a set included.
+ */
+export function variantSetOf(reference: Reference | undefined): VariantSet | undefined {
+  if (reference === undefined || !reference.whole) {
+    return undefined;
+  }
+  return reference instanceof TargetRef && reference.source instanceof VariantSet && reference.name === reference.source.name
+    ? reference.source
+    : reference instanceof NamespaceRef && reference.namespace instanceof VariantSet
+      ? reference.namespace
+      : undefined;
+}
+
+/**
+ * Get the names of the variants of the set `reference` names whole
+ * ({@link variantSetOf}), in code-unit order; or undefined where it names none.
+ */
+export function variantsNamedBy(reference: Reference | undefined): string[] | undefined {
+  const set = variantSetOf(reference);
+  return set === undefined ? undefined : [...set.variants.keys()];
 }

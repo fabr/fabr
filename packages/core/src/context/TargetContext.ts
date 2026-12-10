@@ -287,7 +287,10 @@ export abstract class TargetContext {
    * `decl.name`'s constraints) for the caller to judge; properties the schema
    * declares are not members, and an anonymous target has none. `${...}` in a
    * key substitutes under `overrides`. */
-  public abstract getWildcardProperties(overrides?: Constraints, deferGuards?: boolean): Computable<{ key: Name; decl: IPropertyDecl }[]>;
+  public abstract getWildcardProperties(
+    overrides?: Constraints,
+    deferGuards?: boolean
+  ): Computable<{ key: Name; decl: IPropertyDecl }[]>;
 
   /** Look up a COMMAND property's pipelines, substituted, each name carrying
    * its written span (see {@link InternalBuildContext.lookupCommand}). The

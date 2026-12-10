@@ -228,6 +228,26 @@ describe("createPackageJson", () => {
     expect(await generate(undefined, new Map())).to.not.have.property("peerDependenciesMeta");
   });
 
+  it("adds the optional dependencies given to the seed's, in name order", async () => {
+    const file = createPackageJson({
+      files: new FileSet(new Map()),
+      seed: { optionalDependencies: { fsevents: "^2.3.0" } },
+      name: "pkg",
+      version: "1.0.0",
+      declared: [],
+      provided: [],
+      optional: new Map([
+        ["pkg-linux-x64", "*"],
+        ["pkg-darwin-arm64", "*"],
+      ]),
+      jsTarget: JS_TARGET,
+      metadata: new Map(),
+    });
+    const pkg = JSON.parse(await file.readString()) as Record<string, unknown>;
+    expect(pkg.optionalDependencies).to.deep.equal({ fsevents: "^2.3.0", "pkg-darwin-arm64": "*", "pkg-linux-x64": "*" });
+    expect(await generate(undefined, new Map())).to.not.have.property("optionalDependencies");
+  });
+
   it("rejects a metadata key fabr computes, and one it strips", async () => {
     const rejects = async (metadata: PropertyMap, pattern: RegExp): Promise<void> => {
       try {

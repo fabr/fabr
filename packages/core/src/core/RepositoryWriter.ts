@@ -20,6 +20,7 @@
 import { Computable } from "./Computable";
 import { FabrError } from "./Errors";
 import type { FileSet } from "./FileSet";
+import type { Dependency } from "./PackageFileSet";
 import type { PublishableFileSet } from "./PublishableFileSet";
 import type { ITaskReport } from "../support/Execute";
 
@@ -52,23 +53,22 @@ export interface RepositoryWriter {
     member: PublishMember,
     release: readonly RepositoryPublishRef[],
     /** The coordinates the whole release publishes each target of the project
-     *  at, by the target's name, for a member whose dependency on a target is
-     *  recorded as that target's coordinate. */
-    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>,
-    /** The coordinates the whole release publishes each variant set at, one
-     *  per variant, by the set's name and by each variant's (see
-     *  {@link variantRef}), for a member whose dependency on a set is
-     *  recorded as its variants' coordinates. */
-    variants?: ReadonlyMap<string, readonly RepositoryPublishRef[]>
+     *  at, by the target's name (a variant of a set by the variant's), for a
+     *  member whose dependency on a target is recorded as that target's
+     *  coordinate. */
+    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
   ): Computable<PublishableFileSet>;
 
   /**
-   * Get the coordinate the variant `variant` of a variant set a sync publishes
-   * at `destination` is published at: npm's, a package of the variant's name at
-   * `destination`'s version. Throws where the variant's name is no valid
-   * address here. Absent, this repository publishes no variant set.
+   * Get the coordinate the variant `variant` of the variant set `set`, which a
+   * sync publishes at `destination`, is published at: `destination` with the
+   * set's name, where the coordinate names it, replaced by the variant's (npm:
+   * the package `@npm:<variant>:<version>`; Maven: the artifact, or a
+   * classifier, `<group>:<artifact>/<variant>:<version>`). Throws where
+   * `destination` does not name the set, or the variant's name is no valid
+   * address there. Absent, this repository publishes no variant set.
    */
-  variantRef?(destination: RepositoryPublishRef, variant: string): RepositoryPublishRef;
+  variantRef?(destination: RepositoryPublishRef, set: string, variant: string): RepositoryPublishRef;
 
   /**
    * @return the members this repository publishes beside one published at
@@ -115,14 +115,36 @@ export interface PublishMember {
    *  made it, with the dependencies that build bound (a
    *  {@link PackageFileSet}); otherwise its files. */
   readonly content: FileSet;
-  /** Where the member is a variant of a variant set, what selects it, for the
-   *  destination to publish: the guard on its name, each property's pattern,
-   *  where one is written; else the configuration it is built in, each
-   *  property's value. A destination that cannot express it refuses it. */
-  readonly variant?: {
-    readonly guard?: ReadonlyArray<readonly [key: string, pattern: string]>;
-    readonly configuration: ReadonlyArray<readonly [key: string, value: string]>;
-  };
+  /** Where the member is a variant of a variant set, what selects it
+   *  ({@link VariantSelection}); a destination that cannot express it refuses it. */
+  readonly variant?: VariantSelection;
+  /** Where the destination publishes variant sets ({@link
+   *  RepositoryWriter.variantRef}), each dependency of the member's package on
+   *  one ({@link PublishedVariantSet}). */
+  readonly variantSets?: readonly PublishedVariantSet[];
+}
+
+/** What selects a variant of a set: the guard on its name, each property's
+ *  pattern, where one is written; else the configuration it is built in, each
+ *  property's value. */
+export interface VariantSelection {
+  readonly guard?: ReadonlyArray<readonly [key: string, pattern: string]>;
+  readonly configuration: ReadonlyArray<readonly [key: string, value: string]>;
+}
+
+/** A variant set a member's package requires ({@link PublishMember.variantSets}). */
+export interface PublishedVariantSet {
+  /** The set's name, as its declaration names it. */
+  readonly name: string;
+  /** The package's dependency on it: how it requires the set. */
+  readonly dependency: Dependency;
+  /** Each variant, in code-unit order of name. */
+  readonly variants: ReadonlyArray<PublishedVariant>;
+}
+
+/** One variant of a {@link PublishedVariantSet}: its name, which takes the set's name's place in its coordinate, and what selects it. */
+export interface PublishedVariant extends VariantSelection {
+  readonly name: string;
 }
 
 /** The outcome of a successful {@link RepositoryWriter.publish}: uploaded;

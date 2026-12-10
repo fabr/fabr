@@ -119,6 +119,11 @@ function isMavenVariant(variant: string): boolean {
   return /^([A-Za-z0-9][A-Za-z0-9._-]*)?(@[A-Za-z0-9][A-Za-z0-9.]*)?$/.test(variant) && variant !== "";
 }
 
+/** @return true if `classifier` is a classifier a file's name can hold, with no extension, otherwise false. */
+export function isMavenClassifier(classifier: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(classifier);
+}
+
 /**
  * Check a Maven reference: a `group/artifact` name, a well-formed variant, and
  * a valid version or range, or none (a BOM gives it the version). A marker

@@ -43,7 +43,9 @@ import {
   MetadataValue,
   PackageFileSet,
   PublishableFileSet,
+  PublishedVariantSet,
   PublishMember,
+  helpOf,
   packToZip,
   PackagePublishRef,
   packageCoordinateOf,
@@ -52,8 +54,11 @@ import {
   ResolvableRef,
   RepositoryWriter,
   TargetRef,
+  toError,
 } from "@fabr-build/core";
-import { MAVEN_FORMAT, mavenVariantOf, splitMavenName } from "./MavenProtocol";
+import { GRADLE_METADATA_MARKER, gradleModuleText, inherited, JAVA_USAGES, JavaUsage, PublishedPlatformVariant } from "./GradleModule";
+import { MAVEN_FORMAT, mavenName, mavenVariantOf, splitMavenName } from "./MavenProtocol";
+import { JvmPlatform, OsActivation, platformKey, variantPlatforms } from "./MavenPlatform";
 import { MAVEN_VERSIONS, MavenVersion } from "./MavenVersion";
 import { Signer } from "./MavenSigning";
 import { PomDependency } from "./Pom";
@@ -117,6 +122,17 @@ export interface Pom {
   readonly dependencies: readonly PomDependency[];
   /** The BOMs the package's dependencies are managed by, each imported (`type` pom, `scope` import). */
   readonly dependencyManagement: readonly PomDependency[];
+  /** Profiles activated by the platform Maven runs on, each adding dependencies. */
+  readonly profiles?: readonly PomProfile[];
+  /** True where a `.module` is published beside it, which Gradle then reads in its place. */
+  readonly gradleMetadata?: boolean;
+}
+
+/** A POM profile activated by the platform Maven runs on (`<activation><os>`), adding dependencies. */
+export interface PomProfile {
+  readonly id: string;
+  readonly os: OsActivation;
+  readonly dependencies: readonly PomDependency[];
 }
 
 /** @return the path of `file` in a Maven repository, within the version's directory of `groupId:artifactId:version`. */
@@ -219,7 +235,7 @@ function mapElement(map: MetadataMap): Record<string, unknown> {
 
 /** Write `pom` as a `pom.xml`. */
 export function pomText(pom: Pom): string {
-  return xmlDocument({
+  const text = xmlDocument({
     project: {
       "@_xmlns": "http://maven.apache.org/POM/4.0.0",
       "@_xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
@@ -234,8 +250,27 @@ export function pomText(pom: Pom): string {
         ? {}
         : { dependencyManagement: { dependencies: { dependency: pom.dependencyManagement.map(dependencyElement) } } }),
       ...(pom.dependencies.length === 0 ? {} : { dependencies: { dependency: pom.dependencies.map(dependencyElement) } }),
+      ...(pom.profiles === undefined || pom.profiles.length === 0
+        ? {}
+        : {
+            profiles: {
+              profile: pom.profiles.map(profile => ({
+                id: profile.id,
+                activation: {
+                  os: {
+                    ...(profile.os.name === undefined ? {} : { name: profile.os.name }),
+                    ...(profile.os.family === undefined ? {} : { family: profile.os.family }),
+                    arch: profile.os.arch,
+                  },
+                },
+                dependencies: { dependency: profile.dependencies.map(dependencyElement) },
+              })),
+            },
+          }),
     },
   });
+  /* Gradle reads the `.module` in place of a POM holding its marker comment. */
+  return pom.gradleMetadata === true ? text.replace(/(<project[^>]*>\n)/, `$1  <!-- ${GRADLE_METADATA_MARKER} -->\n`) : text;
 }
 
 /** The extension of the signature published beside a file. */
@@ -316,26 +351,43 @@ export function mergedMetadata(existing: string | undefined, groupId: string, ar
 }
 
 /**
- * Find the one coordinate the release publishes target `name` at, among
- * `targets`; undefined where it publishes the target nowhere, or at more than
- * one coordinate.
+ * Get the one coordinate the release publishes target `name` at, among
+ * `targets`, for the member at `destination` to record: a version's artifact
+ * where the release publishes it at one, else a classified file (a variant of
+ * a set classified beside a library). The same coordinate at two repositories
+ * is one. Throws where it publishes the target nowhere, or at more than one
+ * coordinate.
  */
-function coordinateOfTarget(
+function targetCoordinate(
+  destination: RepositoryPublishRef,
   targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>,
   name: string
-): PackagePublishRef | undefined {
+): PackagePublishRef {
   const found = packageCoordinates(targets.get(name) ?? []).filter(
-    each => isRepositoryReader(each.source) && each.source.format === MAVEN_FORMAT && variantOf(each) === undefined
+    each => isRepositoryReader(each.source) && each.source.format === MAVEN_FORMAT
   );
-  const distinct = new Map(found.map(each => [`${each.name}:${each.version}`, each]));
-  return distinct.size === 1 ? [...distinct.values()][0] : undefined;
+  const artifacts = found.filter(each => variantOf(each) === undefined);
+  const distinct = [
+    ...new Map(
+      (artifacts.length > 0 ? artifacts : found).map(each => [`${each.name}:${each.version}:${variantOf(each) ?? ""}`, each])
+    ).values(),
+  ];
+  if (distinct.length !== 1) {
+    throw new FabrError(
+      `cannot publish ${destination.toString()}: no version to record for '${name}', which is built in this project`
+    ).withHelp(`publish '${name}' in the same sync`);
+  }
+  return distinct[0];
+}
+
+/** @return the artifacts among a member's files: each jar, war or ear at its root. */
+function heldArtifacts(content: FileSet): Array<[string, IFile]> {
+  return [...content].filter(([name]) => !name.includes("/") && ARTIFACT_PACKAGING.has(name.substring(name.lastIndexOf(".") + 1)));
 }
 
 /** Find the one artifact among a member's files: its jar, war or ear. */
 function artifactOf(destination: RepositoryPublishRef, content: FileSet): { file: IFile; extension: string } {
-  const artifacts = [...content].filter(
-    ([name]) => !name.includes("/") && ARTIFACT_PACKAGING.has(name.substring(name.lastIndexOf(".") + 1))
-  );
+  const artifacts = heldArtifacts(content);
   if (artifacts.length !== 1) {
     throw new FabrError(
       `cannot publish ${destination.toString()}: its content must hold one jar, war or ear at its root, and holds ${
@@ -348,6 +400,33 @@ function artifactOf(destination: RepositoryPublishRef, content: FileSet): { file
 }
 
 /**
+ * @return the scope a POM records `dep`, one of a package's dependencies,
+ * with, and whether it is optional: an expected provided requirement is
+ * `provided`-scoped, an optional one `optional`; one passed on to a consumer's
+ * run collection alone is `runtime`-scoped; one passed on to its compile alone
+ * is compile-scoped (Maven's default, no scope written), as Gradle writes
+ * `compileOnlyApi`, Maven having no scope for it.
+ */
+function pomScopeOf(dep: Dependency): { scope?: string; optional: boolean } {
+  return {
+    ...(dep.provided === "expected" ? { scope: "provided" } : dep.usage === "run" ? { scope: "runtime" } : {}),
+    optional: dep.provided === "optional",
+  };
+}
+
+/** @return the POM dependency on `coordinate`, which the release publishes, as the package requires it by `dep` ({@link pomScopeOf}). */
+function coordinateDependency(coordinate: PackagePublishRef, dep: Dependency): PomDependency {
+  const { scope, optional } = pomScopeOf(dep);
+  return {
+    ...splitMavenName(coordinate.name),
+    version: coordinate.version,
+    ...variantFields(variantOf(coordinate)),
+    ...(scope === undefined ? {} : { scope }),
+    optional,
+  };
+}
+
+/**
  * Make the POM entry for one of the member package's dependencies, `dep`:
  * - for a repository's reference or a catalog's member, the version
  *   {@link declaredRequirement} records (a member's as the catalog wrote
@@ -356,14 +435,20 @@ function artifactOf(destination: RepositoryPublishRef, content: FileSet): { file
  * - for a target of the project, the coordinate the release publishes that
  *   target at.
  *
- * Nothing where nothing is declared for it. Throws where a reference records
- * no version, or the release publishes the target at no one coordinate.
+ * Nothing where nothing is declared for it, or it is on a variant set. Throws
+ * where a reference records no version, or the release publishes the target
+ * at no one coordinate ({@link targetCoordinate}).
  */
 function pomDependencyOf(
   destination: RepositoryPublishRef,
   dep: Dependency,
-  targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
+  targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>,
+  /** The member's dependencies on variant sets ({@link PublishMember.variantSets}), which its profiles state. */
+  onSets: ReadonlySet<Dependency>
 ): Computable<{ dependency?: PomDependency; bom?: PomDependency }> {
+  if (onSets.has(dep)) {
+    return Computable.resolve({});
+  }
   const { reference } = dep;
   /* A repository's reference, or a target that is a version a resolution chose. */
   const chosen =
@@ -374,14 +459,7 @@ function pomDependencyOf(
     if (declared === undefined) {
       return {};
     }
-    const { provided } = dep;
-    /* An expected provided requirement is `provided`-scoped, an optional one
-     * `optional`. One passed on to a consumer's run collection alone is
-     * `runtime`-scoped; one passed on to its compile alone is compile-scoped
-     * (Maven's default), as Gradle writes `compileOnlyApi`, Maven having no
-     * scope for it. */
-    const scope = provided === "expected" ? { scope: "provided" } : dep.usage === "run" ? { scope: "runtime" } : {};
-    const optional = provided === "optional";
+    const { scope, optional } = pomScopeOf(dep);
     if (published) {
       if (declared.versionConstraint === undefined) {
         throw new FabrError(`cannot publish ${destination.toString()}: no version to record for '${reference.toString()}'`);
@@ -396,19 +474,12 @@ function pomDependencyOf(
               artifactId,
               version: declared.versionConstraint,
               ...variantFields(declared.variant),
-              ...scope,
+              ...(scope === undefined ? {} : { scope }),
               optional,
             },
           };
     }
-    const assigned = coordinateOfTarget(targets, declared.name);
-    if (assigned === undefined) {
-      throw new FabrError(
-        `cannot publish ${destination.toString()}: no version to record for '${declared.name}', which is built in this project`
-      ).withHelp(`publish '${declared.name}' in the same sync`);
-    }
-    const { groupId, artifactId } = splitMavenName(assigned.name);
-    return { dependency: { groupId, artifactId, version: assigned.version, ...scope, optional } };
+    return { dependency: coordinateDependency(targetCoordinate(destination, targets, declared.name), dep) };
   });
 }
 
@@ -419,13 +490,19 @@ function pomDependencyOf(
  * and signed with `sign` where it is given. Content that is no package (a
  * war's files) has a POM with no dependencies.
  *
+ * Where its package requires variant sets ({@link PublishMember.variantSets}),
+ * its POM has a profile per variant and platform, activated by that platform,
+ * requiring the variant as the package requires the set, and a `.module` is
+ * published beside it with a variant per platform ({@link gradleModuleText}).
+ *
  * `targets` holds each target's publish coordinates in the release, by
- * target name; `coMembers` the names of the packages this destination
- * publishes in the same sync; `release` every coordinate the release
- * publishes. The result is uploaded after the members among `coMembers` it
- * depends on and after its version's variants in `release`. Throws where the
- * content holds no one artifact, or its `metadata` cannot be written into a
- * POM.
+ * target name (a variant's by `<set>:<variant>`); `coMembers` the names of the
+ * packages this destination publishes in the same sync; `release` every
+ * coordinate the release publishes. The result is uploaded after the members
+ * among `coMembers` it depends on and after the files `release` publishes
+ * beside it. Throws where the content holds no one artifact, its `metadata`
+ * cannot be written into a POM, or its variants cannot be told apart by
+ * platform or are published at no one coordinate of the release.
  */
 export function packageMavenMember(
   member: PublishMember,
@@ -438,48 +515,229 @@ export function packageMavenMember(
   const destination = packageCoordinateOf(member.destination);
   const { groupId, artifactId } = splitMavenName(destination.name);
   const { version } = destination;
-  const { file, extension } = artifactOf(destination, content);
+  const beside = besideIn(destination, release);
+  const sets = member.variantSets ?? [];
+  const onSets = new Set(sets.map(set => set.dependency));
   const edges = content instanceof PackageFileSet ? content.dependencies : [];
   return Computable.forAll(
-    edges.map(dep => pomDependencyOf(destination, dep, targets)),
-    (...recorded: Array<{ dependency?: PomDependency; bom?: PomDependency }>) => recorded
-  ).then(recorded =>
-    file.getBuffer().then(bytes => {
-      const dependencies = recorded.flatMap(each => (each.dependency === undefined ? [] : [each.dependency]));
-      const dependencyManagement = recorded.flatMap(each => (each.bom === undefined ? [] : [each.bom]));
-      const metadata = content instanceof PackageFileSet ? content.metadata : new Map<string, MetadataValue>();
-      checkPomMetadata(destination.toString(), metadata);
-      const pom = Buffer.from(
-        pomText({
-          groupId,
-          artifactId,
-          version,
-          packaging: ARTIFACT_PACKAGING.get(extension)!,
-          metadata,
-          dependencies,
-          dependencyManagement,
-        })
-      );
-      const artifactPath = repositoryPath(groupId, artifactId, version, `${artifactId}-${version}.${extension}`);
-      const pomPath = repositoryPath(groupId, artifactId, version, `${artifactId}-${version}.pom`);
-      const dependsOn = [
-        ...dependencies.map(dep => `${dep.groupId}/${dep.artifactId}`).filter(name => coMembers.has(name)),
-        ...packageCoordinates(release)
-          .filter(each => each.name === destination.name && each.version === version && variantOf(each) !== undefined)
-          .map(each => variantToken(each)),
-      ];
-      return Computable.forAll(
-        [besideFile(artifactPath, bytes, sign), besideFile(pomPath, pom, sign)],
-        (artifactBeside: Array<[string, IFile]>, pomBeside: Array<[string, IFile]>) =>
-          new PublishableFileSet(
-            [[artifactPath, file], ...artifactBeside, [pomPath, new MemoryFile(pom)], ...pomBeside],
-            destination,
-            destination.name,
-            dependsOn
-          )
-      );
+    [
+      Computable.resolve(undefined).then(() => ({
+        ...artifactOf(destination, content),
+        variants: selectedVariants(destination, sets, targets),
+      })),
+      Computable.forAll(
+        edges.map(dep => pomDependencyOf(destination, dep, targets, onSets)),
+        (...recorded: Array<{ dependency?: PomDependency; bom?: PomDependency }>) => recorded
+      ),
+    ] as const,
+    ({ file, extension, variants }, recorded) =>
+      file.getBuffer().then(bytes => {
+        const dependencies = recorded.flatMap(each => (each.dependency === undefined ? [] : [each.dependency]));
+        /* Those passed on to what compiles against the package alone, which Gradle's runtime variants leave out. */
+        const compileOnly = new Set(
+          recorded.flatMap((each, index) => (each.dependency !== undefined && edges[index].usage === "build" ? [each.dependency] : []))
+        );
+        const dependencyManagement = recorded.flatMap(each => (each.bom === undefined ? [] : [each.bom]));
+        const metadata = content instanceof PackageFileSet ? content.metadata : new Map<string, MetadataValue>();
+        checkPomMetadata(destination.toString(), metadata);
+        const fileName = (classifier: string | undefined, fileExtension: string): string =>
+          versionFileName(artifactId, version, classifier, fileExtension);
+        const pom = Buffer.from(
+          pomText({
+            groupId,
+            artifactId,
+            version,
+            packaging: ARTIFACT_PACKAGING.get(extension)!,
+            metadata,
+            dependencies,
+            dependencyManagement,
+            profiles: variants.flatMap(variant =>
+              variant.platforms.map(platform => ({
+                id: `${variant.set}:${variant.name}:${platform.os}-${platform.arch}`,
+                os: platform.activation,
+                dependencies: [variant.dependency],
+              }))
+            ),
+            gradleMetadata: variants.length > 0,
+          })
+        );
+        const at = (name: string): string => repositoryPath(groupId, artifactId, version, name);
+        const files: Array<[string, Buffer, IFile]> = [
+          [at(fileName(undefined, extension)), bytes, file],
+          [at(fileName(undefined, "pom")), pom, new MemoryFile(pom)],
+        ];
+        if (variants.length > 0) {
+          const module = Buffer.from(
+            gradleModuleText({
+              groupId,
+              artifactId,
+              version,
+              file: { name: fileName(undefined, extension), bytes },
+              dependencies,
+              compileOnly,
+              boms: dependencyManagement,
+              platforms: platformVariants(variants, destination),
+              documentation: beside.flatMap(each => {
+                const { classifier } = mavenVariantOf(variantOf(each)!);
+                return classifier === "sources" || classifier === "javadoc"
+                  ? [[classifier, { name: fileName(classifier, "jar") }] as const]
+                  : [];
+              }),
+            })
+          );
+          files.push([at(fileName(undefined, "module")), module, new MemoryFile(module)]);
+        }
+        const dependsOn = [
+          ...[...dependencies, ...variants.map(variant => variant.dependency)]
+            .map(dep => mavenName(dep.groupId, dep.artifactId))
+            .filter(name => name !== mavenName(groupId, artifactId) && coMembers.has(name)),
+          ...beside.map(each => variantToken(each)),
+        ];
+        return Computable.forAll(
+          files.map(([path, each]) => besideFile(path, each, sign)),
+          (...checks: Array<Array<[string, IFile]>>) =>
+            new PublishableFileSet(
+              files.flatMap(([path, , each], index): Array<[string, IFile]> => [[path, each], ...checks[index]]),
+              destination,
+              destination.name,
+              dependsOn
+            )
+        );
+      })
+  );
+}
+
+/**
+ * Make the `.module` platform variants of `variants`: for each platform any of
+ * them a consumer inherits runs on, one per usage, each holding the variants
+ * for it that consumers of its usage inherit and that are files classified
+ * beside `destination`'s artifact, of its version, and requiring the rest.
+ */
+function platformVariants(variants: readonly SelectedVariant[], destination: PackagePublishRef): PublishedPlatformVariant[] {
+  const platforms = new Map(
+    variants
+      .filter(each => each.usages.length > 0)
+      .flatMap(each => each.platforms.map((platform): [string, JvmPlatform] => [platformKey(platform), platform]))
+  );
+  const besideArtifact = ({ groupId, artifactId, version, classifier }: PomDependency): boolean =>
+    mavenName(groupId, artifactId) === destination.name && version === destination.version && classifier !== undefined;
+  return [...platforms].flatMap(([key, { os, arch }]) =>
+    JAVA_USAGES.map((usage): PublishedPlatformVariant => {
+      const inheriting = variants
+        .filter(each => each.usages.includes(usage) && each.platforms.some(platform => platformKey(platform) === key))
+        .map(each => each.dependency);
+      return {
+        name: `${os}-${arch}`,
+        usage,
+        os,
+        arch,
+        files: inheriting.filter(besideArtifact).map(dependency => ({
+          name: versionFileName(dependency.artifactId, destination.version, dependency.classifier, dependency.type ?? "jar"),
+        })),
+        dependencies: inheriting.filter(dependency => !besideArtifact(dependency)),
+      };
     })
   );
+}
+
+/**
+ * Throw where `member` is a variant of a set whose platforms a POM profile and
+ * a `.module` cannot state ({@link variantPlatforms}).
+ */
+export function checkVariantMember(member: PublishMember): void {
+  if (member.variant === undefined) {
+    return;
+  }
+  try {
+    variantPlatforms(member.variant);
+  } catch (err) {
+    const error = toError(err);
+    throw new FabrError(`cannot publish ${member.destination.toString()}: ${error.message}`).withHelp(helpOf(error));
+  }
+}
+
+/** A variant a member's package requires: the platforms it is selected on, and the POM dependency on it. */
+interface SelectedVariant {
+  /** The name of its set. */
+  readonly set: string;
+  readonly name: string;
+  readonly platforms: readonly JvmPlatform[];
+  /** The dependency on it, as the package's dependency on its set is recorded: its classified file, or its own coordinate. */
+  readonly dependency: PomDependency;
+  /** The usages whose consumers inherit it: none where the set is provided or optional, and `java-api` alone where it is for compiling against alone. */
+  readonly usages: readonly JavaUsage[];
+}
+
+/**
+ * Get the variants of `sets` the member at `destination` requires, each with
+ * the platforms it is selected on ({@link variantPlatforms}) and the
+ * dependency on the coordinate the release publishes it at, among `targets` by
+ * `<set>:<variant>` ({@link targetCoordinate}), in the scope the package
+ * requires its set with ({@link pomScopeOf}). Throws where a variant's
+ * platforms cannot be stated, two variants of a set run on one platform, or
+ * the release publishes a variant at no one coordinate.
+ */
+function selectedVariants(
+  destination: PackagePublishRef,
+  sets: readonly PublishedVariantSet[],
+  targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
+): SelectedVariant[] {
+  const refused = (message: string, help: string | string[] = []): never => {
+    throw new FabrError(`cannot publish ${destination.toString()}: ${message}`).withHelp(help);
+  };
+  return sets.flatMap(set => {
+    const running = new Map<string, string>();
+    return set.variants.map((variant): SelectedVariant => {
+      let platforms: JvmPlatform[] = [];
+      try {
+        platforms = variantPlatforms(variant);
+      } catch (err) {
+        const error = toError(err);
+        refused(`variant '${variant.name}' of ${set.name}: ${error.message}`, helpOf(error));
+      }
+      for (const platform of platforms) {
+        const other = running.get(platformKey(platform));
+        if (other !== undefined) {
+          refused(
+            `variants '${other}' and '${variant.name}' of ${set.name} both run on ${platform.os} ${platform.arch}, which Maven and Gradle cannot tell apart`,
+            "Maven and Gradle select a variant by operating system and architecture alone, not libc: publish one of them"
+          );
+        }
+        running.set(platformKey(platform), variant.name);
+      }
+      const dependency = coordinateDependency(targetCoordinate(destination, targets, `${set.name}:${variant.name}`), set.dependency);
+      return {
+        set: set.name,
+        name: variant.name,
+        platforms,
+        dependency,
+        usages: JAVA_USAGES.filter(usage =>
+          usage === "java-runtime" ? set.dependency.usage !== "build" && inherited(dependency, usage) : inherited(dependency, usage)
+        ),
+      };
+    });
+  });
+}
+
+/**
+ * Get `content` as one file of `extension`, published at `destination`: the
+ * one file of that extension it holds alone at its root, else its files
+ * packed into a jar or zip. Rejects where it must be packed into anything
+ * else.
+ */
+function archiveOf(content: FileSet, extension: string, destination: PackagePublishRef): Computable<IFile> {
+  const files = [...content];
+  if (files.length === 1 && !files[0][0].includes("/") && files[0][0].endsWith(`.${extension}`)) {
+    return Computable.resolve(files[0][1]);
+  }
+  if (extension !== "jar" && extension !== "zip") {
+    return Computable.reject(
+      new FabrError(
+        `cannot publish ${destination.toString()}: its content must be one .${extension} file, which fabr cannot pack it into`
+      )
+    );
+  }
+  return packToZip(content).then(zip => new MemoryFile(zip) as IFile);
 }
 
 /** @return the `<classifier>` and `<type>` a POM dependency on `variant` states. */
@@ -542,27 +800,33 @@ function variantToken(destination: RepositoryPublishRef): string {
   return `${destination.name}:${variantOf(destination)}`;
 }
 
+/** @return the name of the file `artifactId`'s `version` publishes with `extension`, classified by `classifier` where it has one. */
+function versionFileName(artifactId: string, version: string, classifier: string | undefined, extension: string): string {
+  return `${artifactId}-${version}${classifier === undefined ? "" : `-${classifier}`}.${extension}`;
+}
+
+/** @return the coordinates of the files `release` publishes beside `destination`'s artifact: its sources, javadoc and other classified files. */
+function besideIn(destination: PackagePublishRef, release: readonly RepositoryPublishRef[]): MavenPublishRef[] {
+  return packageCoordinates(release).filter(
+    (each): each is MavenPublishRef =>
+      each.name === destination.name && each.version === destination.version && variantOf(each) !== undefined
+  );
+}
+
 /** @return the path of the file a variant's member `destination` publishes, or of a version's artifact with `extension`. */
 export function publishedFilePath(destination: PackagePublishRef, extension = "jar"): string {
   const { groupId, artifactId } = splitMavenName(destination.name);
   const variant = variantOf(destination);
   const { classifier, extension: published } = variant === undefined ? { classifier: undefined, extension } : mavenVariantOf(variant);
   const { version } = destination;
-  return repositoryPath(
-    groupId,
-    artifactId,
-    version,
-    `${artifactId}-${version}${classifier === undefined ? "" : `-${classifier}`}.${published}`
-  );
+  return repositoryPath(groupId, artifactId, version, versionFileName(artifactId, version, classifier, published));
 }
 
 /**
  * Package a variant's member for a Maven repository: its content as the file
- * published beside its version's artifact, with its checksums, signed with
- * `sign` where it is given. Content that is
- * one file of the variant's extension is that file; any other is packed into a
- * jar or zip, and refused for another extension. Its version's artifact must
- * be published by the same release, which uploads it after this.
+ * published beside its version's artifact ({@link archiveOf}), with its
+ * checksums, signed with `sign` where it is given. Its version's artifact
+ * must be published by the same release, which uploads it after this.
  */
 export function packageClassifiedMember(
   member: PublishMember,
@@ -584,17 +848,7 @@ export function packageClassifiedMember(
     );
   }
   const { extension } = mavenVariantOf(variantOf(destination)!);
-  const files = [...content];
-  const single = files.length === 1 && !files[0][0].includes("/") && files[0][0].endsWith(`.${extension}`) ? files[0][1] : undefined;
-  if (single === undefined && extension !== "jar" && extension !== "zip") {
-    return Computable.reject(
-      new FabrError(
-        `cannot publish ${destination.toString()}: its content must be one .${extension} file, which fabr cannot pack it into`
-      )
-    );
-  }
-  const packed = single !== undefined ? Computable.resolve(single) : packToZip(content).then(zip => new MemoryFile(zip) as IFile);
-  return packed.then(file =>
+  return archiveOf(content, extension, destination).then(file =>
     file.getBuffer().then(bytes => {
       const path = publishedFilePath(destination);
       return besideFile(path, bytes, sign).then(

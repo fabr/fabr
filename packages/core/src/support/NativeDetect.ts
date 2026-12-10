@@ -257,7 +257,11 @@ function neededLibc(
     .filter(at => at < size && Number.isSafeInteger(start + at))
     .map(at => file.getBuffer(start + at, Math.min(MAX_NAME_READ, size - at)).then(name => stringAt(name, 0)));
   return Computable.forAll(names, (...found: string[]) =>
-    found.includes("libc.so.6") ? "gnu" : found.some(name => name === "libc.so" || /^libc\.musl-.+\.so\.1$/.test(name)) ? "musl" : undefined
+    found.includes("libc.so.6")
+      ? "gnu"
+      : found.some(name => name === "libc.so" || /^libc\.musl-.+\.so\.1$/.test(name))
+        ? "musl"
+        : undefined
   );
 }
 
@@ -271,7 +275,7 @@ function stringAt(buffer: Buffer, at: number): string {
 function noteOses(notes: Buffer, reader: FieldReader): string[] {
   const found: string[] = [];
   const padded = (size: number): number => Math.ceil(size / 4) * 4;
-  for (let at = 0; at + 12 <= notes.length; ) {
+  for (let at = 0; at + 12 <= notes.length;) {
     const nameSize = reader.u32(notes, at);
     const descSize = reader.u32(notes, at + 4);
     const name = stringAt(notes.subarray(0, Math.min(notes.length, at + 12 + nameSize)), at + 12);

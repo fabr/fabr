@@ -23,10 +23,14 @@
  * dependencies and files. A package whose POM carries Gradle's marker is read
  * from its `.module`: the variant a Java consumer asks for is selected
  * ({@link javaVariant}), and its dependencies and files are the package's.
+ * One is written for a library published with platform variants
+ * ({@link gradleModuleText}).
  */
 
+import * as crypto from "node:crypto";
 import { FabrError, parseJson, Requirement, toJsonObject } from "@fabr-build/core";
 import { mavenName } from "./MavenProtocol";
+import type { PomDependency } from "./Pom";
 import { constraintOfVersion, parseMavenConstraint, rangeExcluding } from "./MavenVersion";
 
 /** The comment Gradle writes in a POM it publishes with a `.module` beside it. */
@@ -195,6 +199,9 @@ function stringOf(json: unknown, what: string): string {
 /** The usages a Java consumer asks of a library's variant (`org.gradle.usage`): to compile against it, or to run it. */
 export type JavaUsage = "java-api" | "java-runtime";
 
+/** Each {@link JavaUsage}, as a published library's variants are ordered. */
+export const JAVA_USAGES: readonly JavaUsage[] = ["java-api", "java-runtime"];
+
 /** The attributes a Java consumer asks of a library's variant, beside its usage and the JVM release it runs on. */
 const JVM_ATTRIBUTES = new Map([
   ["org.gradle.libraryelements", "jar"],
@@ -222,7 +229,9 @@ function usageOf(variant: GradleVariant): string | undefined {
  * - runs on a JVM no later than `release`.
  *
  * A `library` candidate (one stating no category is one) is chosen over a
- * `platform` one, and of either, the one for the highest JVM version; a
+ * `platform` one, and of either, the one for the highest JVM version, one
+ * lacking an attribute a Java consumer does not ask for preferred among those
+ * ({@link withoutExtraAttributes}); a
  * candidate of any other category is never chosen. Throws, naming the module by `what`, where
  * several tie or none is a candidate.
  */
@@ -243,7 +252,9 @@ export function javaVariant(module: GradleModule, release: number, usage: JavaUs
   for (const category of ["library", "platform"]) {
     const of = preferred.filter(variant => (variant.attributes.get("org.gradle.category") ?? "library") === category);
     const highest = Math.max(...of.map(variant => Number(variant.attributes.get("org.gradle.jvm.version") ?? 0)));
-    const best = of.filter(variant => Number(variant.attributes.get("org.gradle.jvm.version") ?? 0) === highest);
+    const best = withoutExtraAttributes(
+      of.filter(variant => Number(variant.attributes.get("org.gradle.jvm.version") ?? 0) === highest)
+    );
     if (best.length === 1) {
       return best[0];
     }
@@ -255,6 +266,28 @@ export function javaVariant(module: GradleModule, release: number, usage: JavaUs
   }
   throw new FabrError(`${what} has no ${usage} variant for Java ${release}`).withHelp(
     `its variants are ${module.variants.map(variant => variant.name).join(", ")}; its .module may need a later JVM_TARGET`
+  );
+}
+
+/** The attributes a Java consumer asks for, which {@link withoutExtraAttributes} leaves to the rest of {@link javaVariant}. */
+const ASKED_ATTRIBUTES = new Set(["org.gradle.usage", "org.gradle.category", "org.gradle.jvm.version", ...JVM_ATTRIBUTES.keys()]);
+
+/**
+ * @return `candidates` less those carrying an attribute a Java consumer does
+ * not ask for where another candidate lacks it, as Gradle prefers a candidate
+ * that lacks an extra attribute: a library's variant over its platform
+ * variants (`org.gradle.native.operatingSystem`).
+ */
+function withoutExtraAttributes(candidates: readonly GradleVariant[]): GradleVariant[] {
+  const extra = [...new Set(candidates.flatMap(variant => [...variant.attributes.keys()]))]
+    .filter(key => !ASKED_ATTRIBUTES.has(key))
+    .sort();
+  return extra.reduce<GradleVariant[]>(
+    (left, key) => {
+      const lacking = left.filter(variant => !variant.attributes.has(key));
+      return lacking.length > 0 && lacking.length < left.length ? lacking : left;
+    },
+    [...candidates]
   );
 }
 
@@ -321,4 +354,180 @@ function versionOf(dependency: GradleDependency): string | undefined {
 /** @return true if a POM's text, `text`, says Gradle published a `.module` beside it, otherwise false. */
 export function hasGradleMetadata(text: string): boolean {
   return text.includes(GRADLE_METADATA_MARKER);
+}
+
+/** A file of a published variant: its name beside the `.module`, and its bytes where they are in hand, for its size and digests. */
+export interface PublishedGradleFile {
+  readonly name: string;
+  readonly bytes?: Buffer;
+}
+
+/** A platform variant of a published `.module`: its usage, OS and architecture, and what it holds or requires beyond the library's own. */
+export interface PublishedPlatformVariant {
+  /** The platform's name, which the variant's name starts with. */
+  readonly name: string;
+  readonly usage: JavaUsage;
+  readonly os: string;
+  readonly arch: string;
+  /** The files published beside the library's for the platform. */
+  readonly files: readonly PublishedGradleFile[];
+  /** The coordinates that hold the rest of it. */
+  readonly dependencies: readonly PomDependency[];
+}
+
+/** What a published `.module` describes ({@link gradleModuleText}). */
+export interface PublishedGradleModule {
+  readonly groupId: string;
+  readonly artifactId: string;
+  readonly version: string;
+  /** The library's own file. */
+  readonly file: PublishedGradleFile;
+  /** Its POM's dependencies. */
+  readonly dependencies: readonly PomDependency[];
+  /** Those of `dependencies` passed on to what compiles against the library alone, which its runtime variants leave out. */
+  readonly compileOnly: ReadonlySet<PomDependency>;
+  /** The BOMs its POM imports, each a platform the library's variants require. */
+  readonly boms: readonly PomDependency[];
+  readonly platforms: readonly PublishedPlatformVariant[];
+  /** The documentation published beside it, by `org.gradle.docstype` (`sources`, `javadoc`), each its file. */
+  readonly documentation: ReadonlyArray<readonly [docstype: string, file: PublishedGradleFile]>;
+}
+
+/** The attributes of a Java library's variant of `usage`, as Gradle's java-library plugin publishes them. */
+function libraryAttributes(usage: JavaUsage): Record<string, string> {
+  return {
+    "org.gradle.category": "library",
+    "org.gradle.dependency.bundling": "external",
+    "org.gradle.libraryelements": "jar",
+    "org.gradle.usage": usage,
+  };
+}
+
+/** @return the `.module` entry of `file`: its name and URL, and where its bytes are in hand, its size and digests. */
+function fileEntry(file: PublishedGradleFile): Record<string, unknown> {
+  const { bytes } = file;
+  return {
+    name: file.name,
+    url: file.name,
+    ...(bytes === undefined
+      ? {}
+      : {
+          size: bytes.length,
+          ...Object.fromEntries(
+            ["sha512", "sha256", "sha1", "md5"].map(algorithm => [algorithm, crypto.createHash(algorithm).update(bytes).digest("hex")])
+          ),
+        }),
+  };
+}
+
+/**
+ * @return the `.module` entry of `dependency`, a POM dependency or, where
+ * `platform`, a BOM it imports: an exact version (`[1.2]`) as `strictly`, any
+ * other as `requires`; a classifier or type other than a jar as an artifact
+ * selector.
+ */
+function dependencyEntry(dependency: PomDependency, platform = false): Record<string, unknown> {
+  const { version } = dependency;
+  const exact = version === undefined ? undefined : /^\[([^,\]]+)\]$/.exec(version)?.[1];
+  const extension = dependency.type ?? "jar";
+  return {
+    group: dependency.groupId,
+    module: dependency.artifactId,
+    ...(version === undefined ? {} : { version: exact === undefined ? { requires: version } : { strictly: exact, requires: exact } }),
+    ...(dependency.exclusions === undefined || dependency.exclusions.length === 0
+      ? {}
+      : {
+          excludes: dependency.exclusions.map(exclusion => {
+            const [group, module] = exclusion.split("/");
+            return { group, module };
+          }),
+        }),
+    ...(platform ? { attributes: { "org.gradle.category": "platform" } } : {}),
+    ...(platform || (dependency.classifier === undefined && extension === "jar")
+      ? {}
+      : {
+          thirdPartyCompatibility: {
+            artifactSelector: {
+              name: dependency.artifactId,
+              type: extension,
+              extension,
+              ...(dependency.classifier === undefined ? {} : { classifier: dependency.classifier }),
+            },
+          },
+        }),
+  };
+}
+
+/** @return true if a consumer of `usage` inherits `dependency`, a POM dependency: not where it is optional, provided, a test's or the system's, nor a runtime one where compiling. */
+export function inherited(dependency: PomDependency, usage: JavaUsage): boolean {
+  const scope = dependency.scope ?? "compile";
+  return !dependency.optional && (scope === "compile" || (scope === "runtime" && usage === "java-runtime"));
+}
+
+/**
+ * Write the `.module` of a Java library as Gradle's java-library plugin
+ * publishes one: its `java-api` and `java-runtime` variants, holding its file
+ * and requiring its dependencies of each usage and its BOMs as platforms; a
+ * variant of a usage per platform, carrying
+ * `org.gradle.native.operatingSystem` and `org.gradle.native.architecture`,
+ * holding its files beside the library's and requiring the coordinates that
+ * hold the rest; and a variant per documentation jar.
+ */
+export function gradleModuleText(module: PublishedGradleModule): string {
+  const ofUsage = (usage: JavaUsage): Record<string, unknown>[] => [
+    ...module.dependencies
+      .filter(dependency => inherited(dependency, usage) && !(usage === "java-runtime" && module.compileOnly.has(dependency)))
+      .map(dependency => dependencyEntry(dependency)),
+    ...module.boms.map(bom => dependencyEntry(bom, true)),
+  ];
+  const variant = (
+    name: string,
+    attributes: Record<string, string>,
+    files: readonly PublishedGradleFile[],
+    dependencies: Record<string, unknown>[]
+  ): Record<string, unknown> => ({
+    name,
+    attributes,
+    ...(dependencies.length === 0 ? {} : { dependencies }),
+    files: files.map(fileEntry),
+  });
+  const document = {
+    formatVersion: "1.1",
+    component: {
+      group: module.groupId,
+      module: module.artifactId,
+      version: module.version,
+      attributes: { "org.gradle.status": "release" },
+    },
+    variants: [
+      variant("apiElements", libraryAttributes("java-api"), [module.file], ofUsage("java-api")),
+      variant("runtimeElements", libraryAttributes("java-runtime"), [module.file], ofUsage("java-runtime")),
+      ...module.platforms.map(platform =>
+        variant(
+          `${platform.name}${platform.usage === "java-api" ? "Api" : "Runtime"}Elements`,
+          {
+            ...libraryAttributes(platform.usage),
+            "org.gradle.native.architecture": platform.arch,
+            "org.gradle.native.operatingSystem": platform.os,
+          },
+          [module.file, ...platform.files],
+          [...ofUsage(platform.usage), ...platform.dependencies.map(dependency => dependencyEntry(dependency))]
+        )
+      ),
+      ...module.documentation.map(([docstype, file]) =>
+        variant(
+          `${docstype}Elements`,
+          {
+            "org.gradle.category": "documentation",
+            "org.gradle.dependency.bundling": "external",
+            "org.gradle.docstype": docstype,
+            "org.gradle.usage": "java-runtime",
+          },
+          [file],
+          []
+        )
+      ),
+    ],
+  };
+  return `${JSON.stringify(document, undefined, 2)}\n`;
 }

@@ -153,6 +153,7 @@ export * from "./resolver/PackageResolver";
 export * from "./resolver/ResolutionDoc";
 export { Conflicts, NO_CONFLICTS } from "./resolver/StrictCollection";
 export * from "./rules/SyncRepository";
+export { variantsNamedBy } from "./rules/VariantsRepository";
 export * from "./rules/CatalogRepository";
 export * from "./rules/ContentPackage";
 export * from "./rules/Distribution";

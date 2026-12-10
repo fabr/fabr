@@ -605,6 +605,8 @@ export interface IPackageJsonInputs {
   /** Declared requirements from `optional_provided_deps` → `peerDependencies`,
    * each marked optional in `peerDependenciesMeta`. */
   optionalProvided?: (Requirement | undefined)[];
+  /** The `optionalDependencies` entries: each package's spec, by name. */
+  optional?: ReadonlyMap<string, string>;
   jsTarget: JSTarget;
   metadata: PropertyMap;
   /** The sources named in `exports`, by the name they compile under. Empty for
@@ -631,7 +633,8 @@ export interface IPackageJsonInputs {
  *   `types` where `index.js` and `index.d.ts` exist; `exports`
  *   ({@link exportsByConvention} for named exports, {@link exhaustiveExports}
  *   for a dual package naming none, else none); `bin` ({@link binByConvention});
- *   `dependencies` from `declared`; `peerDependencies` from `provided` and
+ *   `dependencies` from `declared`; `optional` added to `optionalDependencies`;
+ *   `peerDependencies` from `provided` and
  *   `optionalProvided`, the latter also marked optional in
  *   `peerDependenciesMeta`.
  *
@@ -647,6 +650,7 @@ export function createPackageJson({
   declared,
   provided,
   optionalProvided,
+  optional = new Map(),
   jsTarget,
   metadata,
   exports = [],
@@ -705,6 +709,10 @@ export function createPackageJson({
   if (dependencies.size > 0) {
     packageJson.dependencies = Object.fromEntries(dependencies);
   }
+  if (optional.size > 0) {
+    const seeded = isJsonObject(packageJson.optionalDependencies) ? Object.entries(packageJson.optionalDependencies) : [];
+    packageJson.optionalDependencies = Object.fromEntries([...seeded, ...[...optional].sort(([a], [b]) => compareText(a, b))]);
+  }
   const peerDependencies = peerDependenciesOf(provided);
   const optionalPeers = peerDependenciesOf(optionalProvided ?? []);
   if (peerDependencies.size + optionalPeers.size > 0) {
@@ -758,21 +766,19 @@ const INSTALLED_DEPENDENCY_FIELDS = ["dependencies", "optionalDependencies", "pe
 
 /**
  * Rewrite a built manifest for publication, returning a new object: `name` and
- * `version` from `coordinate`, first; each `dependencies` or
- * `optionalDependencies` entry on a variant set or one of its variants,
- * found by the package each names in `variants`, replaced with an
- * `optionalDependencies` entry on each of the set's packages at its exact
- * version; and each other dependency entry (in any of
+ * `version` from `coordinate`, first; and each dependency entry (in any of
  * {@link DEPENDENCY_FIELDS}) on a package `members` holds rewritten to that
- * member's coordinate ({@link rewriteCoMemberField}). An entry is written in
- * npm's alias form where the member is published under another name, so the
- * code still imports the name it was built against.
+ * member's coordinate ({@link rewriteCoMemberField}), exactly where it is a
+ * peer dependency or names a package among `exact` (a variant of a set), else
+ * as a caret range. An entry is written in npm's alias form where the member
+ * is published under another name, so the code still imports the name it was
+ * built against.
  */
 export function rewriteManifest(
   manifest: Record<string, unknown>,
   coordinate: NpmPublishIdentity,
   members: ReadonlyMap<string, NpmPublishIdentity>,
-  variants: ReadonlyMap<string, readonly NpmPublishIdentity[]> = new Map()
+  exact: ReadonlySet<string> = new Set()
 ): Record<string, unknown> {
   /* Place the identity first; a versionless manifest has no `version` to replace. */
   const result: Record<string, unknown> = Object.assign(Object.create(null), {
@@ -784,43 +790,11 @@ export function rewriteManifest(
       result[key] = value;
     }
   }
-  const optional = new Map<string, string>();
-  for (const [dep, spec] of dependencyBlock(result.peerDependencies)) {
-    if (variants.has(dep) || variants.has(dependencyRequirement(dep, spec).name)) {
-      throw new FabrError(`cannot publish ${coordinate.name}: '${dep}' is a variant set, which a peer dependency cannot name`).withHelp(
-        "depend on the set with `deps`, which publishes an optional dependency on each of its variants"
-      );
-    }
-  }
-  for (const field of ["dependencies", "optionalDependencies"]) {
-    const deps = result[field];
-    if (isJsonObject(deps)) {
-      const kept: Record<string, unknown> = {};
-      for (const [dep, spec] of Object.entries(deps)) {
-        const set = variants.get(dep) ?? (typeof spec === "string" ? variants.get(dependencyRequirement(dep, spec).name) : undefined);
-        if (set === undefined) {
-          kept[dep] = spec;
-        } else {
-          set.forEach(({ name, version }) => optional.set(name, version));
-        }
-      }
-      if (Object.keys(kept).length > 0) {
-        result[field] = kept;
-      } else {
-        delete result[field];
-      }
-    }
-  }
   for (const field of DEPENDENCY_FIELDS) {
     const deps = result[field];
     if (isJsonObject(deps)) {
-      result[field] = rewriteCoMemberField(deps, members, field === "peerDependencies");
+      result[field] = rewriteCoMemberField(deps, members, field === "peerDependencies" ? () => true : name => exact.has(name));
     }
-  }
-  /* After the members' rewrite, which would range their exact versions. */
-  if (optional.size > 0) {
-    const existing = isJsonObject(result.optionalDependencies) ? result.optionalDependencies : {};
-    result.optionalDependencies = { ...existing, ...Object.fromEntries([...optional].sort(([a], [b]) => compareText(a, b))) };
   }
   return result;
 }
@@ -828,20 +802,21 @@ export function rewriteManifest(
 /**
  * Rewrite one dependency block's co-member entries, found by the package each
  * names (its key, or the package an alias names), to the member's coordinate:
- * its version exactly where `exact` (a `peerDependencies` block), else as a
+ * its version exactly where `exact` holds for the package's name, else as a
  * caret range, in npm's alias form where it is published under a name other
  * than the entry's. Every other entry is copied as it is.
  */
 function rewriteCoMemberField(
   deps: Record<string, unknown>,
   members: ReadonlyMap<string, NpmPublishIdentity>,
-  exact: boolean
+  exact: (name: string) => boolean
 ): Record<string, unknown> {
   const rewritten: Record<string, unknown> = { ...deps };
   for (const [dep, spec] of Object.entries(rewritten)) {
-    const member = typeof spec === "string" ? members.get(dependencyRequirement(dep, spec).name) : undefined;
+    const named = typeof spec === "string" ? dependencyRequirement(dep, spec).name : undefined;
+    const member = named === undefined ? undefined : members.get(named);
     if (member !== undefined) {
-      const range = exact ? member.version : `^${member.version}`;
+      const range = exact(named!) ? member.version : `^${member.version}`;
       rewritten[dep] = requirementSpec({ name: member.name, versionConstraint: range, renameTo: dep }).spec;
     }
   }

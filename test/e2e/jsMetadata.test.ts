@@ -74,6 +74,40 @@ describe("e2e: js_package metadata", () => {
     expect(JSON.parse(result.stdout).dependencies).to.deep.equal({ foo: "npm:mylib@1.2.3" });
   });
 
+  it("declares a variant set as an optional dependency on each of its variants", () => {
+    const project = {
+      ...base,
+      "lib/index.ts": "export const y = 2;\n",
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\nMODE = a;\njs_package native { srcs = lib:**/*; version = 1.2.3; }\n" +
+        "variants native-set { native-a = native<MODE=a>; native-b = native<MODE=b>; }\n" +
+        "js_package thing { srcs = src:**/*; deps = native-set; }\n",
+    };
+    const result = runFabr(project, ["-DJS_TARGET=es2020", "cat", "thing:package.json"]);
+    expect(result.status, result.stderr).to.equal(0);
+    const pkg = JSON.parse(result.stdout);
+    expect(pkg).to.not.have.property("dependencies");
+    expect(pkg.optionalDependencies).to.deep.equal({ "native-a": "1.2.3", "native-b": "1.2.3" });
+  });
+
+  it("refuses a variant set as a peer dependency", () => {
+    const project = {
+      ...base,
+      "lib/index.ts": "export const y = 2;\n",
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n\n" +
+        STUB_TSC_CONFIG +
+        "\nMODE = a;\njs_package native { srcs = lib:**/*; version = 1.2.3; }\n" +
+        "variants native-set { native-a = native<MODE=a>; native-b = native<MODE=b>; }\n" +
+        "js_package thing { srcs = src:**/*; provided_deps = native-set; }\n",
+    };
+    const result = runFabr(project, ["-DJS_TARGET=es2020", "build", "thing"]);
+    expect(result.status).to.not.equal(0);
+    expect(result.stderr).to.include("thing cannot provide the variant set 'native-set'");
+  });
+
   it("declares a package made from its files at the version its own manifest gives", () => {
     const project = {
       ...base,

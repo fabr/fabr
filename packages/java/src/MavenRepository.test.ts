@@ -26,6 +26,7 @@ import {
   FileSet,
   MemoryFile,
   Name,
+  RepositoryPublishRef,
   PackageFileSet,
   Property,
   PublishableFileSet,
@@ -230,6 +231,26 @@ describe("MavenRepository.resolve", () => {
   /** @return the node `computable` resolves to. */
   const nodeOf = (computable: Computable<ResolvedNode>): Promise<ResolvedNode> =>
     new Promise((resolve, reject) => computable.then(resolve, reject));
+
+  it("publishes a variant of a set in place of the set's name, as its artifact or its classifier", () => {
+    const repository = repositoryUnder("build");
+    const coordinate = (written: string): RepositoryPublishRef => repository.getPublishRef(Name.fromLiteral(written));
+    expect(repository.variantRef(coordinate("com.example:native:1.0.0"), "native", "native-linux-x86_64").toString()).to.equal(
+      "com.example/native-linux-x86_64:1.0.0"
+    );
+    expect(repository.variantRef(coordinate("com.example:mylib/native:1.0.0"), "native", "linux-x86_64").toString()).to.equal(
+      "com.example/mylib/linux-x86_64:1.0.0"
+    );
+    expect(repository.variantRef(coordinate("com.example:mylib/native@zip:1.0.0"), "native", "linux-x86_64").toString()).to.equal(
+      "com.example/mylib/linux-x86_64@zip:1.0.0"
+    );
+    expect(() => repository.variantRef(coordinate("com.example:mylib:1.0.0"), "native", "linux-x86_64")).to.throw(
+      /'com.example\/mylib:1.0.0' publishes the variant set native, so must name it/
+    );
+    expect(() => repository.variantRef(coordinate("com.example:mylib/native:1.0.0"), "native", "linux/x86")).to.throw(
+      /variant 'linux\/x86' of native is no classifier Maven can publish/
+    );
+  });
 
   it("resolves a version under build to the selection itself", async () => {
     const repository = repositoryUnder("build");

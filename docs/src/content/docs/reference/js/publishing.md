@@ -300,30 +300,33 @@ go_program mytool { srcs = example.com/mytool; }
 # The package for one platform: the binary, built for whatever TARGET it is built for.
 js_package mytool-bin { resources = mytool:* -> bin/*; }
 
-variants mytool-native {
+variants @acme/mytool-native {
   @acme/mytool-linux-x64    = mytool-bin<TARGET=x86_64-unknown-linux-gnu>;
   @acme/mytool-darwin-arm64 = mytool-bin<TARGET=aarch64-apple-macosx>;
   @acme/mytool-win32-x64    = mytool-bin<TARGET=x86_64-pc-windows-msvc>;
 }
 
-js_package @acme/mytool { srcs = src:**/*.ts; deps = mytool-native; }
+js_package @acme/mytool { srcs = src:**/*.ts; deps = @acme/mytool-native; }
 
 sync release {
   @npm:@acme/mytool:${VERSION}        = @acme/mytool<BUILD_TYPE=release>;
-  @npm:@acme/mytool-native:${VERSION} = mytool-native<BUILD_TYPE=release>;
+  @npm:@acme/mytool-native:${VERSION} = @acme/mytool-native<BUILD_TYPE=release>;
 }
 ```
 
-- **Each variant is published as a package of its own name**, at the entry's version: the entry
-  for `mytool-native` publishes `@acme/mytool-linux-x64`, `@acme/mytool-darwin-arm64` and
-  `@acme/mytool-win32-x64`, and no package named `@acme/mytool-native`. Each states the `os` and
-  `cpu` read off its binary (see [Native code](#native-code)).
-- **A dependency on the set becomes `optionalDependencies`** on every variant, at the exact version
-  published: `@acme/mytool` requires `"@acme/mytool-linux-x64": "1.4.0"` and the others. The
-  variants are uploaded before it.
+- **Each variant is published as a package of its own name**, in place of the set's name the
+  entry gives, at the entry's version: the entry for `@acme/mytool-native` publishes
+  `@acme/mytool-linux-x64`, `@acme/mytool-darwin-arm64` and `@acme/mytool-win32-x64`, and no
+  package named `@acme/mytool-native`. Each states the `os` and `cpu` read off its binary (see
+  [Native code](#native-code)). An entry naming another package is an error: `'…' publishes the
+  variant set @acme/mytool-native, so must name it`.
+- **A dependency on the set becomes `optionalDependencies`** on every variant. In the built
+  package all are at the version of the one variant built for it, and in the published package at
+  the exact version published: `@acme/mytool` requires `"@acme/mytool-linux-x64": "1.4.0"` and the
+  others. The variants are uploaded before it. A set is a dependency in `deps` alone: a peer
+  dependency (`provided_deps`, `optional_provided_deps`) cannot name one.
 - **Your package's code finds the binary** by resolving whichever of its optional dependencies is
-  installed, as esbuild's does. Inside the project, the dependency is on the set's name
-  (`mytool-native`), so look that name up too.
+  installed, as esbuild's does. Inside the project it is installed under the same name.
 - **In the project, a dependency on the set is the variant built for its own platform.** Building
   `@acme/mytool` on an Apple silicon Mac uses `@acme/mytool-darwin-arm64`, and only that variant
   is built. A variant matches where its `TARGET` is a platform the dependent's runs: the same
@@ -338,7 +341,7 @@ A guard on a variant's name chooses it instead, apart from how it is built, so t
 reference can set properties that select nothing:
 
 ```
-variants mytool-native {
+variants @acme/mytool-native {
   @acme/mytool-linux-x64<TARGET=x86_64-*-linux-[gm]*> = mytool-bin<TARGET=x86_64-unknown-linux-musl, BUILD_TYPE=release>;
   @acme/mytool-darwin-arm64<TARGET=aarch64-apple-*>    = mytool-bin<TARGET=aarch64-apple-macosx, BUILD_TYPE=release>;
 }
@@ -552,8 +555,6 @@ can publish to several registries.
 - **Dist-tags.** Every publish becomes `latest`. Publishing a prerelease or a patch to an old
   release line moves `latest` to it.
 - **A one-time password from a flag or environment variable.** Use a token that doesn't need one.
-- **Publishing a variant set to Maven.** A Maven release refuses a `variants` entry
-  (`'…' cannot publish a variant set`).
 
 ## Troubleshooting
 
@@ -573,5 +574,6 @@ can publish to several registries.
 | `requires a second factor (2FA), and this run has no terminal` | A token that needs a one-time password, used in CI | Use a token that publishes unattended. |
 | `x has no variant for TARGET=…` | The project is built for a platform the `variants` set has no variant for | Add a variant for that platform, or build for one the set has. |
 | `x has several variants for TARGET=…` | Two variants both match the platform | Give each variant a configuration no other matches. |
-| `'…' cannot publish a variant set` | A `variants` entry in a release to a registry that can't publish one | Publish the set to npm. |
+| `'…' publishes the variant set x, so must name it` | A set's `sync` entry whose coordinate names another package | Name the set: `@npm:x:1.0.0 = x;` (on Maven, as the artifact or the classifier). |
+| `'…' cannot publish a variant set` | A `variants` entry in a release to a repository that can't publish one | Publish the set to npm or a [Maven repository](/reference/java/publishing/#native-code-for-several-platforms). |
 | The published package has `.js.map` files containing sources | The `sync` entry doesn't require a release build | Write `<BUILD_TYPE=release>` on the entry's target. |

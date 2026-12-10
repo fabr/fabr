@@ -19,7 +19,14 @@
 
 import { expect } from "chai";
 import { Requirement } from "@fabr-build/core";
-import { hasGradleMetadata, javaVariant, parseGradleModule, toGradleModule, variantRequirements } from "./GradleModule";
+import {
+  gradleModuleText,
+  hasGradleMetadata,
+  javaVariant,
+  parseGradleModule,
+  toGradleModule,
+  variantRequirements,
+} from "./GradleModule";
 
 /* Guava's shape: a jre and an android flavour of each usage, and documentation. */
 const GUAVA = toGradleModule({
@@ -67,6 +74,62 @@ describe("Gradle Module Metadata", () => {
     expect(variant.name).to.equal("jreRuntimeElements");
     expect(variant.files).to.deep.equal([{ name: "guava-33.3.1-jre.jar", url: "guava-33.3.1-jre.jar" }]);
     expect(variantRequirements(variant)).to.deep.equal([{ name: "com.google.guava/failureaccess", versionConstraint: "1.0.2" }]);
+  });
+
+  it("selects a library's own variant over its platform variants, which a Java consumer asks for no platform of", () => {
+    const annotations = { groupId: "com.example", artifactId: "annotations", version: "7.0", optional: false };
+    const written = gradleModuleText({
+      groupId: "com.example",
+      artifactId: "lib",
+      version: "1.0",
+      file: { name: "lib-1.0.jar", bytes: Buffer.from("JAR") },
+      dependencies: [
+        annotations,
+        { groupId: "com.example", artifactId: "api", version: "2.0", optional: false },
+        { groupId: "com.example", artifactId: "driver", version: "[3.0]", scope: "runtime", optional: false },
+        { groupId: "com.example", artifactId: "extra", version: "5.0", optional: true },
+        { groupId: "com.example", artifactId: "servlet", version: "6.0", scope: "provided", optional: false },
+      ],
+      compileOnly: new Set([annotations]),
+      boms: [{ groupId: "com.example", artifactId: "bom", version: "4.0", scope: "import", type: "pom", optional: false }],
+      platforms: (["java-api", "java-runtime"] as const).map(usage => ({
+        name: "linux-x86-64",
+        usage,
+        os: "linux",
+        arch: "x86-64",
+        files: [{ name: "lib-1.0-linux.jar" }],
+        dependencies: [],
+      })),
+      documentation: [["sources", { name: "lib-1.0-sources.jar" }]],
+    });
+    expect(JSON.parse(written).variants[0].dependencies[2]).to.deep.equal({
+      group: "com.example",
+      module: "bom",
+      version: { requires: "4.0" },
+      attributes: { "org.gradle.category": "platform" },
+    });
+    const module = parseGradleModule(written, "lib-1.0.module");
+    const runtime = javaVariant(module, 21, "java-runtime", "lib");
+    expect(runtime.name).to.equal("runtimeElements");
+    expect(runtime.files).to.deep.equal([{ name: "lib-1.0.jar", url: "lib-1.0.jar" }]);
+    expect(variantRequirements(runtime).map(requirement => `${requirement.name} ${requirement.versionConstraint}`)).to.deep.equal([
+      "com.example/api 2.0",
+      "com.example/driver [3.0]",
+      "com.example/bom 4.0",
+    ]);
+    expect(JSON.parse(written).variants.map((variant: { name: string }) => variant.name)).to.deep.equal([
+      "apiElements",
+      "runtimeElements",
+      "linux-x86-64ApiElements",
+      "linux-x86-64RuntimeElements",
+      "sourcesElements",
+    ]);
+    expect(javaVariant(module, 21, "java-api", "lib").name).to.equal("apiElements");
+    expect(variantRequirements(javaVariant(module, 21, "java-api", "lib")).map(requirement => requirement.name)).to.deep.equal([
+      "com.example/annotations",
+      "com.example/api",
+      "com.example/bom",
+    ]);
   });
 
   it("selects the variant for the highest JVM version a program can run, and refuses where there is none", () => {

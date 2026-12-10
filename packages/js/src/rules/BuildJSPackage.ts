@@ -39,6 +39,7 @@ import {
   Computable,
   Constraints,
   defineRule,
+  FabrError,
   FileSet,
   FileSource,
   Flag,
@@ -56,6 +57,7 @@ import {
   descriptionFile,
   type MaterializedRequirements,
   type ResolvedRequirements,
+  variantsNamedBy,
 } from "@fabr-build/core";
 import {
   conventionalEmit,
@@ -259,6 +261,32 @@ export function packageCompileInputs(parts: {
   return { exported, sources, compileSources, compileDeps };
 }
 
+/**
+ * List the `optionalDependencies` entries for the variant sets among
+ * `dependencies`: each variant of a set, by name, all at the version of the
+ * one variant the edge is bound to, or `*` where it has none.
+ */
+function variantDependencies(dependencies: PackageEdges["dependencies"]): Map<string, string> {
+  return new Map(
+    dependencies.flatMap(edge =>
+      (variantsNamedBy(edge.reference) ?? []).map((name): [string, string] => [name, edge.package?.version ?? "*"])
+    )
+  );
+}
+
+/**
+ * Throw where one of `provided` is on a variant set: a peer dependency names
+ * one package, which no set's dependent installs under the set's name.
+ */
+function refuseProvidedVariantSets(context: TargetContext, provided: PackageEdges["provided"]): void {
+  const set = provided.find(edge => variantsNamedBy(edge.reference) !== undefined);
+  if (set !== undefined) {
+    throw new FabrError(`${context.name} cannot provide the variant set '${set.reference.toString()}'`).withHelp(
+      "depend on the set with `deps`, which declares an optional dependency on each of its variants"
+    );
+  }
+}
+
 /** Build the package from its materialized requirements, `edges` being the
  * edges to the packages it passes on. */
 function buildJsPackage(
@@ -311,7 +339,10 @@ function buildJsPackage(
            * version an `@npm:pkg:1.2.3` reference states, or a catalog's pin,
            * not the version the resolution selected. Provided deps go to
            * `peerDependencies`, the optional ones marked so. */
-          const declaredDeps = context.collectDeclaredRequirements(edges.dependencies);
+          const declaredDeps = context.collectDeclaredRequirements(
+            edges.dependencies.filter(edge => variantsNamedBy(edge.reference) === undefined)
+          );
+          refuseProvidedVariantSets(context, [...edges.provided, ...edges.optional_provided]);
           const declaredProvided = context.collectDeclaredRequirements(edges.provided);
           const declaredOptional = context.collectDeclaredRequirements(edges.optional_provided);
 
@@ -361,9 +392,7 @@ function buildJsPackage(
                 const delivered = FileSet.unionAll(...formats, stripPackageJson(passthrough), css, ...resourceSets);
                 /* Give every bin an interpreter line, so the installed npm command
                  * can be launched (see withBinShebangs). */
-                return Computable.forAll(
-                  [withBinShebangs(delivered), platformOf(delivered)] as const,
-                  (shebanged, platform) => {
+                return Computable.forAll([withBinShebangs(delivered), platformOf(delivered)] as const, (shebanged, platform) => {
                   const packageJson = createPackageJson({
                     files: shebanged,
                     seed,
@@ -372,6 +401,7 @@ function buildJsPackage(
                     declared,
                     provided: providedDeclared,
                     optionalProvided: optionalDeclared,
+                    optional: variantDependencies(edges.dependencies),
                     jsTarget,
                     metadata,
                     /* Named by their source names; the manifest maps each to the
@@ -382,8 +412,7 @@ function buildJsPackage(
                   });
                   const assembled = FileSet.unionAll(shebanged, new FileSet(new Map([["package.json", packageJson]])));
                   return packageOf(context, assembled, written, edges);
-                  }
-                );
+                });
               };
 
               /* A target with nothing to compile gets empty compile outputs, and

@@ -24,10 +24,17 @@ import { Name, NAME_COMPONENT_SEPARATOR } from "../core/Name";
 import type { Namespace } from "../core/Namespace";
 import { DefaultNamespace } from "../core/DefaultNamespace";
 import { SourceRef } from "../core/Namespace";
-import { childPath, NamespaceRef, refuseNamespaces } from "../core/NamespaceRef";
-import { ResolvedNode } from "../core/PackageFileSet";
+import { childPath, refuseNamespaces } from "../core/NamespaceRef";
+import { PackageFileSet, ResolvedNode } from "../core/PackageFileSet";
 import { PublishableFileSet } from "../core/PublishableFileSet";
-import { PackagePublishRef, PublishMember, PublishStatus, RepositoryPublishRef, RepositoryWriter } from "../core/RepositoryWriter";
+import {
+  PackagePublishRef,
+  PublishedVariantSet,
+  PublishStatus,
+  RepositoryPublishRef,
+  RepositoryWriter,
+} from "../core/RepositoryWriter";
+import { Reference } from "../core/Reference";
 import { refuseSecrets } from "../core/SecretFile";
 import { soleWholeTarget, TargetRef, TargetSource } from "../core/TargetRef";
 import { RequiredSources, TargetContext, Unmaterialized } from "../context/index";
@@ -39,7 +46,7 @@ import { DependencyFailedError, NameResolutionError } from "../model/Errors";
 import { ITaskReport } from "../support/Execute";
 import { compareText } from "../support/Functional";
 import { RepositoryImplementation } from "./Types";
-import { VariantSet } from "./VariantsRepository";
+import { VariantSet, variantSetOf } from "./VariantsRepository";
 
 /**
  * The `sync` repository type: a release, each member a `coordinate = content`
@@ -93,7 +100,7 @@ interface Member {
   readonly content: string;
   /** The operation an attachment's content is built under; undefined for a declared member, built under `build`. */
   readonly operation?: string;
-  /** The target the member's content names, where its content is a reference to one whole target and no more. */
+  /** The target the member's content names, where its content is a reference to one whole target and no more; a variant's, the variant as its set names it (`<set>:<variant>`). */
   readonly target?: string;
   /** The variant set and the variant of it the member publishes, where its declared content is a variant set. */
   readonly variant?: { readonly set: VariantSet; readonly name: string };
@@ -325,34 +332,22 @@ export class SyncRepository extends DefaultNamespace implements TargetSource {
       files.forEach(set => refuseSecrets(set, `published (sync member '${coordinate}')`));
       return files.length === 1 ? files[0] : FileSet.unionAll(...files);
     });
-    return content.then(files =>
-      member.assigned.source.package(
-        { destination: member.assigned, content: files, ...variantOf(member) },
+    return content.then(files => {
+      const variantSets = requiredVariantSets(member, files);
+      return member.assigned.source.package(
+        {
+          destination: member.assigned,
+          content: files,
+          ...(member.variant === undefined ? {} : { variant: member.variant.set.variants.get(member.variant.name)! }),
+          ...(variantSets.length === 0 ? {} : { variantSets }),
+        },
         release,
-        this.publishedTargets(),
-        this.publishedVariants()
-      )
-    );
+        this.publishedTargets()
+      );
+    });
   }
 
-  /** @return the coordinates the whole release publishes each variant set at, one per variant, by the set's name and by each variant's. */
-  private publishedVariants(): Map<string, RepositoryPublishRef[]> {
-    const bySet = new Map<VariantSet, RepositoryPublishRef[]>();
-    for (const { variant, assigned } of this.table.values()) {
-      if (variant !== undefined) {
-        bySet.set(variant.set, [...(bySet.get(variant.set) ?? []), assigned]);
-      }
-    }
-    const variants = new Map<string, RepositoryPublishRef[]>();
-    for (const [set, coordinates] of bySet) {
-      for (const name of [set.name, ...set.variants.keys()]) {
-        variants.set(name, coordinates);
-      }
-    }
-    return variants;
-  }
-
-  /** @return the targets the whole release publishes: for each declared member that names one ({@link Member.target}), that target's name with the member's coordinate. */
+  /** @return the targets the whole release publishes: for each declared member that names one, or variant ({@link Member.target}), that target's name with the member's coordinate. */
   private publishedTargets(): Map<string, RepositoryPublishRef[]> {
     const targets = new Map<string, RepositoryPublishRef[]>();
     for (const { operation, target, assigned } of this.table.values()) {
@@ -378,25 +373,42 @@ function members(context: TargetContext): Computable<Map<string, Member>> {
     });
 }
 
-/** @return the variant `member` publishes, as its destination is given it ({@link PublishMember.variant}), where it publishes one. */
-function variantOf(member: Member): { variant?: PublishMember["variant"] } {
-  const variant = member.variant === undefined ? undefined : member.variant.set.variants.get(member.variant.name);
-  return variant === undefined
-    ? {}
-    : { variant: { configuration: variant.configuration, ...(variant.guard === undefined ? {} : { guard: variant.guard }) } };
+/**
+ * Make the variant sets `member`, whose content is `content`, is given to
+ * select among ({@link PublishMember.variantSets}): each its package's
+ * dependencies name whole ({@link variantSetOf}), where its destination
+ * publishes variant sets.
+ */
+function requiredVariantSets(member: Member, content: FileSet): PublishedVariantSet[] {
+  if (member.assigned.source.variantRef === undefined || !(content instanceof PackageFileSet)) {
+    return [];
+  }
+  return content.dependencies.flatMap(dependency => {
+    const set = variantSetOf(dependency.reference);
+    return set === undefined
+      ? []
+      : [
+          {
+            name: set.name,
+            dependency,
+            variants: [...set.variants].map(([name, variant]) => ({ ...variant, name })),
+          },
+        ];
+  });
 }
 
 /** @return the variant set `sources` name whole, where they name one and nothing else. */
-function variantSetOf(sources: ReadonlyArray<SourceRef>): VariantSet | undefined {
+function soleVariantSet(sources: ReadonlyArray<SourceRef>): VariantSet | undefined {
   const [only, ...others] = sources;
-  return others.length === 0 && only instanceof NamespaceRef && only.namespace instanceof VariantSet ? only.namespace : undefined;
+  return others.length === 0 && only instanceof Reference ? variantSetOf(only) : undefined;
 }
 
 /**
  * Make the members `member`, whose content is the variant set `set`, publishes:
  * one per variant, at the coordinate its destination gives it
- * ({@link RepositoryWriter.variantRef}). Throws where the destination
- * publishes no variant set, or refuses a variant's name.
+ * ({@link RepositoryWriter.variantRef}), each naming the variant as its target.
+ * Throws where the destination publishes no variant set, or refuses the
+ * coordinate or a variant's name.
  */
 function variantMembers(member: Member, set: VariantSet): Array<[string, Member]> {
   const { assigned, decl } = member;
@@ -404,15 +416,18 @@ function variantMembers(member: Member, set: VariantSet): Array<[string, Member]
   if (writer.variantRef === undefined) {
     throw new NameResolutionError(decl.name, declPosn(decl), undefined, `'${assigned.toString()}' cannot publish a variant set`);
   }
-  return [...set.variants.keys()].sort(compareText).map((name): [string, Member] => {
+  return [...set.variants.keys()].map((name): [string, Member] => {
     let variantAssigned: RepositoryPublishRef;
     try {
-      variantAssigned = writer.variantRef!(assigned, name);
+      variantAssigned = writer.variantRef!(assigned, set.name, name);
     } catch (err) {
       const error = toError(err);
       throw new NameResolutionError(decl.name, declPosn(decl), undefined, error.message).withHelp(helpOf(error));
     }
-    return [variantAssigned.toString(), { assigned: variantAssigned, decl, content: `${member.content} ${name}`, variant: { set, name } }];
+    return [
+      variantAssigned.toString(),
+      { assigned: variantAssigned, decl, content: `${member.content} ${name}`, target: `${set.name}:${name}`, variant: { set, name } },
+    ];
   });
 }
 
@@ -430,12 +445,16 @@ function attachmentsOf(context: TargetContext, declared: Map<string, Member>): C
     (...contents: SourceRef[][]) => {
       const table = new Map<string, Member>();
       entries.forEach(([coordinate, member], index) => {
-        const set = variantSetOf(contents[index]);
+        const set = soleVariantSet(contents[index]);
         const made: Array<[string, Member]> =
-          set === undefined ? [[coordinate, { ...member, target: soleWholeTarget(contents[index])?.name }]] : variantMembers(member, set);
+          set === undefined
+            ? [[coordinate, { ...member, target: soleWholeTarget(contents[index])?.name }]]
+            : variantMembers(member, set);
         for (const [key, each] of made) {
-          const clash = table.get(key) ?? (set !== undefined ? declared.get(key) : undefined);
-          if (clash !== undefined && clash !== member) {
+          /* A coordinate made earlier, by this entry or another, or one another entry declares. */
+          const declaredThere = declared.get(key);
+          const clash = table.get(key) ?? (set !== undefined && declaredThere !== member ? declaredThere : undefined);
+          if (clash !== undefined) {
             throw new NameResolutionError(
               each.decl.name,
               declPosn(each.decl),
@@ -447,9 +466,11 @@ function attachmentsOf(context: TargetContext, declared: Map<string, Member>): C
         }
       });
       /* Each attachment a member's destination adds, with whether a rule builds the
-       * member's target under the attachment's operation. */
+       * member's target under the attachment's operation. An attachment's content is
+       * read from its member's declaration, which for a variant is its set's, so
+       * nothing is attached beside a variant. */
       const candidates = [...table.values()].flatMap(member =>
-        member.target === undefined
+        member.target === undefined || member.variant !== undefined
           ? []
           : (member.assigned.source.attachments?.(member.assigned) ?? []).map(({ destination, operation }) => ({
               member,

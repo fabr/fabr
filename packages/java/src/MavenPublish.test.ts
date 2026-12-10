@@ -25,6 +25,8 @@ import {
   MemoryFile,
   PackageFileSet,
   PublishableFileSet,
+  PublishedVariantSet,
+  PublishMember,
   PublishStatus,
   readZipMembers,
   RepositoryReader,
@@ -39,6 +41,7 @@ import { MAVEN_FORMAT } from "./MavenProtocol";
 import { defaultKeyPath, KEY_VARIABLE, loadSigner, PASSPHRASE_VARIABLE, signerFor } from "./MavenSigning";
 import {
   checkPomMetadata,
+  checkVariantMember,
   checksumFiles,
   MavenPublishRef,
   mergedMetadata,
@@ -503,5 +506,291 @@ describe("signed members", () => {
       )
     );
     expect(failure).to.match(/the signing key in the test key could not be read/);
+  });
+});
+
+describe("members requiring a variant set", () => {
+  /* A Maven repository to vend refs from, as a release's targets are found at one: these tests only package. */
+  const writer = {
+    format: MAVEN_FORMAT,
+    getRequirements: () => Computable.resolve([]),
+    fetch: () => Computable.reject(new Error("not fetched")),
+    package: () => Computable.reject<PublishableFileSet>(new Error("not packaged here")),
+    publish: () => Computable.resolve<PublishStatus>("published"),
+  } as unknown as RepositoryWriter;
+  const ref = (name: string, variant?: string): MavenPublishRef =>
+    new MavenPublishRef(writer, { name: `com.example/${name}`, version: "1.0.0", variant }, "@corp");
+  const files = (entries: Record<string, string>): FileSet =>
+    new FileSet(new Map(Object.entries(entries).map(([name, text]) => [name, MemoryFile.from(text)])));
+  const linux = { name: "linux-x86_64", configuration: [["TARGET", "x86_64-unknown-linux-gnu"]] as const };
+  const mac = { name: "osx-aarch_64", configuration: [["TARGET", "aarch64-apple-macosx"]] as const };
+  /* The package's dependency on the set, as `deps` writes it, or as another requirement name does. */
+  const on = (
+    set: string,
+    kind: { provided?: "expected" | "optional"; usage?: "build" | "run" } = {}
+  ): PublishedVariantSet["dependency"] => ({
+    reference: new ResolvableRef({ format: MAVEN_FORMAT } as unknown as RepositoryReader<unknown, unknown>, {
+      name: set,
+      versionConstraint: undefined,
+    }),
+    ...kind,
+  });
+  const text = async (carrier: PublishableFileSet, path: string): Promise<string> => (await carrier.get(path))!.readString();
+  /* The `.module` variant of `name`. */
+  interface ModuleVariant {
+    name: string;
+    attributes: Record<string, string>;
+    files: Array<{ name: string }>;
+    dependencies?: Array<Record<string, unknown>>;
+  }
+  const named = (module: { variants: ModuleVariant[] }, name: string): ModuleVariant =>
+    module.variants.find(variant => variant.name === name)!;
+  const failure = (packaged: Computable<PublishableFileSet>): Promise<string | undefined> =>
+    Promise.resolve(packaged).then(
+      () => undefined,
+      err => (err as Error).message
+    );
+  /* The release publishing each variant as a jar of mylib classified by its name. */
+  const classified = new Map([
+    ["mylib-native:linux-x86_64", [ref("mylib", "linux-x86_64")]],
+    ["mylib-native:osx-aarch_64", [ref("mylib", "osx-aarch_64")]],
+  ]);
+  const library = (variantSets: PublishedVariantSet[], targets = classified): Computable<PublishableFileSet> =>
+    packageMavenMember(
+      { destination: ref("mylib"), content: files({ "mylib.jar": "JAR" }), variantSets },
+      targets,
+      /* Every coordinate the release publishes, mylib's own among them. */
+      new Set(["com.example/mylib", ...[...targets.values()].flat().map(each => each.name)]),
+      [ref("mylib"), ref("mylib", "sources"), ...[...targets.values()].flat()]
+    );
+
+  it("select each variant classified beside the artifact by a POM profile and a .module variant per platform", async () => {
+    const carrier = await library([{ name: "mylib-native", dependency: on("mylib-native"), variants: [linux, mac] }]);
+    const at = (name: string): string => `com/example/mylib/1.0.0/${name}`;
+    expect([...carrier].map(([name]) => name).filter(name => !/\.(md5|sha1)$/.test(name))).to.have.members([
+      at("mylib-1.0.0.jar"),
+      at("mylib-1.0.0.pom"),
+      at("mylib-1.0.0.module"),
+    ]);
+    const pom = await text(carrier, at("mylib-1.0.0.pom"));
+    expect(pom).to.contain("<!-- do_not_remove: published-with-gradle-metadata -->");
+    expect(pom).to.contain(
+      "<id>mylib-native:linux-x86_64:linux-x86-64</id>\n      <activation>\n        <os>\n          <name>linux</name>\n          <arch>amd64</arch>"
+    );
+    expect(pom).to.contain("<name>mac os x</name>\n          <arch>aarch64</arch>");
+    expect(pom).to.contain(
+      "<artifactId>mylib</artifactId>\n          <version>1.0.0</version>\n          <classifier>osx-aarch_64</classifier>\n        </dependency>"
+    );
+    const module = JSON.parse(await text(carrier, at("mylib-1.0.0.module")));
+    expect(module.variants.map((variant: { name: string }) => variant.name)).to.deep.equal([
+      "apiElements",
+      "runtimeElements",
+      "linux-x86-64ApiElements",
+      "linux-x86-64RuntimeElements",
+      "macos-aarch64ApiElements",
+      "macos-aarch64RuntimeElements",
+      "sourcesElements",
+    ]);
+    expect(named(module, "macos-aarch64RuntimeElements").attributes).to.include({
+      "org.gradle.usage": "java-runtime",
+      "org.gradle.native.operatingSystem": "macos",
+      "org.gradle.native.architecture": "aarch64",
+    });
+    /* The set is a compile dependency: compiling against mylib on a platform takes its variant too. */
+    for (const usage of ["Api", "Runtime"]) {
+      expect(named(module, `macos-aarch64${usage}Elements`).files.map((file: { name: string }) => file.name)).to.deep.equal([
+        "mylib-1.0.0.jar",
+        "mylib-1.0.0-osx-aarch_64.jar",
+      ]);
+    }
+    expect(named(module, "macos-aarch64ApiElements").attributes).to.include({
+      "org.gradle.usage": "java-api",
+      "org.gradle.native.operatingSystem": "macos",
+    });
+    expect(module.variants[1].attributes).to.not.have.property("org.gradle.native.operatingSystem");
+    /* Uploaded after the classified jars beside it. */
+    expect([...carrier.dependsOn].sort()).to.deep.equal([
+      "com.example/mylib:linux-x86_64",
+      "com.example/mylib:osx-aarch_64",
+      "com.example/mylib:sources",
+    ]);
+  });
+
+  it("hold every set's variant for a platform in that platform's one .module variant", async () => {
+    const targets = new Map([
+      ["one:one-linux", [ref("mylib", "one-linux")]],
+      ["two:two-linux", [ref("mylib", "two-linux")]],
+    ]);
+    const carrier = await library(
+      [
+        { name: "one", dependency: on("one"), variants: [{ ...linux, name: "one-linux" }] },
+        { name: "two", dependency: on("two"), variants: [{ ...linux, name: "two-linux" }] },
+      ],
+      targets
+    );
+    const module = JSON.parse(await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.module"));
+    expect(module.variants.map((variant: { name: string }) => variant.name)).to.deep.equal([
+      "apiElements",
+      "runtimeElements",
+      "linux-x86-64ApiElements",
+      "linux-x86-64RuntimeElements",
+      "sourcesElements",
+    ]);
+    expect(named(module, "linux-x86-64RuntimeElements").files.map((file: { name: string }) => file.name)).to.deep.equal([
+      "mylib-1.0.0.jar",
+      "mylib-1.0.0-one-linux.jar",
+      "mylib-1.0.0-two-linux.jar",
+    ]);
+  });
+
+  it("require a variant published at a coordinate of its own, as the package requires its set", async () => {
+    const targets = new Map([["mylib-native:mylib-linux-x86_64", [ref("mylib-linux-x86_64")]]]);
+    const carrier = await packageMavenMember(
+      {
+        destination: ref("mylib"),
+        content: files({ "mylib.jar": "JAR" }),
+        variantSets: [
+          {
+            name: "mylib-native",
+            dependency: on("mylib-native", { usage: "run" }),
+            variants: [{ ...linux, name: "mylib-linux-x86_64" }],
+          },
+        ],
+      },
+      targets,
+      new Set(["com.example/mylib-linux-x86_64"]),
+      [ref("mylib"), ref("mylib-linux-x86_64")]
+    );
+    const pom = await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.pom");
+    expect(pom).to.contain(
+      "<artifactId>mylib-linux-x86_64</artifactId>\n          <version>1.0.0</version>\n          <scope>runtime</scope>"
+    );
+    const module = JSON.parse(await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.module"));
+    expect(named(module, "linux-x86-64RuntimeElements").dependencies).to.deep.equal([
+      { group: "com.example", module: "mylib-linux-x86_64", version: { requires: "1.0.0" } },
+    ]);
+    /* A runtime dependency: compiling against mylib takes no variant. */
+    expect(named(module, "linux-x86-64ApiElements")).to.not.have.property("dependencies");
+    expect(carrier.dependsOn).to.deep.equal(["com.example/mylib-linux-x86_64"]);
+  });
+
+  it("keep a provided dependency on a set provided, selecting nothing a runtime consumer inherits", async () => {
+    const carrier = await library([
+      { name: "mylib-native", dependency: on("mylib-native", { provided: "expected" }), variants: [linux, mac] },
+    ]);
+    const pom = await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.pom");
+    expect(pom).to.contain("<classifier>linux-x86_64</classifier>\n          <scope>provided</scope>");
+    const module = JSON.parse(await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.module"));
+    expect(module.variants.map((variant: { name: string }) => variant.name)).to.deep.equal([
+      "apiElements",
+      "runtimeElements",
+      "sourcesElements",
+    ]);
+  });
+
+  it("hold a classified variant of another version as a dependency, and leave a compile-only set out of the runtime variants", async () => {
+    const other = new MavenPublishRef(writer, { name: "com.example/mylib", version: "2.0.0", variant: "linux-x86_64" }, "@corp");
+    const elsewhere = await library(
+      [{ name: "mylib-native", dependency: on("mylib-native"), variants: [linux] }],
+      new Map([["mylib-native:linux-x86_64", [other]]])
+    );
+    const module = JSON.parse(await text(elsewhere, "com/example/mylib/1.0.0/mylib-1.0.0.module"));
+    expect(named(module, "linux-x86-64RuntimeElements").files.map((file: { name: string }) => file.name)).to.deep.equal([
+      "mylib-1.0.0.jar",
+    ]);
+    expect(named(module, "linux-x86-64RuntimeElements").dependencies![0]).to.include({ module: "mylib" });
+    const compileOnly = await library([
+      { name: "mylib-native", dependency: on("mylib-native", { usage: "build" }), variants: [linux, mac] },
+    ]);
+    const compiled = JSON.parse(await text(compileOnly, "com/example/mylib/1.0.0/mylib-1.0.0.module"));
+    expect(named(compiled, "linux-x86-64ApiElements").files.map((file: { name: string }) => file.name)).to.deep.equal([
+      "mylib-1.0.0.jar",
+      "mylib-1.0.0-linux-x86_64.jar",
+    ]);
+    expect(named(compiled, "linux-x86-64RuntimeElements").files.map((file: { name: string }) => file.name)).to.deep.equal([
+      "mylib-1.0.0.jar",
+    ]);
+  });
+
+  it("find a target the release publishes at one coordinate on two repositories", async () => {
+    const second = new MavenPublishRef(writer, { name: "com.example/mylib-linux-x86_64", version: "1.0.0" }, "@other");
+    const carrier = await library(
+      [{ name: "mylib-native", dependency: on("mylib-native"), variants: [{ ...linux, name: "mylib-linux-x86_64" }] }],
+      new Map([["mylib-native:mylib-linux-x86_64", [ref("mylib-linux-x86_64"), second]]])
+    );
+    expect(await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.pom")).to.contain("<artifactId>mylib-linux-x86_64</artifactId>");
+  });
+
+  it("refuse a variant at a coordinate of its own whose content holds no jar, as any artifact", async () => {
+    const message = await failure(
+      packageMavenMember(
+        { destination: ref("linux-x86_64"), content: files({ "bin/tool": "ELF" }), variant: linux },
+        new Map(),
+        new Set(),
+        [ref("linux-x86_64")]
+      )
+    );
+    expect(message).to.match(/its content must hold one jar, war or ear at its root, and holds none/);
+  });
+
+  it("select a variant classified as a file of another extension by that extension", async () => {
+    const targets = new Map([["mylib-native:linux-x86_64", [ref("mylib", "linux-x86_64@zip")]]]);
+    const carrier = await library([{ name: "mylib-native", dependency: on("mylib-native"), variants: [linux] }], targets);
+    const pom = await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.pom");
+    expect(pom).to.contain("<type>zip</type>\n          <classifier>linux-x86_64</classifier>");
+    const module = JSON.parse(await text(carrier, "com/example/mylib/1.0.0/mylib-1.0.0.module"));
+    expect(named(module, "linux-x86-64RuntimeElements").files.map((file: { name: string }) => file.name)).to.deep.equal([
+      "mylib-1.0.0.jar",
+      "mylib-1.0.0-linux-x86_64.zip",
+    ]);
+  });
+
+  it("refuse a variant member whose platforms cannot be stated, whatever depends on its set", () => {
+    const refusal = (variant: PublishMember["variant"]): string | undefined => {
+      try {
+        checkVariantMember({ destination: ref("mylib", "android"), content: files({}), variant });
+        return undefined;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    };
+    expect(refusal(linux)).to.equal(undefined);
+    expect(refusal(undefined)).to.equal(undefined);
+    expect(refusal({ configuration: [["TARGET", "aarch64-linux-android"]] })).to.equal(
+      "cannot publish @corp:com.example/mylib/android:1.0.0: aarch64-linux-android is no platform a JVM runs on"
+    );
+    expect(refusal({ configuration: [["BUILD_TYPE", "debug"]] })).to.match(
+      /^cannot publish .*: Maven cannot publish a variant selected by BUILD_TYPE$/
+    );
+  });
+
+  it("refuse variants Maven and Gradle cannot tell apart, or select, or that the release publishes nowhere", async () => {
+    expect(
+      await failure(
+        library([
+          {
+            name: "mylib-native",
+            dependency: on("mylib-native"),
+            variants: [linux, { name: "osx-aarch_64", configuration: [["TARGET", "x86_64-unknown-linux-musl"]] }],
+          },
+        ])
+      )
+    ).to.match(
+      /variants 'linux-x86_64' and 'osx-aarch_64' of mylib-native both run on linux x86-64, which Maven and Gradle cannot tell apart/
+    );
+    expect(
+      await failure(
+        library([
+          {
+            name: "mylib-native",
+            dependency: on("mylib-native"),
+            variants: [{ name: "linux-x86_64", configuration: [["MODE", "fast"]] }],
+          },
+        ])
+      )
+    ).to.match(/variant 'linux-x86_64' of mylib-native: Maven cannot publish a variant selected by MODE/);
+    expect(await failure(library([{ name: "other", dependency: on("other"), variants: [{ ...linux, name: "x" }] }]))).to.match(
+      /no version to record for 'other:x', which is built in this project/
+    );
   });
 });

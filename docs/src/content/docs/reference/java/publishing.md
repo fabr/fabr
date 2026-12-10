@@ -39,6 +39,7 @@ fabr sync release     # publish it
 | An artifact with a classifier | An entry with the classifier after the artifact: `@corp:<group>:<artifact>/<classifier>:<version>`. |
 | Credentials in `settings.xml` | The same file; see [Credentials](/reference/java/dependencies/#credentials). |
 | `maven-gpg-plugin` / Gradle's `signing` plugin | The repository's `sign`; see [Signing](#signing). |
+| Native jars classified by platform (`natives-linux`, `${os.detected.classifier}`) | A `variants` set; see [Native code for several platforms](#native-code-for-several-platforms). |
 | A `-SNAPSHOT` version | Not published: every published version is a release, which never changes once uploaded. |
 
 ## What is uploaded
@@ -48,8 +49,10 @@ For each entry, at its path in the repository's layout (`com/example/greeter/1.0
 - The artifact: the target's jar, or a war or ear, named `<artifact>-<version>.jar`.
 - A POM, `<artifact>-<version>.pom`, generated as below.
 - Any [classified jars](#sources-and-javadoc-jars), such as `<artifact>-<version>-sources.jar`.
+- Where it [selects among platform variants](#native-code-for-several-platforms), a Gradle
+  Module Metadata file, `<artifact>-<version>.module`.
 - An `.md5` and a `.sha1` checksum beside each.
-- Where the repository [signs](#signing), an `.asc` signature beside the artifact, the POM and each classified jar.
+- Where the repository [signs](#signing), an `.asc` signature beside the artifact, the POM, the `.module` and each classified jar.
 
 The package's `maven-metadata.xml` is brought up to date with the new version, and the POM is
 uploaded last of all, after its checksums, so a version is visible only once everything else is
@@ -126,9 +129,130 @@ classifier `auto_attach` lists takes its place. The artifact the jar belongs bes
 published by the same `sync`: `cannot publish @corp:com.example/greeter/sources:1.0.0: the release
 publishes no com.example:greeter:1.0.0 for it to be beside`.
 
+## Native code for several platforms
+
+A library with native code, such as a JNI library or a bundled program, is usually published as a
+jar of Java classes with one jar per platform beside it, classified by the platform:
+`mylib-1.0.0-linux-x86_64.jar`, as JavaFX, netty-tcnative and LWJGL publish. In fabr you declare
+the platforms once, as a [`variants` set](/reference/js/publishing/#a-program-for-several-platforms),
+the library depends on the set, and the release publishes both:
+
+```
+go_program mytool { srcs = example.com/mytool; }
+
+# The jar for one platform: the program, built for whatever TARGET it is built for.
+jar_package mytool-bin { resources = mytool:* -> bin/*; }
+
+variants mytool-native {
+  linux-x86_64 = mytool-bin<TARGET=x86_64-unknown-linux-gnu>;
+  osx-aarch_64 = mytool-bin<TARGET=aarch64-apple-macosx>;
+  windows-x86_64 = mytool-bin<TARGET=x86_64-pc-windows-msvc>;
+}
+
+jar_package mylib { srcs = src/main/java:**/*.java; deps = mytool-native; }
+
+sync release {
+  @corp:com.example:mylib:1.0.0 = mylib;
+  @corp:com.example:mylib/mytool-native:1.0.0 = mytool-native;
+}
+```
+
+- **The set's entry names the set where each variant's name goes.** Here it is the classifier, so
+  each variant is a jar of `mylib` classified by its name: `mylib-1.0.0-linux-x86_64.jar`,
+  `mylib-1.0.0-osx-aarch_64.jar` and `mylib-1.0.0-windows-x86_64.jar`. As for any
+  [classified file](#sources-and-javadoc-jars), a variant whose build is no jar is packed into
+  one, and `mylib/mytool-native@zip` publishes each as a zip instead. An entry naming something
+  else is an error: `'…' publishes the variant set mytool-native, so must name it`.
+- **The library selects among them**, in its POM and `.module` (below), requiring each variant as
+  it requires the set: from `deps`, a compile dependency; from `runtime_deps`, a runtime one;
+  from `provided_deps`, a provided one.
+- **Inside the project**, `mylib` builds against the variant for its own platform, as any
+  dependent of a `variants` set does.
+
+### How a consumer gets the right jar
+
+- **Maven picks the jar for the machine it runs on, with nothing for the consumer to write.**
+  `mylib`'s POM has a profile per variant, activated by that variant's operating system and
+  architecture (`<activation><os>`, as JavaFX's POMs do), adding the variant's jar. A plain
+  `<dependency>` on `com.example:mylib:1.0.0` gets `mylib-1.0.0.jar` and, on an Apple silicon
+  Mac, `mylib-1.0.0-osx-aarch_64.jar`.
+- **Gradle picks a platform's jar only where the consumer asks for a platform.** `mylib`'s
+  `.module` has variants per platform, for compiling and for running, carrying Gradle's
+  `org.gradle.native.operatingSystem` and `org.gradle.native.architecture` attributes, beside its
+  ordinary ones. Gradle ignores the POM's profiles, and a Java project asks for no platform, so it
+  gets the ordinary variant, `mylib-1.0.0.jar` alone. To get the native jar, set the attributes on
+  the configuration, `runtimeClasspath` and, where `mylib` requires the set to compile against
+  (`deps`), `compileClasspath` too:
+
+  ```kotlin
+  configurations.runtimeClasspath {
+      attributes {
+          attribute(OperatingSystemFamily.OPERATING_SYSTEM_ATTRIBUTE, objects.named<OperatingSystemFamily>("macos"))
+          attribute(MachineArchitecture.ARCHITECTURE_ATTRIBUTE, objects.named<MachineArchitecture>("aarch64"))
+      }
+  }
+  ```
+
+  or name the classifier: `runtimeOnly("com.example:mylib:1.0.0:osx-aarch_64")`. This is the
+  same as for LWJGL's and JavaFX's native jars.
+- **fabr** reads the `.module` as Gradle does: a project requiring `mylib` gets its ordinary
+  variant.
+
+A variant is published for the platform its `TARGET` names. A variant with a
+[guard](/reference/js/publishing/#a-program-for-several-platforms) is published for the platform its
+reference builds it for, which its guard must admit, or where its reference sets no `TARGET`, for
+every platform its guard admits; a guard on anything but `TARGET` is refused:
+
+| `TARGET` | Profile activation | Gradle attributes |
+|---|---|---|
+| `x86_64-unknown-linux-gnu` | `<name>linux</name>`, `<arch>amd64</arch>` | `linux`, `x86-64` |
+| `aarch64-unknown-linux-gnu` | `<name>linux</name>`, `<arch>aarch64</arch>` | `linux`, `aarch64` |
+| `x86_64-apple-macosx` | `<name>mac os x</name>`, `<arch>x86_64</arch>` | `macos`, `x86-64` |
+| `aarch64-apple-macosx` | `<name>mac os x</name>`, `<arch>aarch64</arch>` | `macos`, `aarch64` |
+| `x86_64-pc-windows-msvc` | `<family>windows</family>`, `<arch>amd64</arch>` | `windows`, `x86-64` |
+
+**Name variants with os-maven-plugin's classifiers** (`linux-x86_64`, `linux-aarch_64`,
+`osx-x86_64`, `osx-aarch_64`, `windows-x86_64`): a Maven build using
+[os-maven-plugin](https://github.com/trustin/os-maven-plugin) can then name the jar as
+`${os.detected.classifier}`.
+
+### Each variant at a coordinate of its own
+
+An entry naming the set as its artifact publishes each variant at a coordinate of its own, named
+as the variant is, in the entry's group and at its version, as on npm:
+
+```
+sync release {
+  @corp:com.example:mylib:1.0.0 = mylib;
+  @corp:com.example:mytool-native:1.0.0 = mytool-native;
+}
+```
+
+Here the set's variants are best named as artifacts (`mylib-linux-x86_64`), since that is what
+they become: `com.example:mylib-linux-x86_64:1.0.0` and so on. Each is an artifact like any
+entry's, so each variant's build must be a jar (here `mytool-bin`, a `jar_package`). `mylib`'s POM profiles and its
+`.module` require the platform's coordinate in place of a classified jar, and consumers get it as
+above. Nothing is published at `com.example:mytool-native` itself. A library depending on the set
+needs the set in the same `sync`, as for any package of the project it depends on, else
+publishing fails with `no version to record for 'mytool-native:mylib-linux-x86_64', which is
+built in this project`.
+
+### What cannot be told apart
+
+Maven and Gradle select a jar by operating system and architecture alone. Publishing fails where
+they cannot tell two variants apart or cannot select one:
+
+- **Two variants for one platform**, such as a glibc and a musl build for `x86_64` Linux:
+  `variants 'linux-gnu' and 'linux-musl' of mytool-native both run on linux x86-64, which Maven
+  and Gradle cannot tell apart`. Publish one of them; a static build runs on either.
+- **A variant selected by anything but `TARGET`**, such as `<BUILD_TYPE=debug>` on an unguarded
+  variant: `Maven cannot publish a variant selected by BUILD_TYPE`. Guard the variant on `TARGET`.
+- **A platform no JVM runs on**, such as Android: `the guard <TARGET=…> admits no platform Maven
+  can name`.
+
 ## Signing
 
-`sign = on` publishes an `.asc` signature beside each artifact, POM and classified jar, as
+`sign = on` publishes an `.asc` signature beside each artifact, POM, `.module` and classified jar, as
 [`maven-gpg-plugin`](https://maven.apache.org/plugins/maven-gpg-plugin/) does. The key is read from
 `MAVEN_GPG_KEY`, else `~/maven-signing-key.key`, and its passphrase from `MAVEN_GPG_PASSPHRASE`.
 
@@ -215,3 +339,8 @@ Elements fabr writes itself (`modelVersion`, `groupId`, `artifactId`, `version`,
 ## Not supported
 
 - `-SNAPSHOT` versions, on Central's snapshot repository or any other.
+- **Sources and javadoc jars for a variant's own coordinate**, so publishing each variant at a
+  coordinate of its own does not meet Maven Central's requirements: publish to Central with the
+  variants classified beside the library (`@mvn:<group>:<library>/<set>:<version>`).
+- **Publishing a variant set from several machines to Maven Central.** Central takes a
+  coordinate's files in one deployment, so one `sync` must build every classified jar.

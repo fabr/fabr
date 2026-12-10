@@ -1206,19 +1206,31 @@ describe("NPMRepository publish", () => {
   it("writes a dependency on a variant set as an optional dependency on each of its variants' packages", async () => {
     const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
     const cli = coord(repo, "@acme/tool:1.0.0");
-    const linux = repo.variantRef(coord(repo, "@acme/tool-native:1.0.0"), "@acme/tool-linux-x64");
-    const mac = repo.variantRef(coord(repo, "@acme/tool-native:1.0.0"), "@acme/tool-darwin-arm64");
+    const linux = repo.variantRef(coord(repo, "@acme/tool-native:1.0.0"), "@acme/tool-native", "@acme/tool-linux-x64");
+    const mac = repo.variantRef(coord(repo, "@acme/tool-native:1.0.0"), "@acme/tool-native", "@acme/tool-darwin-arm64");
     expect(linux.toString()).to.equal("@acme/tool-linux-x64:1.0.0");
-    const variants = new Map([
-      ["tool-native", [linux, mac]],
-      ["@acme/tool-linux-x64", [linux, mac]],
-      ["@acme/tool-darwin-arm64", [linux, mac]],
-    ]);
+    expect(() => repo.variantRef(cli, "@acme/tool-native", "@acme/tool-linux-x64")).to.throw(
+      /'@acme\/tool:1.0.0' publishes the variant set @acme\/tool-native, so must name it/
+    );
+    /* Built in the project, the dependency is an optional one on each variant, at no version. */
     const src = publishFileSet({
-      /* Built in the project, the dependency is on the one variant for the build's platform, under the set's name. */
-      "package.json": JSON.stringify({ name: "@acme/tool", dependencies: { "tool-native": "npm:@acme/tool-linux-x64@*", left: "^1" } }),
+      "package.json": JSON.stringify({
+        name: "@acme/tool",
+        dependencies: { left: "^1" },
+        optionalDependencies: { "@acme/tool-darwin-arm64": "*", "@acme/tool-linux-x64": "*" },
+      }),
     });
-    const carrier = await repo.package({ destination: cli, content: src }, [cli, linux, mac], new Map(), variants);
+    const variantSets = [
+      {
+        name: "@acme/tool-native",
+        dependency: { reference: new ResolvableRef(repo, { name: "@acme/tool-native", versionConstraint: "*" }) },
+        variants: [
+          { name: "@acme/tool-darwin-arm64", configuration: [] },
+          { name: "@acme/tool-linux-x64", configuration: [] },
+        ],
+      },
+    ];
+    const carrier = await repo.package({ destination: cli, content: src, variantSets }, [cli, linux, mac]);
     const manifest = JSON.parse(await (await carrier.get("package.json"))!.readString());
     expect(manifest.dependencies).to.deep.equal({ left: "^1" });
     expect(manifest.optionalDependencies).to.deep.equal({ "@acme/tool-darwin-arm64": "1.0.0", "@acme/tool-linux-x64": "1.0.0" });
@@ -1226,16 +1238,37 @@ describe("NPMRepository publish", () => {
     expect([...carrier.dependsOn].sort()).to.deep.equal(["@acme/tool-darwin-arm64", "@acme/tool-linux-x64"]);
   });
 
+  it("pins a variant at the version another npm registry publishes it at", async () => {
+    const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
+    const other = new NPMRepository(SecureString.of("https://other.example.com"), npmrcContext());
+    const cli = coord(repo, "tool:1.0.0");
+    const linux = other.variantRef(coord(other, "tool-native:2.0.0"), "tool-native", "tool-linux-x64");
+    const src = publishFileSet({ "package.json": JSON.stringify({ name: "tool", optionalDependencies: { "tool-linux-x64": "*" } }) });
+    const variantSets = [
+      {
+        name: "tool-native",
+        dependency: { reference: new ResolvableRef(repo, { name: "tool-native", versionConstraint: "*" }) },
+        variants: [{ name: "tool-linux-x64", configuration: [] }],
+      },
+    ];
+    const carrier = await repo.package({ destination: cli, content: src, variantSets }, [cli, linux]);
+    const manifest = JSON.parse(await (await carrier.get("package.json"))!.readString());
+    expect(manifest.optionalDependencies).to.deep.equal({ "tool-linux-x64": "2.0.0" });
+  });
+
   it("publishes a guarded variant with its guard's gates, which must admit what was built", async () => {
     const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
-    const linux = repo.variantRef(coord(repo, "tool-native:1.0.0"), "tool-linux-x64");
+    const linux = repo.variantRef(coord(repo, "tool-native:1.0.0"), "tool-native", "tool-linux-x64");
     const built = (gates: Record<string, string[]>): FileSet =>
       publishFileSet({ "package.json": JSON.stringify({ name: "tool-bin", ...gates }), "bin/tool": "x" });
     const published = async (content: FileSet, variant: PublishMember["variant"]): Promise<Record<string, unknown>> => {
       const carrier = await repo.package({ destination: linux, content, variant }, [linux]);
       return JSON.parse(await (await carrier.get("package.json"))!.readString()) as Record<string, unknown>;
     };
-    const guard = { guard: [["TARGET", "x86_64-*-linux*"]] as const, configuration: [["TARGET", "x86_64-unknown-linux-gnu"]] as const };
+    const guard = {
+      guard: [["TARGET", "x86_64-*-linux*"]] as const,
+      configuration: [["TARGET", "x86_64-unknown-linux-gnu"]] as const,
+    };
     /* The guard admits Android too (`x86_64-unknown-linux-android`); the build runs on Linux alone. */
     const statically = await published(built({ os: ["linux"], cpu: ["x64"] }), guard);
     expect(statically).to.deep.include({ os: ["linux"], cpu: ["x64"] });
@@ -1250,20 +1283,14 @@ describe("NPMRepository publish", () => {
     expect(String(wrong)).to.include("its guard admits no cpu it was built for (arm64)");
     /* Unguarded, it is selected by its configuration, which may set nothing npm cannot express. */
     const staged = await rejection(() =>
-      published(built({ os: ["linux"], cpu: ["x64"] }), { configuration: [["TARGET", "x86_64-unknown-linux-gnu"], ["STAGE", "1"]] })
+      published(built({ os: ["linux"], cpu: ["x64"] }), {
+        configuration: [
+          ["TARGET", "x86_64-unknown-linux-gnu"],
+          ["STAGE", "1"],
+        ],
+      })
     );
     expect(String(staged)).to.include("npm cannot publish a variant selected by STAGE");
-  });
-
-  it("refuses a peer dependency on a variant set", async () => {
-    const repo = new NPMRepository(SecureString.of(REG), npmrcContext());
-    const cli = coord(repo, "tool:1.0.0");
-    const linux = repo.variantRef(coord(repo, "tool-native:1.0.0"), "tool-linux-x64");
-    const src = publishFileSet({ "package.json": JSON.stringify({ name: "tool", peerDependencies: { "tool-native": "*" } }) });
-    const err = await rejection(() =>
-      toPromise(repo.package({ destination: cli, content: src }, [cli, linux], new Map(), new Map([["tool-native", [linux]]])))
-    );
-    expect(String(err)).to.include("'tool-native' is a variant set, which a peer dependency cannot name");
   });
 
   it("packages with version+dep rewrite and PUTs the libnpmpublish envelope", async () => {

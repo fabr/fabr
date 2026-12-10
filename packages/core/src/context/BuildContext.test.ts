@@ -28,6 +28,7 @@ import { SecretFile } from "../core/SecretFile";
 import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import {
   PublishMember,
+  PublishedVariantSet,
   PublishStatus,
   PackagePublishRef,
   RepositoryPublishRef,
@@ -986,8 +987,9 @@ const packagedMembers: string[] = [];
 const packagedContent: FileSet[] = [];
 /* The targets each packaging was told the release publishes, by name. */
 const packagedTargets: Array<ReadonlyMap<string, readonly RepositoryPublishRef[]>> = [];
+
 /* The variant sets each packaging was given. */
-const packagedVariants: Array<ReadonlyMap<string, readonly RepositoryPublishRef[]> | undefined> = [];
+const packagedSets: Array<{ member: string; sets: readonly PublishedVariantSet[] | undefined }> = [];
 
 /* Publish-capable repository double: vends publish refs — a package's
  * `name:version`, or a directory's path ending in `/` — and packages each
@@ -1006,11 +1008,10 @@ class TestPubRepo extends TestRepo implements RepositoryWriter {
   public package(
     member: PublishMember,
     _release: readonly RepositoryPublishRef[],
-    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>,
-    variants?: ReadonlyMap<string, readonly RepositoryPublishRef[]>
+    targets: ReadonlyMap<string, readonly RepositoryPublishRef[]>
   ): Computable<PublishableFileSet> {
     packagedTargets.push(targets);
-    packagedVariants.push(variants);
+    packagedSets.push({ member: member.destination.toString(), sets: member.variantSets });
     packagedMembers.push(member.destination.toString());
     packagedContent.push(member.content);
     return Computable.resolve(
@@ -1025,9 +1026,16 @@ class TestPubRepo extends TestRepo implements RepositoryWriter {
     return Computable.resolve<PublishStatus>("published");
   }
 
-  /* A variant is published as a package of its own name, at the set's version. */
-  public variantRef(destination: RepositoryPublishRef, variant: string): RepositoryPublishRef {
-    return new PackagePublishRef(this, { name: variant, version: (destination as PackagePublishRef).version }, destination.repositoryName);
+  /* A variant is published as a package of its own name in place of the set's, at the entry's version. */
+  public variantRef(destination: RepositoryPublishRef, set: string, variant: string): RepositoryPublishRef {
+    if (destination.name !== set) {
+      throw new FabrError(`'${destination.toString()}' must name the set it publishes, ${set}`);
+    }
+    return new PackagePublishRef(
+      this,
+      { name: variant, version: (destination as PackagePublishRef).version },
+      destination.repositoryName
+    );
   }
 
   /* A member whose name starts `attached` has a `-doc` member beside it, built under `doc`. */
@@ -2469,7 +2477,9 @@ describe("BuildContext", () => {
     it("publishes a guarded variant from a configuration its guard does not admit", async () => {
       const errors: string[] = [];
       const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
-      const input = VARIANTS + "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\nsync release { pub:shipped:1.0.0 = shipped; }\n";
+      const input =
+        VARIANTS +
+        "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\nsync release { pub:shipped:1.0.0 = shipped; }\n";
       const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
       expect(errors).to.deep.equal([]);
       /* Here TARGET is Linux's, which the Mac variant's guard does not admit. */
@@ -2499,24 +2509,84 @@ describe("BuildContext", () => {
     it("is published by a release as one member per variant, each at the coordinate its destination gives it", async () => {
       const errors: string[] = [];
       const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
-      const input = VARIANTS + "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\nsync release { pub:native:1.0.0 = native; }\n";
+      const input =
+        VARIANTS +
+        "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\ntest_carrier lib { deps = native; }\n" +
+        "sync release { pub:native:1.0.0 = native; pub:lib:1.0.0 = lib; pub:other:1.0.0 = lib<MODE=other>; }\n";
       const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
       expect(errors).to.deep.equal([]);
       const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "files" }), execution);
       const listed = await (await config.materialize(writtenOnCommandLine("release")))[0];
       expect([...(await (listed as NamespaceRef).children())].map(([name]) => name).sort()).to.deep.equal([
+        "pub:lib:1.0.0",
         "pub:native-linux:1.0.0",
         "pub:native-mac:1.0.0",
+        "pub:other:1.0.0",
       ]);
-      packagedVariants.length = 0;
-      const [member] = await model
-        .getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution)
-        .materialize(writtenOnCommandLine("release:pub:native-mac:1.0.0"));
+      const build = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "build" }), execution);
+      packagedSets.length = 0;
+      const [member] = await build.materialize(writtenOnCommandLine("release:pub:native-mac:1.0.0"));
       expect((member as PublishableFileSet).destination.toString()).to.equal("pub:native-mac:1.0.0");
-      /* Each variant set's coordinates, by the set's name and each variant's. */
-      const variants = packagedVariants[0]!;
-      expect([...variants.keys()].sort()).to.deep.equal(["native", "native-linux", "native-mac"]);
-      expect(variants.get("native")!.map(String).sort()).to.deep.equal(["pub:native-linux:1.0.0", "pub:native-mac:1.0.0"]);
+      expect(packagedSets[0].sets).to.equal(undefined);
+      /* A member requiring the set is given it, with its dependency on it, and finds each
+       * variant's coordinate among the release's targets, by the variant's name in the set. */
+      const given = async (name: string): Promise<{ dependency: string; variants: string[]; coordinates: string[] }> => {
+        packagedSets.length = 0;
+        await build.materialize(writtenOnCommandLine(name));
+        const [set] = packagedSets[0].sets!;
+        expect(set.name).to.equal("native");
+        const targets = packagedTargets[packagedTargets.length - 1];
+        return {
+          dependency: set.dependency.reference.toString(),
+          variants: set.variants.map(variant => variant.name),
+          coordinates: set.variants.flatMap(variant => (targets.get(`native:${variant.name}`) ?? []).map(String)),
+        };
+      };
+      const expected = {
+        dependency: "native",
+        variants: ["native-linux", "native-mac"],
+        coordinates: ["pub:native-linux:1.0.0", "pub:native-mac:1.0.0"],
+      };
+      expect(await given("release:pub:lib:1.0.0")).to.deep.equal(expected);
+      /* Built in a configuration of its own, it reads the set there, and finds the release's entry for it all the same. */
+      expect(await given("release:pub:other:1.0.0")).to.deep.equal(expected);
+    });
+
+    it("is published from a namespace by an entry naming the set as it is declared", async () => {
+      const errors: string[] = [];
+      const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+      const input =
+        VARIANTS +
+        "variants ns/native { ns/native-linux = bin<TARGET=x86_64-unknown-linux-gnu>; }\n" +
+        "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\nsync release { pub:ns/native:1.0.0 = ns/native; }\n";
+      const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
+      expect(errors).to.deep.equal([]);
+      const config = model.getConfig(Constraints.of({ [BUILD_OPERATION]: "files" }), execution);
+      const listed = await (await config.materialize(writtenOnCommandLine("release")))[0];
+      expect([...(await (listed as NamespaceRef).children())].map(([name]) => name)).to.deep.equal(["pub:ns/native-linux:1.0.0"]);
+    });
+
+    it("refuses a set's entry whose coordinate does not name the set", async () => {
+      const errors: string[] = [];
+      const logger = new LogFormatter(LogLevel.Info, msg => errors.push(msg));
+      const input =
+        VARIANTS +
+        "targetdef test_pub { }\ntargetdef sync { * = FILES; }\ntest_pub pub { }\nsync release { pub:other:1.0.0 = native; }\n";
+      const model = toBuildModel([parseBuildString(EMPTY_FILESET, "TEST.fabr", input, logger)], logger, testContributions);
+      let failure: unknown;
+      try {
+        const [listed] = await model
+          .getConfig(Constraints.of({ [BUILD_OPERATION]: "files" }), execution)
+          .materialize(writtenOnCommandLine("release"));
+        await (listed as NamespaceRef).children();
+      } catch (error) {
+        failure = error;
+      }
+      const messages: string[] = [];
+      for (let at: unknown = failure; at instanceof Error; at = (at as { cause?: unknown }).cause) {
+        messages.push(at.message);
+      }
+      expect(messages.join("\n")).to.include("'pub:other:1.0.0' must name the set it publishes, native");
     });
 
     it("refuses a dependent for whose configuration no variant is built", async () => {

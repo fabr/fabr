@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { canonicalizeTargetTriple, hostTriple, splitTargetTriple, tripleAdmits } from "./Platform";
+import { canonicalizeTargetTriple, hostTriple, splitTargetTriple, tripleAdmits, variantPlatformsOf } from "./Platform";
 
 describe("splitTargetTriple", () => {
   it("reads an arch, a vendor, an OS with its version, and an environment", () => {
@@ -119,6 +119,34 @@ describe("tripleAdmits", () => {
     expect(tripleAdmits("x86_64-unknown-linux", "x86_64-unknown-linux-musl")).to.equal(true);
     expect(tripleAdmits("x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl")).to.equal(true);
     expect(tripleAdmits("x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu")).to.equal(false);
+  });
+});
+
+describe("variantPlatformsOf", () => {
+  const os = (triple: string): string | undefined => (triple.includes("android") ? undefined : splitTargetTriple(triple).os);
+
+  it("admits the platforms a guard matches among those fabr knows, each in the destination's terms, and reports what is built", () => {
+    const { admitted, built } = variantPlatformsOf(
+      { guard: [["TARGET", "x86_64-*-linux-[gm]*"]], configuration: [["TARGET", "x86_64-unknown-linux-musl"]] },
+      "X",
+      os
+    );
+    expect([...new Set(admitted)]).to.deep.equal(["linux"]);
+    expect(built).to.equal("x86_64-unknown-linux-musl");
+  });
+
+  it("admits an unguarded variant's TARGET, or nothing where it sets none", () => {
+    expect(variantPlatformsOf({ configuration: [["TARGET", "aarch64-apple-macosx"]] }, "X", os).admitted).to.deep.equal(["macosx"]);
+    expect(variantPlatformsOf({ configuration: [] }, "X", os)).to.deep.equal({ admitted: [] });
+  });
+
+  it("refuses a variant selected by anything but TARGET, and a guard admitting nothing the destination names", () => {
+    expect(() => variantPlatformsOf({ configuration: [["MODE", "fast"]] }, "X", os)).to.throw(
+      /X cannot publish a variant selected by MODE/
+    );
+    expect(() => variantPlatformsOf({ guard: [["TARGET", "*-linux-android"]], configuration: [] }, "X", os)).to.throw(
+      /the guard <TARGET=\*-linux-android> admits no platform X can name/
+    );
   });
 });
 

@@ -18,6 +18,9 @@
  */
 
 import * as os from "node:os";
+import { FabrError } from "../core/Errors";
+import type { VariantSelection } from "../core/RepositoryWriter";
+import { globMatcher } from "./Glob";
 
 /**
  * A platform triple's fields, named as LLVM names them:
@@ -147,8 +150,7 @@ export function tripleAdmits(built: string, target: string): boolean {
   return (
     b.arch === t.arch &&
     runsOn(versionedOf(b.os, DOTTED_VERSION), versionedOf(t.os, DOTTED_VERSION)) &&
-    (b.environment === undefined ||
-      runsOn(versionedOf(b.environment, ANDROID_LEVEL), versionedOf(t.environment, ANDROID_LEVEL)))
+    (b.environment === undefined || runsOn(versionedOf(b.environment, ANDROID_LEVEL), versionedOf(t.environment, ANDROID_LEVEL)))
   );
 }
 
@@ -207,6 +209,63 @@ export function knownTargetTriples(): string[] {
     ...["x86_64", "i686", "aarch64"].flatMap(arch => [`${arch}-pc-windows-msvc`, `${arch}-pc-windows-gnu`]),
     ...["freebsd", "openbsd", "netbsd"].flatMap(os => ["x86_64", "aarch64", "i686"].map(arch => `${arch}-unknown-${os}`)),
   ];
+}
+
+/** @return `pairs`, a guard's patterns or a configuration's values, as written in a reference's `<…>`: `TARGET=x86_64-*-linux-*`. */
+export function shownSelection(pairs: ReadonlyArray<readonly [key: string, value: string]>): string {
+  return pairs.map(([key, value]) => `${key}=${value}`).join(", ");
+}
+
+/**
+ * Check that a variant is selected by `TARGET` alone, as `destination` can
+ * publish it: its guard, or where it has none its configuration, constrains
+ * no other property. Throws where it does.
+ */
+export function checkSelectedByTarget(selection: VariantSelection, destination: string): void {
+  const { guard, configuration } = selection;
+  const other = (guard ?? configuration).find(([key]) => key !== "TARGET");
+  if (other !== undefined) {
+    throw new FabrError(`${destination} cannot publish a variant selected by ${other[0]}`).withHelp(
+      guard === undefined
+        ? "guard the variant on TARGET (`name<TARGET=…> = …`), which then selects it alone"
+        : `${destination} selects a variant by its platform alone: guard it on TARGET only`
+    );
+  }
+}
+
+/**
+ * Get the platforms a variant of a set is published for, each in a
+ * destination's own vocabulary (`platformOf`, undefined for a triple it names
+ * no platform for): those its guard admits, among {@link knownTargetTriples};
+ * else the one its configuration's `TARGET` names, where it sets one. `built`
+ * is the triple its configuration builds it for, where it sets one. Throws
+ * where it is selected by a property other than `TARGET`
+ * ({@link checkSelectedByTarget}), or its guard admits no platform
+ * `destination` names.
+ */
+export function variantPlatformsOf<P>(
+  selection: VariantSelection,
+  destination: string,
+  platformOf: (triple: string) => P | undefined
+): { admitted: P[]; built?: string } {
+  checkSelectedByTarget(selection, destination);
+  const { guard, configuration } = selection;
+  const built = configuration.find(([key]) => key === "TARGET")?.[1];
+  const mapped = (triples: readonly string[]): P[] =>
+    triples.flatMap(triple => {
+      const platform = platformOf(triple);
+      return platform === undefined ? [] : [platform];
+    });
+  if (guard === undefined) {
+    return { admitted: mapped(built === undefined ? [] : [built]), ...(built === undefined ? {} : { built }) };
+  }
+  const admitted = mapped(knownTargetTriples().filter(triple => guard.every(([, pattern]) => globMatcher(pattern)(triple))));
+  if (admitted.length === 0) {
+    throw new FabrError(`the guard <${shownSelection(guard)}> admits no platform ${destination} can name`).withHelp(
+      "write it against canonical triples, as fabr prints them (x86_64-unknown-linux-gnu, aarch64-apple-macosx)"
+    );
+  }
+  return { admitted, ...(built === undefined ? {} : { built }) };
 }
 
 /**

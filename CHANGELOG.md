@@ -26,6 +26,11 @@ together and share a version number.
 
 - Fix running native binaries directly from an NPM package.
 - Label packages containing native code with the correct platform.
+- Add variant publishing support for npm.
+
+@fabr-build/java
+
+- Add variant publishing support for maven.
 
 ## Fabr 0.4.5
 

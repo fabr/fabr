@@ -73,7 +73,14 @@ import {
   versionNames,
   VersionNotFoundError,
 } from "@fabr-build/core";
-import { MAVEN_FORMAT, mavenName, mavenVariantOf, parseMavenPublishCoordinate, splitMavenName } from "./MavenProtocol";
+import {
+  isMavenClassifier,
+  MAVEN_FORMAT,
+  mavenName,
+  mavenVariantOf,
+  parseMavenPublishCoordinate,
+  splitMavenName,
+} from "./MavenProtocol";
 import { javaPluginContext, MavenAuth } from "./MavenAuth";
 import { loadSigner, Signer } from "./MavenSigning";
 import { checkPortalToken, DEFAULT_PORTAL_URL, portalCredential, publishToPortal } from "./CentralPortal";
@@ -84,6 +91,7 @@ import {
   MavenPublishRef,
   mergedMetadata,
   metadataPath,
+  checkVariantMember,
   packageClassifiedMember,
   packageMavenMember,
   publishedFilePath,
@@ -351,11 +359,52 @@ export class MavenRepository extends DefaultRepository<MavenVersion, MavenConstr
   }
 
   /**
+   * Get the coordinate the variant `variant` of the set `set` published at
+   * `destination` is published at (RepositoryWriter implementation): with the
+   * set's name, where `destination` names it, replaced by the variant's. A
+   * classifier naming the set (`<group>:<artifact>/<set>:<version>`, with an
+   * `@extension` where it is no jar) makes each variant a file of the artifact
+   * classified by its name; an artifact naming
+   * it (`<group>:<set>:<version>`), a coordinate of the variant's name. Throws
+   * where `destination` names the set in neither, or the variant's name is no
+   * classifier, or no artifact ID, there.
+   */
+  public variantRef(destination: RepositoryPublishRef, set: string, variant: string): RepositoryPublishRef {
+    const { name, version } = packageCoordinateOf(destination);
+    const { groupId, artifactId } = splitMavenName(name);
+    const written = variantOf(destination);
+    const { classifier, extension } = mavenVariantOf(written ?? "");
+    const replaced =
+      written !== undefined && classifier === set
+        ? `${groupId}:${artifactId}/${variant}${extension === "jar" ? "" : `@${extension}`}`
+        : written === undefined && artifactId === set
+          ? `${groupId}:${variant}`
+          : undefined;
+    if (replaced === undefined) {
+      throw new FabrError(`'${destination.toString()}' publishes the variant set ${set}, so must name it`).withHelp(
+        `write ${groupId}:${set}:${version} for a coordinate per variant, or ${groupId}:<artifact>/${set}:${version} for each variant as a classified file of <artifact>`
+      );
+    }
+    /* A classifier and an artifact ID take the same characters. */
+    if (!isMavenClassifier(variant)) {
+      throw new FabrError(
+        `variant '${variant}' of ${set} is no ${written !== undefined ? "classifier" : "artifact ID"} Maven can publish`
+      );
+    }
+    return new MavenPublishRef(
+      this,
+      parseMavenPublishCoordinate(Name.fromLiteral(`${replaced}:${version}`)),
+      destination.repositoryName
+    );
+  }
+
+  /**
    * Package a member of this destination (RepositoryWriter implementation): its
    * artifact and a POM generated from what its package requires, with
    * checksums, and signatures where the repository signs, at their paths in
    * the repository. A dependency on a target of the project records the
-   * coordinate the release publishes it at.
+   * coordinate the release publishes it at. Rejects where the member is a
+   * variant of a set whose platforms it cannot state ({@link checkVariantMember}).
    */
   public package(
     member: PublishMember,
@@ -369,11 +418,14 @@ export class MavenRepository extends DefaultRepository<MavenVersion, MavenConstr
         .filter(coordinate => coordinate.source === this && variantOf(coordinate) === undefined)
         .map(coordinate => coordinate.name)
     );
-    return this.signer().then(sign =>
-      variantOf(member.destination) === undefined
-        ? packageMavenMember(member, targets, coMembers, release, sign)
-        : packageClassifiedMember(member, release, sign)
-    );
+    return Computable.resolve(undefined)
+      .then(() => checkVariantMember(member))
+      .then(() => this.signer())
+      .then(sign =>
+        variantOf(member.destination) === undefined
+          ? packageMavenMember(member, targets, coMembers, release, sign)
+          : packageClassifiedMember(member, release, sign)
+      );
   }
 
   /**
