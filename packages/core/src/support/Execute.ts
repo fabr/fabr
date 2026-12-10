@@ -705,6 +705,99 @@ export function executeInternalCapture(
   );
 }
 
+/** How a program run by {@link executeInternalStream} ended, with what its consumer made of its stdout. */
+export interface StreamedOutput<T> {
+  /** Its exit code; null where it was ended by a signal. */
+  readonly status: number | null;
+  readonly stderr: string;
+  /** What `consume` resolved with. */
+  readonly result: T;
+}
+
+/**
+ * Run a host program whose output fabr itself reads as it is written, holding
+ * a slot of `limit` until it has exited, with `input` on its stdin, `env` as
+ * its whole environment and `cwd` as its directory. `consume` is handed its
+ * stdout, and must read it to the end: pausing it stops the program. It runs
+ * in a process group of its own, swept when it exits, as a build step's
+ * process is; the group is killed where fabr exits first, or where `consume`
+ * fails.
+ *
+ * Resolves with its exit status, stderr and what `consume` resolved with,
+ * whatever the status; rejects with an ExecutionError where it cannot be
+ * spawned, and with `consume`'s failure.
+ */
+export function executeInternalStream<T>(
+  limit: Semaphore,
+  cmd: string | SecureString,
+  args: readonly (string | SecureString)[],
+  input: Uint8Array | undefined,
+  env: Record<string, string | SecureString>,
+  cwd: string | undefined,
+  consume: (stdout: Readable) => Computable<T>
+): Computable<StreamedOutput<T>> {
+  return limit.run(() =>
+    Computable.from<StreamedOutput<T>>((resolve, reject) => {
+      const proc = spawn(unmasked(cmd), args.map(unmasked), {
+        env: stepEnvironment(unmaskedEnvironment(env)),
+        cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        ...DETACHED,
+      });
+      trackGroup(proc.pid);
+      /* Sweep on 'exit', not 'close': a leftover process holding the output
+       * pipes open keeps 'close' from firing until the sweep kills it. */
+      let swept: Computable<void> = Computable.resolve<void>(undefined);
+      proc.on("exit", () => {
+        swept = sweepGroup(proc.pid);
+      });
+      const stderr: Buffer[] = [];
+      let consumed: { result: T } | undefined;
+      let closed: { status: number | null } | undefined;
+      let failed = false;
+      const fail = (err: Error): void => {
+        if (!failed) {
+          failed = true;
+          if (closed === undefined) {
+            killProcessGroup(proc, "SIGKILL");
+          }
+          reject(err);
+        }
+      };
+      const finish = (): void => {
+        if (!failed && consumed !== undefined && closed !== undefined) {
+          resolve({ status: closed.status, stderr: Buffer.concat(stderr).toString("utf8"), result: consumed.result });
+        }
+      };
+      proc.stderr!.on("data", (data: Buffer) => stderr.push(data));
+      proc.on("error", err => fail(new ExecutionError(`${commandLine(cmd, args)}\nunable to execute: ${systemErrorText(err)}`)));
+      proc.on("close", code => {
+        /* Settle only once the group is gone. */
+        const done = (): void => {
+          closed = { status: code };
+          finish();
+        };
+        swept.once(done, done);
+      });
+      /* Ignore EPIPE from a program that exits without reading its input. */
+      proc.stdin!.on("error", () => undefined);
+      proc.stdin!.end(input);
+      let consuming: Computable<T>;
+      try {
+        consuming = consume(proc.stdout!);
+      } catch (err) {
+        fail(toError(err));
+        return;
+      }
+      consuming.then(result => {
+        consumed = { result };
+        finish();
+      }, fail);
+    })
+  );
+}
+
 /**
  * The redirections of a pipeline stage's output streams. `stdout` or `stderr`
  * names the file that stream is captured as; absent, stdout goes to the next

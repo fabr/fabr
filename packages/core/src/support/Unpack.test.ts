@@ -88,7 +88,7 @@ describe("Unpack", () => {
 
   it("rejects (rather than hanging) when the spool a tar entry is written to fails", async () => {
     const pack = new TarPack();
-    pack.entry({ name: "package/big.bin" }, crypto.randomBytes(512 * 1024));
+    pack.entry({ name: "package/big.bin" }, crypto.randomBytes(2 * 1024 * 1024));
     pack.finalize();
     await withFailingSpool(async () => {
       const failure = await withTimeout(unpackStream(pack, createOutput)).then(
@@ -124,7 +124,7 @@ describe("Unpack", () => {
     expect(corrupt.destroyed).to.equal(true);
     /* An entry whose spool cannot be written. */
     const pack = new TarPack();
-    pack.entry({ name: "package/big.bin" }, crypto.randomBytes(512 * 1024));
+    pack.entry({ name: "package/big.bin" }, crypto.randomBytes(2 * 1024 * 1024));
     await withFailingSpool(() => settled(pack));
     expect(pack.destroyed).to.equal(true);
   });

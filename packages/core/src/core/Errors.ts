@@ -24,6 +24,7 @@
  */
 
 import { STATUS_CODES } from "node:http";
+import { types } from "node:util";
 
 import { describeProvenance, IProvenanceStep } from "./Provenance";
 import type { Reference } from "./Reference";
@@ -33,9 +34,9 @@ import type { ITestReport } from "../support/TestResult";
 import type { Package } from "./PackageFileSet";
 import type { SecureString } from "./SecureString";
 
-/** Coerce an arbitrary thrown value to an Error. */
+/** Coerce an arbitrary thrown value to an Error; an Error made in another realm (a `vm` context) is one. */
 export function toError(err: unknown): Error {
-  return err instanceof Error ? err : new FabrError(String(err));
+  return err instanceof Error || types.isNativeError(err) ? (err as Error) : new FabrError(String(err));
 }
 
 /**

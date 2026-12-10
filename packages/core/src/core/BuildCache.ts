@@ -21,7 +21,7 @@ import { createHash } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { Readable, Transform } from "stream";
+import { Readable, Writable } from "stream";
 import { PROJECT_FILENAME } from "./Constants";
 import { Computable, ComputableHandle } from "./Computable";
 import { CacheDamagedError, FabrError, HttpStatusError, NoCredentialError, toError } from "./Errors";
@@ -39,6 +39,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  chmod,
   readFileBuffer,
   readOnlyPermissions,
   rename,
@@ -312,6 +313,9 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 /** Delete what has not been used in this long: 30 days, for every class of entry. */
 const GC_MAX_AGE_MS = 30 * DAY_MS;
+
+/** The most bytes a write into the pool holds in memory; past it, they are spooled to a temp file. */
+const SPOOL_THRESHOLD = 1024 * 1024;
 /** How long a project's source index keeps its source snapshots' blobs after
  * its last write. */
 const GC_PROJECT_TTL_MS = 90 * DAY_MS;
@@ -402,6 +406,12 @@ export class BuildCache {
 
   /** The counter that makes temp names unique within this process's work tree. */
   private tempCounter = 0;
+  /** True once this process's work tree is known to exist. */
+  private workTreeMade = false;
+  /** True once the blob pool's directory is known to exist. */
+  private blobRootMade = false;
+  /** Blobs this process is placing, by hash: a second placement of one content joins the first. */
+  private readonly placing = new Map<string, Computable<string>>();
   /** Secret records currently being fetched, by hashed key: a second demand joins the first. */
   private readonly inflightSecrets = new Map<string, Computable<ISecretRecord>>();
   /** Entries currently being created, by lock key: a second demand joins the
@@ -640,7 +650,10 @@ export class BuildCache {
   /** Make a unique temp path in this process's work tree, for a file written
    * there and then renamed into the store (the same filesystem). */
   private tempPath(what: string): string {
-    fs.mkdirSync(this.ownWorkRoot, { recursive: true });
+    if (!this.workTreeMade) {
+      fs.mkdirSync(this.ownWorkRoot, { recursive: true });
+      this.workTreeMade = true;
+    }
     return path.join(this.ownWorkRoot, `${what}-${this.tempCounter++}`);
   }
 
@@ -1126,27 +1139,28 @@ export class BuildCache {
    * is (default non-executable).
    */
   public ensureBlob(hash: string, bytes: Buffer, mode: number = DEFAULT_FILE_MODE): Computable<string> {
-    return this.materializeBlob(hash, mode, blobPath => {
-      const tmp = this.tempPath("blob");
-      return writeFile(tmp, bytes).then(() => this.renameIntoPool(tmp, blobPath));
-    });
+    return this.placeBlob(hash, mode, blobMode => this.writeBlobTemp(bytes, blobMode));
   }
 
   /**
    * Open a streaming write into the blob pool (see {@link IOutputHandle}): bytes
-   * written to `stream` are hashed as they pass and spooled to a temp file.
-   * `finalize(name, mode)` places it in the pool under its hash and resolves to
-   * the stored file, its mime sniffed from the leading bytes; `discard` drops
-   * it. A failure of either stream rejects `finalize`, and every rejection
-   * comes after the temp file is removed.
+   * written to `stream` are hashed as they pass and held in memory, then
+   * spooled to a temp file in this process's work tree once they pass
+   * {@link SPOOL_THRESHOLD}.
+   * `finalize(name, mode)` places them in the pool under their hash and
+   * resolves to the stored file, its mime sniffed from the leading bytes;
+   * `discard` drops them. A failure of either stream rejects `finalize`, and
+   * every rejection comes after the temp file is removed.
    */
   public getTemporaryWriteStream(): IOutputHandle {
-    const tmpPath = this.tempPath("stream");
     const hash = createHash(HASH_ALGORITHM);
-    const fileStream = fs.createWriteStream(tmpPath);
+    /* The bytes written so far, until they are spooled. */
+    let held: Buffer[] | undefined = [];
+    let heldSize = 0;
+    let spool: { path: string; stream: fs.WriteStream } | undefined;
     /* Capture the first error on either stream and reject finalize with it:
-     * `pipe` unpipes on a destination error and `finish` never fires, so
-     * waiting on `finish` alone would hang. */
+     * a destroyed stream never emits `finish`, so waiting on it alone would
+     * hang. */
     let firstError: Error | undefined;
     let pendingReject: ((err: Error) => void) | undefined;
     const recordError = (err: Error): void => {
@@ -1154,46 +1168,76 @@ export class BuildCache {
       firstError = err;
       pendingReject?.(err);
     };
-    /* A spool failure (ENOSPC) fails the returned stream too, so a writer fails
-     * rather than waiting for a drain that never comes. */
-    fileStream.on("error", err => {
-      recordError(err);
-      sink.destroy(err);
-    });
+    /* Write `chunk` to the spool, calling `done` once it can take more. */
+    const spoolWrite = (chunk: Buffer, done: () => void): void => {
+      if (spool!.stream.write(chunk)) {
+        done();
+      } else {
+        spool!.stream.once("drain", done);
+      }
+    };
     /* The leading bytes, kept as they pass, for finalize to sniff the mime from. */
     let head = Buffer.alloc(0);
-    const sink = new Transform({
-      transform(chunk: Buffer, _enc, cb) {
+    const sink = new Writable({
+      write: (chunk: Buffer, _enc, cb) => {
         hash.update(chunk);
         if (head.length < SNIFF_LENGTH) {
           head = Buffer.concat([head, chunk]).subarray(0, SNIFF_LENGTH);
         }
-        cb(null, chunk);
+        if (held === undefined) {
+          spoolWrite(chunk, cb);
+          return;
+        }
+        held.push(chunk);
+        heldSize += chunk.length;
+        if (heldSize <= SPOOL_THRESHOLD) {
+          cb();
+          return;
+        }
+        const bytes = Buffer.concat(held);
+        held = undefined;
+        let spoolPath: string;
+        try {
+          spoolPath = this.tempPath("stream");
+        } catch (err) {
+          cb(toError(err));
+          return;
+        }
+        const stream = fs.createWriteStream(spoolPath, { flags: "wx" });
+        /* A spool failure (ENOSPC) fails the returned stream too, so a writer
+         * fails rather than waiting for a drain that never comes. */
+        stream.on("error", err => {
+          recordError(err);
+          sink.destroy(err);
+        });
+        spool = { path: spoolPath, stream };
+        spoolWrite(bytes, cb);
       },
     });
     sink.on("error", recordError);
-    sink.pipe(fileStream);
-    /* Destroy both streams, then remove the temp file once the spool has
-     * closed: `createWriteStream` opens asynchronously, and an open still in
-     * flight would recreate a file removed before it. Removal is best-effort. */
+    /* Destroy both streams, then remove the spool once it has closed:
+     * `createWriteStream` opens asynchronously, and an open still in flight
+     * would recreate a file removed before it. Removal is best-effort. */
     const teardown = (done: () => void): void => {
+      held = undefined;
+      sink.destroy();
+      if (spool === undefined) {
+        done();
+        return;
+      }
+      const { path: spoolPath, stream } = spool;
       const remove = (): void => {
-        try {
-          fs.rmSync(tmpPath, { force: true });
-        } catch {
-          /* Best-effort. */
-        }
+        removeTempSync(spoolPath);
         done();
       };
       /* Already closed, so no `close` is coming: remove now, or a second
        * teardown (a discard after a failed finalize) would hang. */
-      if (fileStream.closed) {
+      if (stream.closed) {
         remove();
         return;
       }
-      fileStream.once("close", remove);
-      sink.destroy();
-      fileStream.destroy();
+      stream.once("close", remove);
+      stream.destroy();
     };
     return {
       stream: sink,
@@ -1207,16 +1251,24 @@ export class BuildCache {
             return;
           }
           pendingReject = fail;
-          fileStream.once("finish", () => {
-            pendingReject = undefined;
+          sink.once("finish", () => {
             const digest = hash.digest("hex");
-            /* `mode` defaults to non-executable (a captured stdout); an unpacked
-             * archive member passes its own mode. */
-            this.materializeBlob(digest, mode, blobPath => this.renameIntoPool(tmpPath, blobPath)).then(
-              () => resolve(new BuildFile(this.blobRoot, digest, name, mode, sniffMime(head))),
-              /* A failed placement may leave the spool in place: tear it down. */
-              fail
-            );
+            const placed =
+              spool === undefined
+                ? this.placeBlob(digest, mode, blobMode => this.writeBlobTemp(Buffer.concat(held!), blobMode))
+                : closedStream(spool.stream).then(() => {
+                    const spoolPath = spool!.path;
+                    return this.placeBlob(
+                      digest,
+                      mode,
+                      blobMode => chmod(spoolPath, blobMode).then(() => spoolPath),
+                      () => removeTemp(spoolPath)
+                    );
+                  });
+            placed.then(() => {
+              pendingReject = undefined;
+              resolve(new BuildFile(this.blobRoot, digest, name, mode, sniffMime(head)));
+            }, fail);
           });
           sink.end();
         }),
@@ -1226,56 +1278,91 @@ export class BuildCache {
 
   /**
    * Move the file at `sourcePath` into the pool as the blob `hash`, by rename,
-   * and return the blob's path. `mode` decides only whether the blob is
-   * executable; a file's own mode is kept in the manifest that names it.
+   * and return the blob's path; where the blob is held already, `sourcePath`
+   * is left as it is. `mode` decides only whether the blob is executable; a
+   * file's own mode is kept in the manifest that names it.
    */
   private ingestFile(hash: string, sourcePath: string, mode: number): Computable<string> {
-    return this.materializeBlob(hash, mode, blobPath => this.renameIntoPool(sourcePath, blobPath));
+    return this.placeBlob(hash, mode, blobMode => chmod(sourcePath, blobMode).then(() => sourcePath));
   }
 
   /**
-   * Put the blob `hash` into the pool and return its path: an existing blob is
-   * reused, otherwise `materialise` must place it atomically at the path it is
-   * given. Concurrent writers of one hash write identical content, so no lock
-   * is taken.
+   * Put the blob `hash` into the pool and return its path. Where it is held
+   * already, or being placed by this process, that blob is used and `abandon`
+   * is called; otherwise `prepare` is given the blob's permission bits and
+   * must resolve to a file of the blob's content with them, on the pool's
+   * filesystem, which is renamed into place. A second process placing the
+   * same blob at once writes the same content, so no lock is taken.
    *
-   * The blob is made read-only, so a tool cannot write through a staged
-   * hardlink into it, and executable where `mode` is or where it already was.
+   * The blob is read-only, so a tool cannot write through a staged hardlink
+   * into it, and executable where `mode` is or where it already was. Two
+   * processes placing one content at once with different modes may leave it
+   * without the exec bit: the later rename replaces the earlier blob.
    */
-  private materializeBlob(hash: string, mode: number, materialise: (blobPath: string) => Computable<void>): Computable<string> {
+  private placeBlob(
+    hash: string,
+    mode: number,
+    prepare: (blobMode: number) => Computable<string>,
+    abandon?: () => Computable<void>
+  ): Computable<string> {
     const blobPath = path.resolve(this.blobRoot, hash);
-    const held = fs.statSync(blobPath, { throwIfNoEntry: false });
-    if (held !== undefined) {
-      /* Only ever add the exec bit: byte-identical files with different modes
-       * share this blob. */
-      if (readOnlyPermissions(mode) & 0o111 && (held.mode & 0o111) === 0) {
+    /* Only ever add the exec bit: byte-identical files with different modes
+     * share this blob. */
+    const withMode = (): string => {
+      if (readOnlyPermissions(mode) & 0o111 && (fs.statSync(blobPath).mode & 0o111) === 0) {
         fs.chmodSync(blobPath, 0o555);
       }
-      return Computable.resolve(blobPath);
+      return blobPath;
+    };
+    const existing = this.placing.get(hash) ?? (fs.existsSync(blobPath) ? Computable.resolve(blobPath) : undefined);
+    if (existing !== undefined) {
+      return existing.then(() => abandon?.()).then(withMode);
     }
-    return mkdir(this.blobRoot)
-      .then(() => materialise(blobPath))
-      .then(() => {
-        /* Read the placed blob's mode: a concurrent writer of the same hash may
-         * have won the rename and set exec, which must not be cleared. */
-        const exec = (fs.statSync(blobPath).mode & 0o111) !== 0 || (readOnlyPermissions(mode) & 0o111) !== 0;
-        fs.chmodSync(blobPath, exec ? 0o555 : 0o444);
-        return blobPath;
-      });
+    try {
+      this.makeBlobRoot();
+    } catch (err) {
+      return Computable.reject(toError(err));
+    }
+    const placed = prepare(readOnlyPermissions(mode))
+      .then(tmp =>
+        rename(tmp, blobPath).then(
+          () => blobPath,
+          /* Where the rename failed but the blob exists, another process placed it. */
+          renameErr =>
+            removeTemp(tmp).then(() => {
+              if (!fs.existsSync(blobPath)) {
+                throw renameErr;
+              }
+              return blobPath;
+            })
+        )
+      )
+      .then(withMode);
+    this.placing.set(hash, placed);
+    const settled = (): void => {
+      this.placing.delete(hash);
+    };
+    placed.then(settled, settled);
+    return placed;
   }
 
-  /** Move `from` to `blobPath` by rename. Where the rename fails but the blob
-   * exists (another writer placed it), that is success; either way `from` is
-   * removed. */
-  private renameIntoPool(from: string, blobPath: string): Computable<void> {
-    return rename(from, blobPath).catch(renameErr => {
-      const won = fs.existsSync(blobPath);
-      return deleteFile(from).finally(() => {
-        if (!won) {
-          throw renameErr;
-        }
-      });
-    });
+  /** Write `bytes` to a new temp file in this process's work tree with the permission bits `blobMode`, and return its path. */
+  private writeBlobTemp(bytes: Buffer, blobMode: number): Computable<string> {
+    let tmp: string;
+    try {
+      tmp = this.tempPath("blob");
+    } catch (err) {
+      return Computable.reject(toError(err));
+    }
+    return writeFile(tmp, bytes, { exclusive: true, mode: blobMode }).then(() => tmp);
+  }
+
+  /** Make the pool's directory where this process has not yet. */
+  private makeBlobRoot(): void {
+    if (!this.blobRootMade) {
+      fs.mkdirSync(this.blobRoot, { recursive: true });
+      this.blobRootMade = true;
+    }
   }
 
   /*
@@ -3341,4 +3428,38 @@ function settledFrom<T>(attempt: Computable<T>): Computable<T> {
       hold.release();
     }
   });
+}
+
+/** @return a Computable that ends `stream` and resolves once it has closed, or rejects with its error. */
+function closedStream(stream: fs.WriteStream): Computable<void> {
+  return Computable.from<void>((resolve, reject) => {
+    if (stream.closed) {
+      resolve();
+      return;
+    }
+    stream.once("error", reject);
+    stream.once("close", () => resolve());
+    stream.end();
+  });
+}
+
+/** Remove the temp file `tmp`, read-only or not. Best-effort: never rejects. */
+function removeTemp(tmp: string): Computable<void> {
+  return deleteFile(tmp)
+    .catch(err => (isNotFound(err) ? undefined : chmod(tmp, 0o644).then(() => deleteFile(tmp))))
+    .catch(() => undefined);
+}
+
+/** Remove the temp file `tmp` synchronously, read-only or not. Best-effort: never throws. */
+function removeTempSync(tmp: string): void {
+  try {
+    fs.rmSync(tmp, { force: true });
+  } catch {
+    try {
+      fs.chmodSync(tmp, 0o644);
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* Best-effort. */
+    }
+  }
 }

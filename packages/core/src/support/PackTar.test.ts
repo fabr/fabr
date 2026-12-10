@@ -167,7 +167,7 @@ describe("Pack", () => {
     /* A directory where the spool is about to be opened makes the open fail, on every platform. */
     fs.mkdirSync(path.join(cache["ownWorkRoot"], `stream-${cache["tempCounter"]}`));
     try {
-      const files = new FileSet(new Map([["big.bin", new MemoryFile(Buffer.alloc(1024 * 1024, 7))]]));
+      const files = new FileSet(new Map([["big.bin", new MemoryFile(Buffer.alloc(2 * 1024 * 1024, 7))]]));
       const failure = await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("timed out (hang)")), 5000);
         writeTar(files, cache.getTemporaryWriteStream(), "layer.tar").then(

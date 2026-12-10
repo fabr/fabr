@@ -32,11 +32,11 @@ import { createHash } from "crypto";
 import { BuildCache } from "../core/BuildCache";
 import { Computable } from "../core/Computable";
 import { FabrError } from "../core/Errors";
-import { deleteFile, readFileBuffer, rename, writeFile } from "../core/FSWrapper";
+import { rename, writeFile } from "../core/FSWrapper";
 import { FileSet, IFile } from "../core/FileSet";
 import { SymlinkFile } from "../core/SymlinkFile";
 import { secure, SecureString } from "../core/SecureString";
-import { executePipeline, IOutputHandle, ITaskReport, SILENT_REPORT } from "./Execute";
+import { executeInternalStream, IOutputHandle, ITaskReport } from "./Execute";
 import { Semaphore } from "./Semaphore";
 
 /** How fabr runs git: its command line up to the subcommand, and the variables it is started with. */
@@ -103,8 +103,6 @@ export class GitStore {
   private ready = false;
   /** The commits known to be held. */
   private readonly fetched = new Set<string>();
-  /** How many output files this process has named. */
-  private outputs = 0;
   /** Each commit's tree, as listed this run. */
   private readonly trees = new Map<string, Computable<ITreeEntry[]>>();
 
@@ -131,7 +129,7 @@ export class GitStore {
     if (listed === undefined) {
       listed = this.locked(host, git =>
         this.fetchCommit(git, host, commit).then(() =>
-          this.run(git, ["ls-tree", "-r", "-z", "--full-name", commit], { output: true }).then(out => parseTree(out!))
+          this.run(git, ["ls-tree", "-r", "-z", "--full-name", commit], {}).then(parseTree)
         )
       );
       this.trees.set(commit, listed);
@@ -187,18 +185,30 @@ export class GitStore {
     byId: ReadonlyMap<string, ITreeEntry[]>,
     open: () => IOutputHandle
   ): Computable<{ files: Array<[string, IFile]>; missing: string[] }> {
-    const out = this.outputPath();
-    return this.run(git, ["cat-file", "--batch"], { stdin: Buffer.from(ids.map(id => `${id}\n`).join("")), stdoutFile: out }).then(
-      () =>
+    return this.run(git, ["cat-file", "--batch"], {
+      stdin: Buffer.from(ids.map(id => `${id}\n`).join("")),
+      consume: input =>
         Computable.from<{ files: Array<[string, IFile]>; missing: string[] }>((resolve, reject) => {
           const placed: Array<Computable<Array<[string, IFile]>>> = [];
           const missing: string[] = [];
-          const input = fs.createReadStream(out);
+          /* The handles made and not yet finalized, discarded where the batch fails. */
+          const unfinished = new Set<IOutputHandle>();
+          /* The reasons to pause reading: too many files being placed, or a handle that cannot take more yet. */
+          let holds = 0;
+          const hold = (): void => {
+            if (holds++ === 0) {
+              input.pause();
+            }
+          };
+          const release = (): void => {
+            if (--holds === 0) {
+              input.resume();
+            }
+          };
           let placing = 0;
           const settled = (): void => {
-            placing--;
-            if (placing < PLACING_AT_ONCE && input.isPaused()) {
-              input.resume();
+            if (placing-- === PLACING_AT_ONCE) {
+              release();
             }
           };
           splitBatch(input, {
@@ -208,10 +218,27 @@ export class GitStore {
               const links = entries.filter(entry => entry.mode === SYMLINK_MODE);
               const blobs = entries.filter(entry => entry.mode !== SYMLINK_MODE);
               const handles = blobs.map(() => open());
+              handles.forEach(handle => unfinished.add(handle));
               const target: Buffer[] = [];
               return {
                 write: chunk => {
-                  handles.forEach(handle => handle.stream.write(chunk));
+                  for (const handle of handles) {
+                    if (!handle.stream.write(chunk)) {
+                      /* Released once it drains, or closes having failed. */
+                      hold();
+                      let released = false;
+                      const once = (): void => {
+                        if (!released) {
+                          released = true;
+                          handle.stream.off("drain", once);
+                          handle.stream.off("close", once);
+                          release();
+                        }
+                      };
+                      handle.stream.once("drain", once);
+                      handle.stream.once("close", once);
+                    }
+                  }
                   if (links.length > 0) {
                     target.push(chunk);
                   }
@@ -223,9 +250,9 @@ export class GitStore {
                     placed.push(Computable.resolve(files));
                     return;
                   }
-                  placing++;
-                  if (placing >= PLACING_AT_ONCE) {
-                    input.pause();
+                  handles.forEach(handle => unfinished.delete(handle));
+                  if (++placing === PLACING_AT_ONCE) {
+                    hold();
                   }
                   const finalized = Computable.forAll(
                     blobs.map((entry, at) =>
@@ -246,10 +273,13 @@ export class GitStore {
                 files => resolve({ files, missing }),
                 reject
               ),
-            reject
+            err => {
+              unfinished.forEach(handle => handle.discard());
+              reject(err);
+            }
           );
-        }).finally(() => deleteFile(out).catch(() => undefined))
-    );
+        }),
+    });
   }
 
   /** Run `work` with git as `host` runs it, holding the store's lock, the store opened first. */
@@ -310,8 +340,8 @@ export class GitStore {
       return Computable.resolve(undefined);
     }
     const held = (): Computable<string | undefined> =>
-      this.run(git, ["cat-file", "-t", commit], { output: true }).then(
-        out => out!.toString("utf8").trim(),
+      this.run(git, ["cat-file", "-t", commit], {}).then(
+        out => out.toString("utf8").trim(),
         () => undefined
       );
     const check = (type: string | undefined): void => {
@@ -327,7 +357,7 @@ export class GitStore {
         if (type !== undefined) {
           return Computable.resolve(undefined);
         }
-        return this.fetching(host, `commit ${commit.substring(0, 12)}`, report =>
+        return this.fetching(host, `commit ${commit.substring(0, 12)}`, () =>
           this.run(
             git,
             [
@@ -341,7 +371,7 @@ export class GitStore {
               "origin",
               `${commit}:refs/fabr/${commit}`,
             ],
-            { report }
+            {}
           )
         )
           .catch(err => {
@@ -366,7 +396,7 @@ export class GitStore {
 
   /** Fetch the objects `ids` from the remote in one request. */
   private fetchObjects(git: IGitProgram, host: IGitHost, ids: readonly string[]): Computable<void> {
-    return this.fetching(host, ids.length === 1 ? "file" : `${ids.length} files`, report =>
+    return this.fetching(host, ids.length === 1 ? "file" : `${ids.length} files`, () =>
       this.run(
         git,
         [
@@ -381,30 +411,26 @@ export class GitStore {
           "--stdin",
           "origin",
         ],
-        { report, stdin: Buffer.from(ids.map(id => `${id}\n`).join("")) }
+        { stdin: Buffer.from(ids.map(id => `${id}\n`).join("")) }
       )
     ).then(() => undefined);
   }
 
-  /** @return the path of the file a command's stdout is written to, unique within this process's slot. */
-  private outputPath(): string {
-    return path.join(this.slot!, `stdout-${process.pid}-${++this.outputs}`);
-  }
-
   /**
    * Run `git` with `args` in the repository (or `cwd`, for a command that
-   * makes one), the remote's URL given on the command line and never stored.
-   * With `output`, resolve with what it wrote to stdout.
+   * makes one), the remote's URL given on the command line and never stored,
+   * `stdin` on its stdin. Its stdout is handed to `consume` as it is written,
+   * and the result is what `consume` resolves with; without `consume`, its
+   * stdout read whole. Rejects where it exits with a failure status, naming
+   * the command and what it wrote to stderr.
    */
-  private run(
+  private run<T = Buffer>(
     git: IGitProgram,
     args: readonly (string | SecureString)[],
-    opts: { cwd?: string; bare?: boolean; stdin?: Buffer; output?: boolean; stdoutFile?: string; report?: ITaskReport }
-  ): Computable<Buffer | undefined> {
+    opts: { cwd?: string; bare?: boolean; stdin?: Buffer; consume?: (stdout: Readable) => Computable<T> }
+  ): Computable<T> {
     const dir = this.slot!;
     const cwd = opts.cwd ?? path.join(dir, REPOSITORY_DIR);
-    const out = opts.stdoutFile ?? this.outputPath();
-    const captured = opts.output === true || opts.stdoutFile !== undefined;
     const env = new Map<string, string | SecureString>([
       ...git.env,
       ["GIT_CONFIG_NOSYSTEM", "1"],
@@ -417,22 +443,30 @@ export class GitStore {
     if (opts.bare !== false) {
       env.set("GIT_DIR", cwd);
     }
-    const config = [...COMMAND_CONFIG, "-c", secure`remote.origin.url=${this.remote}`];
-    return executePipeline(
-      UNLIMITED,
-      undefined,
-      [{ argv: [...git.argv, ...config, ...args], ...(captured ? { stdoutFile: out } : {}) }],
-      cwd,
-      () => {
-        throw new FabrError("internal: a git command captures nothing");
-      },
-      opts.stdin,
-      opts.report ?? SILENT_REPORT,
-      env
-    ).then(() =>
-      opts.output ? readFileBuffer(out).then(content => deleteFile(out).then(() => content)) : Computable.resolve(undefined)
+    const argv = [...git.argv, ...COMMAND_CONFIG, "-c", secure`remote.origin.url=${this.remote}`, ...args];
+    const consume = opts.consume ?? ((stdout: Readable) => readAll(stdout) as Computable<T>);
+    return executeInternalStream(UNLIMITED, argv[0], argv.slice(1), opts.stdin, Object.fromEntries(env), cwd, consume).then(
+      ({ status, stderr, result }) => {
+        if (status !== 0) {
+          const shown = args.map(arg => (typeof arg === "string" ? arg : arg.toDisplayString())).join(" ");
+          throw new FabrError(
+            `git ${shown} failed (${status === null ? "killed" : `exit status ${status}`})${stderr.trim() === "" ? "" : `: ${stderr.trim()}`}`
+          );
+        }
+        return result;
+      }
     );
   }
+}
+
+/** Read `stream` to its end. */
+function readAll(stream: Readable): Computable<Buffer> {
+  return Computable.from<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+  });
 }
 
 /** Remove the lock files under `dir`: git's, left by a process killed holding them. */

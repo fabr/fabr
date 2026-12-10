@@ -834,7 +834,7 @@ describe("BuildCache", () => {
   it("leaves no spool behind when the error is recorded before finalize", async () => {
     const cache = new BuildCache(root, NULL_LOG);
     const handle = cache.getTemporaryWriteStream();
-    handle.stream.write("partial");
+    handle.stream.write(SPOOLED);
     handle.stream.destroy(new Error("disk full"));
     /* `destroy(err)` emits 'error' on a *later* tick, so wait for it: only then is the
      * failure recorded, and only then does finalize take its already-failed path. */
@@ -859,7 +859,7 @@ describe("BuildCache", () => {
   it("leaves no spool behind when the error arrives after finalize", async () => {
     const cache = new BuildCache(root, NULL_LOG);
     const handle = cache.getTemporaryWriteStream();
-    handle.stream.write("partial");
+    handle.stream.write(SPOOLED);
     handle.stream.destroy(new Error("disk full")); /* 'error' lands after finalize starts */
     await toPromise(handle.finalize("out.txt")).then(
       () => expect.fail("finalize should have rejected"),
@@ -875,6 +875,7 @@ describe("BuildCache", () => {
     /* A directory where the spool is about to be opened makes the open fail, on every platform. */
     fs.mkdirSync(path.join(cache["ownWorkRoot"], `stream-${cache["tempCounter"]}`));
     const handle = cache.getTemporaryWriteStream();
+    handle.stream.write(SPOOLED);
     const failure = await new Promise<NodeJS.ErrnoException>(resolve => handle.stream.on("error", resolve));
     expect(failure.code).to.match(/^E[A-Z]+$/);
     await toPromise(handle.finalize("out.txt")).then(
@@ -886,9 +887,48 @@ describe("BuildCache", () => {
   it("leaves no spool behind when the output is discarded", async () => {
     const cache = new BuildCache(root, NULL_LOG);
     const handle = cache.getTemporaryWriteStream();
-    handle.stream.write("partial");
+    handle.stream.write(SPOOLED);
     /* Settled once the fd is closed and the spool removed. */
     await new Promise(resolve => handle.discard().then(resolve));
+    expect(spoolFiles(root)).to.deep.equal([]);
+  });
+
+  it("places a write past the in-memory limit through its spool", async () => {
+    const cache = new BuildCache(root, NULL_LOG);
+    const handle = cache.getTemporaryWriteStream();
+    handle.stream.write(SPOOLED);
+    handle.stream.write("tail");
+    const file = await toPromise(handle.finalize("big.bin", 0o755));
+    const content = Buffer.concat([SPOOLED, Buffer.from("tail")]);
+    expect(file.hash).to.equal(hashString(content));
+    expect(fs.readFileSync(path.join(root, "blob", file.hash)).equals(content)).to.equal(true);
+    expect(fs.statSync(path.join(root, "blob", file.hash)).mode & 0o777).to.equal(0o555);
+    expect(spoolFiles(root)).to.deep.equal([]);
+  });
+
+  it("keeps the exec bit where one content is placed twice at once with different modes", async () => {
+    const cache = new BuildCache(root, NULL_LOG);
+    const write = (mode: number): Promise<IFile> => {
+      const handle = cache.getTemporaryWriteStream();
+      handle.stream.write("#!/bin/sh\n");
+      return toPromise(handle.finalize("script", mode));
+    };
+    const [plain, exec] = await Promise.all([write(0o644), write(0o755)]);
+    expect(plain.hash).to.equal(exec.hash);
+    expect(fs.statSync(path.join(root, "blob", exec.hash)).mode & 0o777).to.equal(0o555);
+    expect(spoolFiles(root)).to.deep.equal([]);
+  });
+
+  it("removes a spool whose content the pool holds already", async () => {
+    const cache = new BuildCache(root, NULL_LOG);
+    const write = (): Promise<IFile> => {
+      const handle = cache.getTemporaryWriteStream();
+      handle.stream.write(SPOOLED);
+      return toPromise(handle.finalize("big.bin"));
+    };
+    await write();
+    const again = await write();
+    expect(fs.readFileSync(path.join(root, "blob", again.hash)).equals(SPOOLED)).to.equal(true);
     expect(spoolFiles(root)).to.deep.equal([]);
   });
 });
@@ -1974,6 +2014,9 @@ function spoolFiles(root: string): string[] {
       .flatMap(entry => (entry.isDirectory() ? walk(path.join(dir, entry.name)) : [entry.name]));
   return walk(root).filter(name => name.startsWith("stream-"));
 }
+
+/** More bytes than a write into the pool holds in memory, so they are spooled. */
+const SPOOLED = Buffer.alloc(2 * 1024 * 1024, 1);
 
 type Responder = (req: http.IncomingMessage, res: http.ServerResponse) => void;
 

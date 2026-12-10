@@ -269,6 +269,13 @@ export function setDirectoriesWritable(dir: string, writable: boolean): void {
   }
 }
 
+/** Set the permission bits of the file at `filepath` to `mode`. */
+export function chmod(filepath: string, mode: number): Computable<void> {
+  return Computable.from<void>((resolve, reject) => {
+    fs.chmod(filepath, mode, err => (err ? reject(err) : resolve()));
+  });
+}
+
 export function rename(from: string, to: string): Computable<void> {
   return Computable.from<void>((resolve, reject) => {
     fs.rename(from, to, err => {
