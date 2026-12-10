@@ -45,7 +45,7 @@ function git(cwd: string, ...args: string[]): string {
 withGit("e2e: git_repository", () => {
   let root: string;
   let commit: string;
-  /** A second commit, adding \`docs/c.md\`, whose content no other test reads. */
+  /** A second commit, adding \`docs/c.md\`, whose content no other test reads, and a script \`tool.js\`. */
   let second: string;
   let project: Record<string, string>;
 
@@ -65,6 +65,7 @@ withGit("e2e: git_repository", () => {
     git(work, "commit", "-qm", "init");
     commit = git(work, "rev-parse", "HEAD");
     fs.writeFileSync(path.join(work, "docs", "c.md"), "doc c\n");
+    fs.writeFileSync(path.join(work, "tool.js"), "process.stdout.write('tool ran\\n');\n");
     git(work, "add", "-A");
     git(work, "commit", "-qm", "second");
     second = git(work, "rev-parse", "HEAD");
@@ -89,12 +90,13 @@ withGit("e2e: git_repository", () => {
     ]);
   });
 
-  it("reads a file of a commit, fetching the commit whole in one request", () => {
+  it("reads a file of a commit, fetching the commit's trees and then that file's content alone", () => {
     const result = runFabr(project, ["cat", `@local:repo.git:${second}:docs/c.md`]);
     expect(result.status, result.stderr).to.equal(0);
     expect(result.stdout).to.equal("doc c\n");
     expect(result.stderr).to.match(/Fetching commit /);
-    expect(result.stderr).to.not.match(/Fetching (file|\d+ files) /);
+    expect(result.stderr).to.match(/Fetching file /);
+    expect(result.stderr).to.not.match(/Fetching \d+ files /);
   });
 
   it("fetches nothing again in a later run", () => {
@@ -117,6 +119,31 @@ withGit("e2e: git_repository", () => {
     const result = runFabr(files, ["cat", "run:out.txt"]);
     expect(result.status, result.stderr).to.equal(0);
     expect(result.stdout).to.equal("ran\ndoc b\n");
+  });
+
+  withShell("stages every file of a whole commit for a build step", () => {
+    const files = {
+      "PROJECT.fabr":
+        project["PROJECT.fabr"] +
+        `generate run { srcs = @local:repo.git:${commit}; run = @host:/bin/sh -c "ls -R | sort" > out.txt; }\n`,
+    };
+    const result = runFabr(files, ["cat", "run:out.txt"]);
+    expect(result.status, result.stderr).to.equal(0);
+    for (const name of ["README.md", "a.md", "b.md", "run.sh", "link"]) {
+      expect(result.stdout.split("\n"), result.stdout).to.include(name);
+    }
+  });
+
+  it("runs a script whose entry is a file of a commit", () => {
+    const files = {
+      "PROJECT.fabr":
+        "plugin @fabr-build/js;\n" +
+        project["PROJECT.fabr"] +
+        `js_script tool { entry = @local:repo.git:${second}:tool.js; }\ngenerate run { run = tool > out.txt; }\n`,
+    };
+    const result = runFabr(files, ["cat", "run:out.txt"]);
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout).to.equal("tool ran\n");
   });
 
   it("copies a commit's files, its symlink reading through to its target", () => {

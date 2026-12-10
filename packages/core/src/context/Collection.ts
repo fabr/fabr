@@ -22,7 +22,7 @@ import { Computable } from "../core/Computable";
 import { FabrError, RequirementResolutionError, toError } from "../core/Errors";
 import { FileSet } from "../core/FileSet";
 import { FileSetRef } from "../core/FileSetRef";
-import { Materialized, SourceRef } from "../core/Namespace";
+import { Materialized, readWhole, SourceRef } from "../core/Namespace";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { checked, intransitively, materializeLists, MissingEntry, ResolvedLists, resolveListsFor } from "./CollectionPoint";
 import { Conflicts } from "../resolver/StrictCollection";
@@ -354,10 +354,11 @@ function finish(
   kept: ReadonlyArray<{ readonly source: Materialized; readonly reference?: Reference }>,
   reading: Reading
 ): Computable<Collected> {
-  const settled: Computable<ReadonlyArray<unknown>> =
+  const settled: Computable<ReadonlyArray<unknown>> = (
     reading === "contained"
       ? Computable.resolve(kept.map(({ source }) => source))
-      : config.applyProjections(kept.map(({ source }) => source));
+      : config.applyProjections(kept.map(({ source }) => source))
+  ).then(sources => Computable.forAll(sources.map(readWhole), (...whole) => whole));
   return settled.then(sources =>
     sources.flatMap((source, at) =>
       source instanceof FileSet || source instanceof FileSetRef

@@ -20,12 +20,12 @@
 import { Computable } from "./Computable";
 import { FabrError } from "./Errors";
 import { FileSetRef } from "./FileSetRef";
-import type { FileSource } from "./FileSet";
+import { FileSet, type FileSource } from "./FileSet";
 import { isTargetSource } from "./TargetRef";
 import type { TargetRef } from "./TargetRef";
 import type { IncompleteRef } from "./IncompleteRef";
 import type { NamespaceRef } from "./NamespaceRef";
-import { Name } from "./Name";
+import { Name, NamePartKind } from "./Name";
 import { Reference } from "./Reference";
 import { isRepositoryReader } from "./RepositoryReader";
 import type { RepositoryPublishRef } from "./RepositoryWriter";
@@ -169,6 +169,20 @@ export function isNamespace(source: unknown): source is Namespace {
  */
 export function isFileSource(source: SourceRef | FileSetRef): source is FileSource {
   return !(source instanceof Reference) && !(source instanceof FileSetRef);
+}
+
+/** A name every file matches. */
+const ALL_FILES = new Name([{ kind: NamePartKind.Glob, value: "**" }]);
+
+/**
+ * Get what `source` is read as where it is read whole: all the files of a
+ * source that holds files without being a set of them (a `fetch` table, a git
+ * revision), and any other source as it is.
+ */
+export function readWhole<T extends SourceRef | FileSetRef>(source: T): Computable<T | FileSet> {
+  return isFileSource(source) && !(source instanceof FileSet) && !isNamespace(source)
+    ? source.find(ALL_FILES).then(files => files)
+    : Computable.resolve(source);
 }
 
 /** @return true if `source` is a repository (it has a read face, a

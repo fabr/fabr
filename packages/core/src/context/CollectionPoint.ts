@@ -57,7 +57,7 @@ import {
   isSelection,
 } from "../core/PackageFileSet";
 import { isRepositoryReader, RefSource, RepositoryReader } from "../core/RepositoryReader";
-import { Materialized, SourceRef } from "../core/Namespace";
+import { Materialized, readWhole, SourceRef } from "../core/Namespace";
 import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import { ResolvableRef } from "../core/ResolvableRef";
 import { PackageRequest, Pin, ResolutionContext, ResolvedCollection } from "../resolver/Types";
@@ -158,6 +158,15 @@ function withConstraint(err: unknown): never {
     : err;
 }
 
+/** Get a node's content with each source in it read whole ({@link readWhole}). */
+function contentReadWhole(
+  content: PackageFileSet | ReadonlyArray<SourceRef | FileSetRef>
+): Computable<PackageFileSet | ReadonlyArray<SourceRef | FileSetRef>> {
+  return content instanceof PackageFileSet
+    ? Computable.resolve(content)
+    : Computable.forAll(content.map(readWhole), (...each: Array<SourceRef | FileSetRef>) => each);
+}
+
 /** Get what a node's content holds as one set of files. Throws where it holds
  * something that is no set of files (a release's members). */
 function asOneSet(content: FileSet | ReadonlyArray<SourceRef | FileSetRef>): FileSet {
@@ -240,7 +249,10 @@ export function materializeLists(
   }
   return Computable.forAll(
     [
-      (describe ? describePackages(packages) : materializePackages(packages)).catch(withConstraint),
+      (describe
+        ? describePackages(packages)
+        : materializePackages(packages).then(withFiles => Computable.forAll(withFiles.map(contentReadWhole), (...each) => each))
+      ).catch(withConstraint),
       Computable.forAll(
         targets.map(target => materializeTargets(context, [target])),
         (...built: Array<SourceRef | FileSetRef>[]) => built

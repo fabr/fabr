@@ -21,13 +21,16 @@
  * The `git_repository` repository: the files of git repositories at a
  * revision, read from their remotes with no checkout. A name is
  * `<repository path>:<revision>[:<path>]`; the repository path is appended to
- * the declaration's `url` to make the remote. A revision is a full commit hash,
- * whose files are written into the cache, all of them, when it is first read.
+ * the declaration's `url` to make the remote. A revision is a full commit hash.
+ * A read of a revision fetches and writes into the cache only the files it
+ * selects.
  */
 
 import { Computable } from "../core/Computable";
 import { FabrError } from "../core/Errors";
-import { FileSet } from "../core/FileSet";
+import { FileSet, FileSource, IFile } from "../core/FileSet";
+import { hashString } from "../core/FSWrapper";
+import { MemoryFile } from "../core/MemoryFS";
 import { Name } from "../core/Name";
 import { ResolvedNode } from "../core/PackageFileSet";
 import { IncompleteRef } from "../core/IncompleteRef";
@@ -42,14 +45,20 @@ import { FILES_OPERATION } from "../model/Constraints";
 import { PluginKey } from "../model/ExecutionContext";
 import { publishesNothingFor } from "../resolver/PackageResolver";
 import { TargetContext } from "../context/index";
-import { GitStore, IGitHost, IGitProgram, objectFormatOf } from "../support/GitStore";
+import { GitStore, IGitHost, IGitProgram, ITreeEntry, objectFormatOf, parseTree, serializeTree } from "../support/GitStore";
 import { RepositoryImplementation } from "./Types";
 
 /** The operations a revision's files are answered under: built with, and read for their files. */
 const GIT_OPERATIONS = new Set(["build", FILES_OPERATION]);
 
-/** The cache tag a revision's files are kept under, by its commit: bump it when what is kept changes. */
-const REVISION_TAG = "git:revision:1";
+/** The cache tag a revision's tree listing is kept under, by its commit: bump it when what is kept changes. */
+const TREE_TAG = "git:tree:1";
+
+/** The name of the listing in its entry. */
+const LISTING = "tree";
+
+/** The cache tag the files a read selects from a revision are kept under, by its commit and the paths selected. */
+const FILES_TAG = "git:files:1";
 
 /** The run's object stores, one per remote and object format. */
 const GIT_STORES = new PluginKey<Map<string, GitStore>>("git-stores");
@@ -126,8 +135,7 @@ export class GitRepository implements Namespace, TargetSource {
 
   /**
    * Get the node of the revision `name` names (`<repository path>:<revision>`):
-   * plain files, the revision's tree, every file of it fetched and kept in the
-   * cache, by its commit, when they are first wanted.
+   * plain files, a source over the revision's tree ({@link RevisionSource}).
    * Rejects where the revision is not a full commit hash, and under an
    * operation other than `build` and `files`.
    */
@@ -152,14 +160,10 @@ export class GitRepository implements Namespace, TargetSource {
       const store = this.storeOf(repository, revision);
       const host = this.hostOf(remoteOf(this.url, repository));
       const origin: ISourcePathStep = { kind: SOURCE_PATH_PROVENANCE, sourcePath: `${this.context.name}:${name}` };
-      /* Named by the commit alone: it names the content, whichever remote it is read from. */
-      const files = (): Computable<FileSet[]> =>
-        this.context
-          .memoize(REVISION_TAG, revision, () =>
-            store.extractTree(revision, host, () => this.context.execution.buildCache.getTemporaryWriteStream())
-          )
-          .then(tree => [new FileSet(tree, origin)]);
-      return Computable.resolve(new ResolvedNode({ key: `git ${revision}`, plain: true, files }, this.context.name));
+      const source = new RevisionSource(this.context, store, host, revision, origin);
+      return Computable.resolve(
+        new ResolvedNode({ key: `git ${revision}`, plain: true, files: () => Computable.resolve([source]) }, this.context.name)
+      );
     });
   }
 
@@ -190,6 +194,83 @@ export class GitRepository implements Namespace, TargetSource {
     return this.context
       .getGlobalRunnable("GIT")
       .then(git => this.context.ensureTree(git).then(tree => ({ argv: toArgv(git.toCommandLine([], { base: tree })), env: git.env })));
+  }
+}
+
+/**
+ * The files of one revision: its tree listed once, and only the files a name
+ * selects fetched and written into the cache. The listing and each selection's
+ * files are kept in the cache by the commit alone, which names the content
+ * whichever remote it is read from, so a later run reads them without git.
+ */
+class RevisionSource implements FileSource {
+  /** The revision's tree, once asked for. */
+  private listing?: Computable<ITreeEntry[]>;
+
+  constructor(
+    private readonly context: TargetContext,
+    private readonly store: GitStore,
+    private readonly host: IGitHost,
+    private readonly commit: string,
+    /** The `source-path` step every file of the revision carries. */
+    private readonly origin: ISourcePathStep
+  ) {}
+
+  /** Get the files `name` selects, extracting only those, each named as `name` names it under `prefix`. */
+  public find(name: Name, prefix?: string): Computable<FileSet> {
+    const selects = name.makeProjector();
+    return this.entries()
+      .then(entries => this.extract(entries.filter(entry => selects(entry.path) !== undefined)))
+      .then(files => files.find(name, prefix));
+  }
+
+  /** Get the file at `path` exactly, extracting it alone, or undefined where the tree has none. */
+  public get(path: string): Computable<IFile | undefined> {
+    return this.entries().then(entries => {
+      const entry = entries.find(each => each.path === path);
+      return entry === undefined ? Computable.resolve(undefined) : this.extract([entry]).then(files => files.getFile(path));
+    });
+  }
+
+  /** Get the revision's tree, listed by the store where the cache does not hold it. */
+  private entries(): Computable<ITreeEntry[]> {
+    let listing = this.listing;
+    if (listing === undefined) {
+      listing = this.context
+        .memoize(TREE_TAG, this.commit, () =>
+          this.store
+            .listTree(this.commit, this.host)
+            .then(entries => new FileSet(new Map([[LISTING, new MemoryFile(serializeTree(entries))]])))
+        )
+        .then(kept => kept.getFile(LISTING)!.getBuffer())
+        .then(parseTree);
+      this.listing = listing;
+      const made = listing;
+      made.catch(() => {
+        if (this.listing === made) {
+          this.listing = undefined;
+        }
+      });
+    }
+    return listing;
+  }
+
+  /** Get the files of `entries`, by their paths, extracted where the cache does not hold them. */
+  private extract(entries: readonly ITreeEntry[]): Computable<FileSet> {
+    if (entries.length === 0) {
+      return Computable.resolve(new FileSet(new Map(), this.origin));
+    }
+    const selected = hashString(
+      entries
+        .map(entry => entry.path)
+        .sort()
+        .join("\0")
+    );
+    return this.context
+      .memoize(FILES_TAG, `${this.commit} ${selected}`, () =>
+        this.store.extractFiles(this.commit, entries, this.host, () => this.context.execution.buildCache.getTemporaryWriteStream())
+      )
+      .then(files => new FileSet(files, this.origin));
   }
 }
 

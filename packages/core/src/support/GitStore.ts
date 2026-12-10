@@ -20,9 +20,9 @@
 /**
  * The object store of one git remote: a bare repository held as a kept work
  * dir of the build cache, used only as a database of the remote's objects.
- * A commit is fetched into it whole, as a shallow clone fetches it, in one
- * pack; file content the store lacks all the same (a commit an earlier
- * version fetched without it) is fetched by object id.
+ * A commit is fetched into it with its trees and no file content, as a
+ * shallow blob-less clone fetches it; the content of the files a read
+ * selects is fetched by object id, in one request per read.
  */
 
 import fs from "fs";
@@ -143,35 +143,34 @@ export class GitStore {
   }
 
   /**
-   * Get the files of `commit`'s tree, each blob streamed into the cache's pool
-   * through a handle `open` makes, with its mode, and each symlink as a link;
-   * submodules are left out. Content the store lacks is fetched first.
+   * Get the files of `entries`, entries of `commit`'s tree, by their paths:
+   * each blob streamed into the cache's pool through a handle `open` makes,
+   * with its mode, and each symlink as a link; submodules are left out. The
+   * content the store lacks is fetched first, in one request.
    */
-  public extractTree(commit: string, host: IGitHost, open: () => IOutputHandle): Computable<FileSet> {
-    return this.listTree(commit, host).then(entries => {
-      const kept = entries.filter(entry => entry.mode !== SUBMODULE_MODE);
-      const byId = new Map<string, ITreeEntry[]>();
-      for (const entry of kept) {
-        byId.set(entry.id, [...(byId.get(entry.id) ?? []), entry]);
-      }
-      const ids = [...byId.keys()];
-      return this.locked(host, git =>
-        this.streamObjects(git, ids, byId, open).then(first =>
-          first.missing.length === 0
-            ? first.files
-            : this.fetchObjects(git, host, first.missing)
-                .then(() => this.streamObjects(git, first.missing, byId, open))
-                .then(second => {
-                  if (second.missing.length > 0) {
-                    throw new FabrError(
-                      `${this.remote.toDisplayString()} did not send ${second.missing.length} of '${commit}'s files`
-                    );
-                  }
-                  return [...first.files, ...second.files];
-                })
-        )
-      ).then(files => new FileSet(new Map(files)));
-    });
+  public extractFiles(commit: string, entries: readonly ITreeEntry[], host: IGitHost, open: () => IOutputHandle): Computable<FileSet> {
+    const byId = new Map<string, ITreeEntry[]>();
+    for (const entry of entries.filter(entry => entry.mode !== SUBMODULE_MODE)) {
+      byId.set(entry.id, [...(byId.get(entry.id) ?? []), entry]);
+    }
+    const ids = [...byId.keys()];
+    if (ids.length === 0) {
+      return Computable.resolve(new FileSet(new Map()));
+    }
+    return this.locked(host, git =>
+      this.streamObjects(git, ids, byId, open).then(first =>
+        first.missing.length === 0
+          ? first.files
+          : this.fetchObjects(git, host, first.missing)
+              .then(() => this.streamObjects(git, first.missing, byId, open))
+              .then(second => {
+                if (second.missing.length > 0) {
+                  throw new FabrError(`${this.remote.toDisplayString()} did not send ${second.missing.length} of '${commit}'s files`);
+                }
+                return [...first.files, ...second.files];
+              })
+      )
+    ).then(files => new FileSet(new Map(files)));
   }
 
   /**
@@ -331,7 +330,7 @@ export class GitStore {
   }
 
   /**
-   * Fetch `commit` with its trees and files where the store lacks it, kept as
+   * Fetch `commit` with its trees, and none of its files, where the store lacks it, kept as
    * `refs/fabr/<commit>`. Rejects where the object is no commit, or the remote
    * does not send it.
    */
@@ -364,7 +363,7 @@ export class GitStore {
               "fetch",
               "--quiet",
               "--depth=1",
-              "--no-filter",
+              "--filter=blob:none",
               "--no-tags",
               "--no-write-fetch-head",
               "--recurse-submodules=no",
@@ -499,6 +498,15 @@ function passedThrough(): Array<[string, string]> {
     const value = process.env[name];
     return value === undefined ? [] : [[name, value] as [string, string]];
   });
+}
+
+/** Write `entries` as `git ls-tree -r -z` writes them, for {@link parseTree} to read back. */
+export function serializeTree(entries: readonly ITreeEntry[]): Buffer {
+  return Buffer.concat(
+    entries.map(entry =>
+      Buffer.from(`${entry.mode} ${entry.mode === SUBMODULE_MODE ? "commit" : "blob"} ${entry.id}\t${entry.path}\0`, "utf8")
+    )
+  );
 }
 
 /** Parse `git ls-tree -r -z` output: `<mode> <type> <id>\t<path>`, each ended by a NUL. Throws on a path that is not UTF-8. */
