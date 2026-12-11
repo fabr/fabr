@@ -231,15 +231,17 @@ function mainPackages(listed: string, module: string): string[] {
  */
 function binariesOf(module: string, mains: readonly string[], suffix: string): Map<string, string> {
   const named = new Map<string, string>();
+  const claimedBy = new Map<string, string>();
   for (const dir of mains) {
     const binary = `${programName(module, dir === "" ? "." : dir)}${suffix}`;
-    const other = named.get(binary);
+    const other = claimedBy.get(binary);
     if (other !== undefined) {
       const shown = (each: string): string => each || "(the root)";
       throw new FabrError(`${module}'s main packages ${shown(other)} and ${shown(dir)} both build a binary named ${binary}`).withHelp(
         "build one of them with a go_program, whose binary is named as the target is"
       );
     }
+    claimedBy.set(binary, dir);
     named.set(binary, dir === "" ? binary : `${dir}${suffix}`);
   }
   return named;
