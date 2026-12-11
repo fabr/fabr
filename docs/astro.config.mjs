@@ -69,9 +69,14 @@ export default defineConfig({
       components: { SocialIcons: "./src/components/HeaderNav.astro" },
       sidebar: [
         { label: "Introduction", link: "/introduction/" },
-        { label: "Quick start (JS/TS)", link: "/quickstart-js/" },
-        { label: "Quick start (Java)", link: "/quickstart-java/" },
-        { label: "Quick start (Go)", link: "/quickstart-go/" },
+        {
+          label: "Quick start",
+          items: [
+            { label: "JavaScript / TypeScript", link: "/quickstart-js/" },
+            { label: "Java", link: "/quickstart-java/" },
+            { label: "Go", link: "/quickstart-go/" },
+          ],
+        },
         {
           label: "Guides",
           items: [

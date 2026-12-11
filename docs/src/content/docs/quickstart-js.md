@@ -8,6 +8,22 @@ runnable. The whole project is a `PROJECT.fabr` file and your sources: there is 
 `tsconfig.json`, test configuration or lockfile to write. To convert a project you already have,
 see [Migrating an npm, Yarn or pnpm project](/guides/migrating-js/).
 
+## Coming from npm, Yarn or pnpm
+
+| With npm, Yarn or pnpm | In fabr |
+|---|---|
+| `package.json` | A `js_package` target in `PROJECT.fabr`, from which the package's `package.json` is generated; see [Publishing](/reference/js/publishing/#the-generated-packagejson). |
+| `dependencies`, `devDependencies` | The target's `deps`, written `@npm:<package>:<version>`, and `test_deps` for what only the tests use; see [Dependencies](/reference/js/dependencies/#coming-from-npm-yarn-or-pnpm). |
+| `peerDependencies` | `provided_deps`, or `optional_provided_deps` for an optional peer. |
+| `npm install`, the lockfile | None: packages are fetched as a build needs them, and the build file alone decides their versions. |
+| Workspaces | A target per package, each usually in its own `BUILD.fabr`; see [Projects with several packages](/guides/multi-package/). |
+| `tsconfig.json` | The `TYPESCRIPT` and `JS_TARGET` settings and flags in `deps`; see [Coming from tsconfig.json](/reference/js/typescript/#coming-from-tsconfigjson). |
+| `npm run build`, `tsc` | `fabr build`. |
+| `npm test` | `fabr test`, with Node.js's test runner, Jest or Vitest; see [Testing](/reference/js/testing/). |
+| `dist/`, `build/` | Nothing written into your project: the output stays in fabr's cache, and `fabr ls`, `cat` and `cp` read it. |
+| Other `package.json` scripts, `npx` | `fabr run`; see [Running your own tools](/guides/tools/). |
+| `npm publish` | A `sync` target; see [Publishing](/reference/js/publishing/). |
+
 ## Install
 
 Fabr needs Node.js 22.19 or later to run, and runs on any platform Node.js does; it is tested on

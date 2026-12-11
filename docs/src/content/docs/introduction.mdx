@@ -1,0 +1,216 @@
+---
+title: Introduction
+description: What fabr is, what it does for your project, and the ideas you need to read a build file.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Fabr is a build tool. It replaces the configuration files and scripts that accumulate around a
+project with one description of what the project produces, and from that it builds, tests and runs
+everything. What it knows about each ecosystem comes from a plugin: fabr ships plugins for
+JavaScript and TypeScript, Java, Go, OCI container images and AWS, and one project can use several
+together, each target using the others' results.
+
+Whatever the language, a repository tends to accumulate configuration per tool and per package:
+a `package.json`, `tsconfig.json` and test configuration for each TypeScript package, a `pom.xml`
+or `build.gradle` per Java module, a `go.mod` per Go module, a lockfile, a wrapper script pinning
+the build tool, and scripts that have to be run in the right order. The same facts end up written
+in several of them, and it is left to you to keep them agreeing, to rebuild what a change affects
+before testing it, and to find out why CI disagrees with your machine.
+
+With fabr you declare each package's sources and dependencies, and the rest follows from that:
+
+- **Every fact stated once.** A dependency's version, the language level you compile for, a
+  package's name and what it requires: each is written in one place, in fabr's build files, and
+  every file a tool needs (`package.json`, `tsconfig.json`, `go.mod`, a POM, a test runner's
+  configuration) is generated from it. A version shared by many packages goes in a
+  [catalog](/reference/js/dependencies/#catalogs) and is named from each, and a setting such as the
+  JavaScript to emit or the Java release to target is set once for the whole project.
+- **Nothing is stale, and nothing runs twice.** Fabr knows exactly which files each step reads.
+  Ask for a package's tests and whatever they depend on is brought up to date first; change one
+  file and only the steps that read it run again. That includes tests: a test run whose inputs
+  haven't changed isn't repeated, on your machine or in CI.
+- **The same result everywhere, with no lockfile.** Dependency versions follow from the build
+  files alone, so there is nothing to drift between machines and nothing to conflict in a merge.
+- **Mistakes surface at build time.** Every build step sees only its declared inputs, in a
+  directory and environment of its own, so a dependency you forgot to declare is an error from the
+  start rather than something that works by accident until an unrelated change breaks it.
+- **Variants without a second configuration.** A release build, ES modules beside CommonJS,
+  classes for an older Java release, a binary for another platform: each is the same targets with
+  a different setting, asked for on the command line or by the package that needs it.
+
+Fabr is under active development. It builds and tests real projects, itself among them, but it is
+young: check [Known limitations](/known-limitations/) before you commit a project to it, and see
+[Getting involved](/contributing/) if you'd like to help. Fabr is free software, licensed under
+GPL-3.0-or-later. None of fabr's code becomes part of what it builds for you.
+
+## The core idea
+
+Most build tools mix three things together: what you want built, how it gets built, and the
+settings for one particular build. Fabr keeps them apart.
+
+- A **target** describes a result you want: its type (`js_package`, `jar_package`, `go_module`,
+  …) and the inputs it is made from. A target says nothing about how it is built.
+- A **rule** is the knowledge of how to do something with a target of a given type: build it,
+  test it, run it. Rules come with fabr and its plugins, and you can
+  [write your own](/guides/rules/) for a layout or a step of your project's.
+- **Configuration** is a set of named settings, such as `BUILD_TYPE` or the platform to build
+  for, applied to a build from outside the targets.
+
+Because a target only describes its inputs, the same declaration is built, tested, run or
+cross-compiled depending on what you ask for, and you never rewrite a target to change how it is
+built.
+
+## What a build file looks like
+
+A project has a `PROJECT.fabr` at its root. It loads plugins, sets configuration and declares
+targets:
+
+<Tabs syncKey="language">
+<TabItem label="JavaScript">
+
+```
+plugin @fabr-build/js;          # load the JavaScript and TypeScript rules
+
+JS_TARGET = es2022-esm;         # configuration: what JavaScript to emit
+
+js_package mylib {              # a target
+  srcs = src:**/*.ts;
+  deps = @npm:lodash:4.17.21;
+  tests = src:**/*.test.ts;
+}
+```
+
+</TabItem>
+<TabItem label="Java">
+
+```
+plugin @fabr-build/java;        # load the Java rules
+
+JVM_TARGET = jvm17;             # configuration: the Java release to compile for
+
+jar_package greeter {           # a target
+  srcs = src/main/java:**/*.java;
+  deps = @mvn:org.apache.commons:commons-text:1.11.0;
+  main_class = com.example.Greeter;
+}
+```
+
+</TabItem>
+<TabItem label="Go">
+
+```
+plugin @fabr-build/go;          # load the Go rules
+
+go_module example.com/hello {   # a target
+  srcs = **/*.go;
+  deps = go1.22 @go:golang.org/x/text:v0.21.0;
+}
+```
+
+</TabItem>
+</Tabs>
+
+```sh
+fabr build <target>     # build it
+fabr test <target>      # build and run its tests
+```
+
+Nothing here says how to compile the sources, run the tests or assemble a package. That knowledge
+is in the plugin's rules. The plugins aren't alternatives: one `PROJECT.fabr` can load several and
+declare targets of each kind that use each other's results, as in
+[A Spring Boot server with a React front end](/examples/spring-boot-react/). A project with several
+packages usually gives each its own `BUILD.fabr`; see
+[Projects with several packages](/guides/multi-package/).
+
+## The same result every time
+
+Fabr treats a build as a function of its inputs: the same sources, build files and settings always
+produce the same output. Three things follow.
+
+- **There are no lockfiles.** Dependency versions are chosen by minimal version selection
+  ([npm](/reference/js/dependencies/#how-versions-are-chosen),
+  [Maven](/reference/java/dependencies/#how-versions-are-chosen),
+  [Go](/reference/go/dependencies/#how-versions-are-chosen)), which depends only on the
+  requirements written in your build files and in the packages you use. Nothing needs recording,
+  so nothing can drift.
+- **The cache is never an input.** Fabr keeps what it has built and downloaded in a cache, and
+  reuses a result whenever the inputs that produced it are unchanged. What it builds stays there,
+  out of your tree, and you list, print or copy it with `fabr ls`, `cat` and `cp`. Deleting the
+  cache, with [`fabr cache purge`](/reference/command-line/#cache-purge), changes how long the next
+  build takes and nothing else. It is at `~/Library/Caches/fabr` on macOS, `~/.cache/fabr` on Linux
+  and `%LOCALAPPDATA%\fabr` on Windows, or wherever `FABR_CACHE_DIR` says; keep it on a local disk
+  rather than a network filesystem.
+
+  Results are found by what went into them, not by where the project is, so every checkout on
+  your machine shares them. A new clone or `git worktree` starts with the dependency versions
+  already chosen, the packages already downloaded and everything unchanged already built: its first
+  `fabr test` reads each source file once and builds only what differs from what any checkout has
+  built before. Keeping several worktrees, one per branch or task, costs almost nothing. (Two
+  builds of the same new change running at once each do the work; see
+  [Known limitations](/known-limitations/#concurrent-fabr-processes-duplicate-work-rather-than-sharing-it).)
+- **The toolchain is an input too.** Fabr downloads the runtimes and compilers your build uses
+  rather than taking whatever is on your `PATH`: the Node.js release your JavaScript tools and tests
+  run on ([`NODE`](/reference/js/dependencies/#the-nodejs-version)), the JDK that compiles and runs
+  Java ([`JDK`](/reference/java/compiling/#the-jdk)) and the Go toolchain
+  ([`GO`](/reference/go/building/#the-go-toolchain)), so switching what your machine has installed
+  doesn't change a build.
+
+One gap remains: the programs a `script` target starts are found on your machine and aren't part
+of that guarantee. See
+[Known limitations](/known-limitations/#programs-a-shell-script-starts-are-not-tracked).
+
+## Terms used in these docs
+
+| Term | Meaning |
+|---|---|
+| **target** | Something that can be built, declared in a build file with a type, a name and its inputs: `js_package mylib { … }`. |
+| **target type** | What kind of thing a target is, and which properties it takes. Core and plugins define the types (`js_package`, `jar_package`, `generate`, `catalog`, …). The keyword that defines one is `targetdef`. |
+| **property** | A named value. Inside a target it is one of the target's inputs (`srcs`, `deps`); at the top of a build file it is a configuration setting (`JS_TARGET`). |
+| **rule** | How to carry out an operation on targets of one type. The most specific rule for the target's type and the current configuration is used. |
+| **operation** | What is being done with a target: `build`, `test` or `run`, or one a plugin adds, such as the Java plugin's `doc`. Each is a command of its own (`fabr test`). Commands that only read what a build makes or chooses, such as `ls`, `cat` and `deps`, aren't operations. |
+| **file set** | A set of named files. Source patterns, built targets and downloaded packages are all file sets, and are referred to the same way. |
+| **flag** | A named switch that describes a target's sources rather than adding a dependency, turned on by listing it in the target's `deps`: `dom` (the code uses the browser DOM), `ts/no_strict_null_checks`, `java17` (the sources are written for Java 17), `go1.22` (the module is written for Go 1.22). The plugin's rules decide what each one means. |
+| **repository** | Somewhere packages or files come from, named with a leading `@` by convention: a registry such as `@npm` (npm) or `@mvn` (Maven Central), a catalog, or one of the other kinds a plugin adds. `@npm:lodash:4.17.21` is a package in one. |
+| **catalog** | A repository you declare yourself, listing dependency versions that are chosen once for every target that uses it: `@pkg:react`. |
+| **constraint** | A setting changed for one reference, written after it: `mylib<BUILD_TYPE=release>` is `mylib` built for release. |
+| **guard** | The same `<NAME=pattern>` notation after a property's name where the property is declared: the declaration applies only in builds whose setting matches, as in `srcs<TARGET=*-linux-*> = …`. |
+| **plugin** | A package that adds target types and rules for an ecosystem or service, such as `@fabr-build/js`, `@fabr-build/java`, `@fabr-build/go`, `@fabr-build/container` or `@fabr-build/aws`. |
+
+[The conceptual model](/guides/concepts/) explains how these fit together.
+
+## Quick start
+
+Each quick start takes you from an empty directory to a package that fabr builds, tests and runs.
+All three install fabr with npm, so you need Node.js 22.19 or later whichever language you use.
+Fabr runs on any platform Node.js does and is tested on macOS, Linux and Windows, though Windows
+has some [rough edges](/known-limitations/#on-windows-processes-file-modes-and-links-fall-short).
+
+- **[TypeScript or JavaScript](/quickstart-js/)**: a TypeScript package with an npm dependency,
+  tests and a runnable program, with no `package.json`, `tsconfig.json` or lockfile to write.
+- **[Java](/quickstart-java/)**: a jar with Maven dependencies, JUnit 5 tests and a `main` class,
+  with no `pom.xml` or `build.gradle` to write and no JDK to install.
+- **[Go](/quickstart-go/)**: a Go module with a dependency from the Go module mirror, tests and a
+  program, with no `go.mod` or `go.sum` to write and no Go toolchain to install.
+
+To convert a project you already have, see
+[Migrating an npm, Yarn or pnpm project](/guides/migrating-js/) or
+[Migrating a Maven or Gradle project](/guides/migrating-java/).
+
+## Where to go next
+
+- **[Conceptual model](/guides/concepts/)**: file sets, properties, and building one target in
+  several configurations.
+- **Guides**: [projects with several packages](/guides/multi-package/),
+  [migrating an npm, Yarn or pnpm project](/guides/migrating-js/),
+  [migrating a Maven or Gradle project](/guides/migrating-java/),
+  [running your own tools](/guides/tools/), [watch mode and dev servers](/guides/watch/),
+  [VS Code support](/guides/vscode/), [continuous integration](/guides/ci/),
+  [auditing dependencies](/guides/auditing/) and [writing your own rules](/guides/rules/).
+- **Reference**: the [command line](/reference/command-line/), the
+  [language syntax](/reference/syntax/), the [core targets and
+  configuration](/reference/standard-rules/), and a section for each plugin:
+  [JavaScript](/reference/js/dependencies/), [Java](/reference/java/dependencies/),
+  [Go](/reference/go/dependencies/), [containers](/reference/container/images/) and
+  [AWS](/reference/aws/accounts/).
+- **[Writing a plugin](/developer/writing-a-plugin/)**: add target types and rules of your own.
