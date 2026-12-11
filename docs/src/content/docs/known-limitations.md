@@ -39,7 +39,7 @@ Your project can't be converted as it stands if it relies on any of these.
   `GOPRIVATE` makes `go` do; see [Private modules](/reference/go/dependencies/#private-modules).
 - **Workspaces** (`go.work`) and **`tool` directives**; see
   [Building and running](/reference/go/building/#known-issues).
-- **Flags for `go build` and `go test`**, such as `-tags`, `-ldflags=-X`, `-race` or `-short`; see
+- **Flags for `go build` and `go test`**, such as `-ldflags=-X`, `-race` or `-short`; see
   [Building and running](/reference/go/building/#known-issues) and
   [Testing](/reference/go/testing/#known-issues).
 

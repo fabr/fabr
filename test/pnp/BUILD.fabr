@@ -1,0 +1,18 @@
+# The PnP resolvers checked against each other: fabr's TypeScript PnpResolver
+# against Yarn's own runtime, and the Go port (packages/pnp-go) against the
+# TypeScript one, over the scenarios of PnPScenarios.ts.
+
+plugin @fabr-build/go;
+
+# Answers queries of a PnP table on stdin through the Go port.
+go_program pnpquery {
+  srcs = ./pnpquery:*.go;
+  deps = pnp go1.27;
+}
+
+js_test pnp_conformance {
+  tests = ./*.test.ts;
+  deps = ./PnPScenarios.ts @fabr-build/core @fabr-build/js @fabr-build/js-tools
+         @pkg:@yarnpkg/pnp @pkg:@yarnpkg/fslib @pkg:@types/node chai jest_types;
+  resources = pnpquery:* -> bin/*;
+}

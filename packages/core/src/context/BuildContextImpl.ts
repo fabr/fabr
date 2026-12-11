@@ -61,6 +61,7 @@ import {
 } from "../rules/Types";
 import { compatibilityReader } from "../resolver/Compatibility";
 import {
+  BUILD_OPERATION,
   FILES_OPERATION,
   COMPATIBILITY_OPERATION,
   Constraints,
@@ -108,6 +109,7 @@ import {
   IConflictSource,
   RequirementResolutionError,
   toError,
+  toleratingFailure,
 } from "../core/Errors";
 import { hasTestFailures } from "../support/TestResult";
 import { createPipelineAction, stagePipeline } from "../core/PipelineAction";
@@ -2305,13 +2307,14 @@ export class BuildContextImpl implements InternalBuildContext {
    * Select a rule for the declared target `target`, of `type`, where no rule
    * of its type applies: the rule of the target it is made from, with a
    * context reading that target's properties and resolving itself as `target`
-   * (see {@link contextAs}). The target it is made from is what the reference
-   * its one `extends` source was resolved for names when looked up again here:
-   * where that source is a version a reader chose, the target the reader here
-   * states it is. @return undefined where `target` is not a declared target, no rule
-   * of `type` applies under `build`, `extends` holds other than one source,
-   * that source names no declaration or synthetic target here, or no rule of
-   * that target's own type applies (default rules are not tried).
+   * (see {@link contextAs}). The target it is made from is found under
+   * `build` ({@link madeFromUnder}), or, where it is made from nothing there
+   * (a Go module's version, which is a package under `sources` alone), under
+   * the first other operation `type` has a rule for, by name, under which it
+   * is: one under which resolving it fails is passed over.
+   * @return undefined where `target` is not a declared target, no rule of
+   * `type` applies under `build`, or it is made from nothing under any of
+   * those operations.
    */
   private extendedRule(
     type: string,
@@ -2320,13 +2323,46 @@ export class BuildContextImpl implements InternalBuildContext {
     if (!(target instanceof DeclaredTargetContext)) {
       return Computable.resolve(undefined);
     }
+    const others = this.model.getOperations(type).filter(operation => operation !== "build" && /^[\w-]+$/.test(operation));
+    const tryOthers = (
+      remaining: readonly string[]
+    ): Computable<{ context: DeclaredTargetContext | SyntheticTargetContext; rule: SelectableRule } | undefined> =>
+      remaining.length === 0
+        ? Computable.resolve(undefined)
+        : this.madeFromUnder(type, target, remaining[0])
+            .catch(toleratingFailure(undefined))
+            .then(found => found ?? tryOthers(remaining.slice(1)));
     return this.getContextWithOverrides(BUILD_OVERRIDE)
+      .selectRule(type, target)
+      .then(({ rule }) =>
+        rule === undefined ? undefined : this.madeFromUnder(type, target, "build").then(found => found ?? tryOthers(others))
+      );
+  }
+
+  /**
+   * Select the rule of the target the declared target `target`, of `type`, is
+   * made from under `operation`, with the context it runs in (see
+   * {@link extendedRule}): what the reference its one `extends` source was
+   * resolved for there names when looked up again here, where that source is
+   * a version a reader chose, the target the reader here states it is.
+   * @return undefined where no rule of `type` applies under `operation`,
+   * `extends` holds other than one source, that source names no declaration
+   * or synthetic target here, or no rule of that target's own type applies
+   * (default rules are not tried).
+   */
+  private madeFromUnder(
+    type: string,
+    target: DeclaredTargetContext,
+    operation: string
+  ): Computable<{ context: DeclaredTargetContext | SyntheticTargetContext; rule: SelectableRule } | undefined> {
+    const override = Constraints.of({ [BUILD_OPERATION]: operation });
+    return this.getContextWithOverrides(override)
       .selectRule(type, target)
       .then(({ rule }) =>
         rule === undefined
           ? undefined
           : target
-              .resolveSelfWithOverrides(BUILD_OVERRIDE)
+              .resolveSelfWithOverrides(override)
               .then(([self, ...rest]) => (rest.length === 0 && self instanceof TargetRef ? self.resolveTarget() : undefined))
               .then(self => {
                 const extended = self === undefined ? [] : (ownRequirements(self)?.entries.get(EXTENDS_KEY) ?? []);

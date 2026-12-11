@@ -1,0 +1,58 @@
+diff --git a/internal/bundled/bundled.go b/internal/bundled/bundled.go
+index 3007f55..37f5ca7 100644
+--- a/internal/bundled/bundled.go
++++ b/internal/bundled/bundled.go
+@@ -7,6 +7,7 @@ import (
+ 	"sync"
+ 	"testing"
+ 
++	"github.com/microsoft/TypeScript/tsc/internal/repo"
+ 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
+ 	"github.com/microsoft/TypeScript/tsc/internal/vfs"
+ )
+@@ -38,7 +39,8 @@ var bundledSourceDir = sync.OnceValue(func() tspath.RootedDirectoryPath {
+ 	}
+ 	filename = filepath.FromSlash(filename)
+ 	if !filepath.IsAbs(filename) {
+-		panic("bundled: source directory cannot be found when built with -trimpath")
++		// Built with -trimpath: find the package from the repository root.
++		return tspath.RootedDirectoryPathFromAbsolute(filepath.Join(repo.RootPath(), "internal", "bundled"))
+ 	}
+ 	return tspath.RootedDirectoryPathFromAbsolute(filepath.Dir(filename))
+ })
+diff --git a/internal/repo/paths.go b/internal/repo/paths.go
+index 3109bba..00fa55c 100644
+--- a/internal/repo/paths.go
++++ b/internal/repo/paths.go
+@@ -15,17 +15,24 @@ var rootPath = sync.OnceValue(func() string {
+ 	}
+ 	filename = filepath.FromSlash(filename) // runtime.Caller always returns forward slashes; https://go.dev/issues/3335, https://go.dev/cl/603275
+ 
++	var dir string
+ 	if strings.HasPrefix(filename, "github.com/") {
+-		panic("repo root cannot be found when built with -trimpath")
+-	}
+-
+-	if !filepath.IsAbs(filename) {
+-		panic(filename + " is not an absolute path")
++		// Built with -trimpath: the source path is gone, so search up from the
++		// working directory, which `go test` sets to the package's directory.
++		wd, err := os.Getwd()
++		if err != nil {
++			panic("repo root cannot be found when built with -trimpath: " + err.Error())
++		}
++		dir = wd
++	} else {
++		if !filepath.IsAbs(filename) {
++			panic(filename + " is not an absolute path")
++		}
++		dir = filepath.Dir(filename)
+ 	}
+ 
+-	root := filepath.VolumeName(filename) + string(filepath.Separator)
++	root := filepath.VolumeName(dir) + string(filepath.Separator)
+ 
+-	dir := filepath.Dir(filename)
+ 	for {
+ 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+ 			return dir

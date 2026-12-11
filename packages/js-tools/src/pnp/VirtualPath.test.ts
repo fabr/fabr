@@ -20,38 +20,44 @@ import * as os from "os";
 import * as path from "path";
 import { isVirtual, realpathKeepingVirtual, resolveVirtual, virtualLocation } from "./VirtualPath";
 
+/* The cases live in the repository's test/pnp/virtual-paths.json, which the
+ * Go port in packages/pnp-go runs too; its `about` describes the format. */
+
+/** The case file: the checks grouped as tests. */
+interface ICases {
+  groups: Array<{ it: string; cases: Array<{ host: "posix" | "win32"; path: string; expect: string }> }>;
+}
+
+/** The case file: the nearest test/pnp/virtual-paths.json above this test,
+ * the repository's own or the copy staged with the tests. */
+const CASES_FILE = "test/pnp/virtual-paths.json";
+
+/** @return the path of the case file, searching up from `dir`. */
+function findCases(dir: string): string {
+  const candidate = path.join(dir, CASES_FILE);
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
+  const parent = path.dirname(dir);
+  if (parent === dir) {
+    throw new Error(`${CASES_FILE} is not above ${__dirname}`);
+  }
+  return findCases(parent);
+}
+
+const cases = JSON.parse(fs.readFileSync(findCases(__dirname), "utf8")) as ICases;
+
 describe("resolveVirtual", () => {
-  it("maps the spec's example", () => {
-    expect(resolveVirtual("/path/to/some/folder/__virtual__/a0b1c2d3/0/subpath/to/file.dat")).to.equal(
-      "/path/to/some/folder/subpath/to/file.dat"
-    );
-  });
+  for (const group of cases.groups) {
+    it(group.it, () => {
+      for (const each of group.cases) {
+        expect(resolveVirtual(each.path, path[each.host]), each.path).to.equal(each.expect);
+      }
+    });
+  }
 
-  it("steps up n directories", () => {
-    expect(resolveVirtual("/a/b/__virtual__/ff/2/c/d")).to.equal("/c/d");
-    expect(resolveVirtual("/a/b/c/__virtual__/ff/1/d")).to.equal("/a/b/d");
-  });
-
-  it("accepts a name-prefixed hash and the $$virtual spelling", () => {
-    expect(resolveVirtual("/a/b/__virtual__/pkg-ff00/0/c")).to.equal("/a/b/c");
-    expect(resolveVirtual("/a/b/$$virtual/ff00/0/c")).to.equal("/a/b/c");
-  });
-
-  it("leaves a plain path, and a malformed virtual one, as written", () => {
-    expect(resolveVirtual("/a/b/c")).to.equal("/a/b/c");
-    expect(resolveVirtual("/a/b/__virtual__/nothex/0/c")).to.equal("/a/b/__virtual__/nothex/0/c");
-    expect(resolveVirtual("/a/b/__virtual__/ff/x/c")).to.equal("/a/b/__virtual__/ff/x/c");
-  });
-
-  it("resolves nested virtual segments in turn", () => {
-    expect(resolveVirtual("/a/__virtual__/ff/0/b/__virtual__/ee/0/c")).to.equal("/a/b/c");
-  });
-
-  it("answers a Windows path in the spelling it was written in", () => {
+  it("tells a virtual path from a plain one, and makes one, on Windows", () => {
     const win = path.win32;
-    expect(resolveVirtual("C:\\w\\.fabr-tree\\__virtual__\\ff\\0\\abc\\lib\\x.js", win)).to.equal("C:\\w\\.fabr-tree\\abc\\lib\\x.js");
-    expect(resolveVirtual("C:/w/.fabr-tree/__virtual__/ff/0/abc/lib/x.js", win)).to.equal("C:/w/.fabr-tree/abc/lib/x.js");
-    expect(resolveVirtual("\\\\srv\\share\\w\\__virtual__\\ff\\1\\abc", win)).to.equal("\\\\srv\\share\\abc");
     expect(isVirtual("c:/w/lib/x.js", win)).to.equal(false);
     expect(virtualLocation("C:\\w\\.fabr-tree\\abc", "ff", win)).to.equal("C:\\w\\.fabr-tree\\__virtual__\\ff\\0\\abc");
     expect(realpathKeepingVirtual("C:\\w\\link\\__virtual__\\ff\\0\\abc", base => `${base}-real`, win)).to.equal(
@@ -63,11 +69,6 @@ describe("resolveVirtual", () => {
     const asked: string[] = [];
     realpathKeepingVirtual("C:\\__virtual__\\ff\\0\\abc", base => (asked.push(base), base), path.win32);
     expect(asked).to.deep.equal(["C:\\"]);
-  });
-
-  it("reads a backslash in a POSIX path as part of a file name", () => {
-    expect(resolveVirtual("/w/pkg/a\\b.js", path.posix)).to.equal("/w/pkg/a\\b.js");
-    expect(resolveVirtual("/w/__virtual__/ff/0/abc/a\\b.js", path.posix)).to.equal("/w/abc/a\\b.js");
   });
 
   it("inverts virtualLocation", () => {

@@ -292,7 +292,7 @@ export function makeTsConfig(
 const REWRITES_FILE = "rewrite-imports.json";
 
 /** The driver flag naming that document; must match the driver's own
- * REWRITES_FLAG (tsc-driver.ts). */
+ * REWRITES_FLAG (js-tools' tscDriver/Ts6Compile.ts, and tsfabr's). */
 const REWRITES_FLAG = "--rewrite-imports";
 
 /** Where the names of the `resources` files are staged, and the driver flag

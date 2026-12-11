@@ -48,7 +48,7 @@ import { BuildCache } from "../core/BuildCache";
 import { Name } from "../core/Name";
 import { ResolvedRequirements, TargetContext } from "../context/index";
 import type { InternalBuildContext } from "../context/BuildContext";
-import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, FILES_OPERATION, RUN_OVERRIDE } from "../model/Constraints";
+import { BUILD_OPERATION, BUILD_OVERRIDE, Constraints, FILES_OPERATION, RUN_OVERRIDE, SOURCES_OVERRIDE } from "../model/Constraints";
 import { BuildModel } from "../model/BuildModel";
 import { ExecutionContext } from "../model/ExecutionContext";
 import { parseBuildString, parseName } from "../model/Parser";
@@ -344,6 +344,15 @@ describe("CatalogRepository (through the model)", () => {
       this.materialized.push(pkg);
       this.fetched.push(`${pkg}@${versionToString(version)}`);
       return Computable.resolve(new PackageFileSet(new Map([[`${pkg}/data.txt`, contentOf(pkg)]]), pkg, versionToString(version)));
+    }
+  }
+
+  /** A backing reader whose versions are packages under `sources` alone, as a
+   * Go module proxy's are: under any other operation a version is a
+   * `test_sourced` target. */
+  class SourcedRepo extends BackingRepo {
+    public getTarget(name: string): SyntheticTarget | undefined {
+      return this.operation === "sources" ? undefined : { type: "test_sourced", name: `@src:${name}`, properties: {} };
     }
   }
 
@@ -744,6 +753,32 @@ describe("CatalogRepository (through the model)", () => {
         return RunnableFileSet.forEntry(built, "data.txt", [], new HostLink("node", process.execPath));
       }),
   });
+  /* A package of one file, `data.txt`, holding its name, under `sources` alone, as a Go module is. */
+  const sourcedRule: RuleDefinition = defineRule({
+    type: "test_sourced",
+    properties: { BUILD_OPERATION: "sources" },
+    requirements: context => Computable.resolve({ result: { package: context.name, format: CAT_FORMAT } }),
+    evaluateResolved: context =>
+      Computable.resolve(packageCarrying(context.name, new Map([["data.txt", MemoryFile.from(context.name)]]), [])),
+  });
+  /* What a `test_sourced` target builds: files, no package. */
+  const sourcedBuildRule: RuleDefinition = defineRule({
+    type: "test_sourced",
+    properties: { BUILD_OPERATION: "build" },
+    requirements: () => ({ build: {}, result: "files" }),
+    evaluateResolved: context => Computable.resolve(new FileSet(new Map([["built.txt", MemoryFile.from(context.name)]]))),
+  });
+  /* What a `test_sourced` target is under `run`: the program of its sources. */
+  const sourcedRunRule: RuleDefinition = defineRule({
+    type: "test_sourced",
+    properties: { BUILD_OPERATION: "run" },
+    requirements: context => ({ run: { pkg: context.getPackageSelf(SOURCES_OVERRIDE) } }),
+    evaluateMaterialized: (_context, { pkg }) => {
+      const sources = pkg.find((source): source is PackageFileSet => source instanceof PackageFileSet)!;
+      const [entry] = [...sources].map(([name]) => name);
+      return RunnableFileSet.forEntry(sources, entry, [], new HostLink("node", process.execPath));
+    },
+  });
   /* A type with a rule under `build` alone. */
   const buildOnlyRule: RuleDefinition = {
     type: "test_buildonly",
@@ -806,6 +841,7 @@ describe("CatalogRepository (through the model)", () => {
         filesOfRule,
         bothRule,
         { type: "patched", properties: { [BUILD_OPERATION]: "build" }, ...patched },
+        { type: "patched", properties: { [BUILD_OPERATION]: "sources" }, ...patched },
         passRule,
         subRule,
         builtRule,
@@ -817,6 +853,9 @@ describe("CatalogRepository (through the model)", () => {
         driftRule,
         taggedRule,
         taggedRunRule,
+        sourcedRule,
+        sourcedBuildRule,
+        sourcedRunRule,
       ],
       repositories: [
         {
@@ -825,6 +864,11 @@ describe("CatalogRepository (through the model)", () => {
             Computable.resolve(context.operation === "build" ? backing(context.name) : operationView(backing(context.name), context)),
         },
         { type: "lookup_repo", provider: (context: TargetContext) => Computable.resolve(new LookupRepo(context)) },
+        {
+          type: "sourced_repo",
+          provider: (context: TargetContext) =>
+            Computable.resolve(operationView(new SourcedRepo(`${context.name}#${++instances}`), context)),
+        },
         catalogRepositoryRegistration,
       ],
     },
@@ -866,6 +910,8 @@ describe("CatalogRepository (through the model)", () => {
     "targetdef test_buildonly { }\n" +
     "targetdef test_docofbuild { }\n" +
     "targetdef test_tagged { tag = STRING; }\n" +
+    "targetdef test_sourced { }\n" +
+    "targetdef sourced_repo { }\n" +
     "targetdef test_drift { deps = PACKAGES; }\n" +
     "targetdef patched { srcs = REQUIRED PACKAGES; patches = FILES; run = COMMAND; env = MAP; fixes = STRING; }\n";
 
@@ -1887,6 +1933,28 @@ describe("CatalogRepository (through the model)", () => {
       expect(taggedRuns).to.deep.equal(["p original"]);
       expect(taggedReports).to.deep.equal(["p as p"]);
       expect(await Promise.resolve(lastTool!.getFile("data.txt")!.readString())).to.equal("base, patched");
+    });
+
+    it("runs a patched version with the rules of the target the version is, where it is a package only under sources", async () => {
+      const model = build(
+        "sourced_repo @src { }\ntest_patch fix { }\npatched p { srcs = @src:foo:1.0.0; patches = fix; }\ntest_run a { tool = p; }\n"
+      );
+      patchTexts.set(
+        "fix",
+        [
+          "--- a/foo/data.txt",
+          "+++ b/foo/data.txt",
+          "@@ -1 +1 @@",
+          "-foo",
+          "\\ No newline at end of file",
+          "+foo, patched",
+          "\\ No newline at end of file",
+          "",
+        ].join("\n")
+      );
+      await model.getConfig(Constraints.of({}), execution).materialize(writtenOnCommandLine("a"));
+      expect(lastTool).to.be.instanceOf(RunnableFileSet);
+      expect(await Promise.resolve(lastTool!.getFile("foo/data.txt")!.readString())).to.equal("foo, patched");
     });
 
     it("reads the properties of a catalog's member a patched target is made from, through the reference the catalog holds", async () => {

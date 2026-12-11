@@ -53,6 +53,7 @@ import {
   writeFileSet,
 } from "@fabr-build/core";
 import { toLcov } from "./GoCoverage";
+import { programName } from "./GoProtocol";
 import { toGoTestReport } from "./GoTestReport";
 
 /**
@@ -151,12 +152,111 @@ function stageGoRun(action: BuildAction, ctx: ActionContext, report: ITaskReport
     }));
 }
 
+/** Where, within the work directory, `go build` writes the binaries. */
+const BINARY_DIR = ".fabr-bin";
+
+/** Where, within the work directory, `go list` writes the import paths of the module's main packages. */
+const MAIN_PACKAGES_FILE = ".go-main-packages.txt";
+
+/**
+ * Build with `go build`: first ask `go list`, with the same environment and
+ * flags, for the main module's main packages (`./...`, so as the build's tags
+ * and target platform select them), then build the one package `main` names
+ * to `binary`, or every package of the module, its main packages' binaries
+ * collected each at its package's directory (the root package's at its
+ * program name). Fails where `main` names no main package, and where two main
+ * packages build binaries of one name.
+ */
 function runGoBuild(action: BuildAction, ctx: ActionContext, report: ITaskReport): Computable<BuildResult> {
-  const output = stringConfig(action, "output");
-  return stageGoRun(action, ctx, report)
-    .then(({ command, args, env }) => execute(ctx.processLimit, ctx.socket, command, args, ctx.workDir, env, report))
-    .then(() => ctx.admit(report, () => getResultFileSet(ctx.workDir, output)))
-    .then(result => ({ result }));
+  const module = stringConfig(action, "module");
+  const main = stringConfig(action, "main", "");
+  const binary = stringConfig(action, "binary", "");
+  /* The build flags, which `go list` takes too. */
+  const flags = stringListConfig(action, "flags");
+  return stageGoRun(action, ctx, report).then(({ command, args, env }) => {
+    const run = (more: readonly string[]): Computable<void> =>
+      execute(ctx.processLimit, ctx.socket, command, [...args, "build", ...flags, ...more], ctx.workDir, env, report);
+    return executePipeline(
+      ctx.processLimit,
+      ctx.socket,
+      [
+        {
+          argv: [command, ...args, "list", "-e", "-f", '{{if eq .Name "main"}}{{.ImportPath}}{{end}}', ...flags, "./..."],
+          stdoutFile: MAIN_PACKAGES_FILE,
+        },
+      ],
+      ctx.workDir,
+      () => ctx.createOutput(),
+      undefined,
+      report,
+      new Map(Object.entries(env))
+    )
+      .then(() => mainPackages(fs.readFileSync(path.join(ctx.workDir, MAIN_PACKAGES_FILE), "utf8"), module))
+      .then(mains => {
+        if (main !== "") {
+          checkMainPackage(module, main, mains);
+          return run(["-o", `${BINARY_DIR}/${binary}`, main])
+            .then(() => ctx.admit(report, () => getResultFileSet(ctx.workDir, `${BINARY_DIR}:${binary}`)))
+            .then(result => ({ result }));
+        }
+        const windows = env.GOOS === "windows";
+        const named = binariesOf(module, mains, windows ? ".exe" : "");
+        /* With no main package `-o` is refused: the build then only compiles, and yields no binary. */
+        return run(mains.length === 0 ? ["./..."] : ["-o", `${BINARY_DIR}/`, "./..."])
+          .then(() => ctx.admit(report, () => getResultFileSet(ctx.workDir, `${BINARY_DIR}:*`)))
+          .then(binaries => ({ result: binaries.remap(name => named.get(name)) }));
+      });
+  });
+}
+
+/**
+ * @return the directories of the main packages `listed` names, `go list`'s
+ * output (an import path a line, a blank line for each other package), within
+ * `module` (the main module's path): `""` for its root.
+ */
+function mainPackages(listed: string, module: string): string[] {
+  return listed
+    .split("\n")
+    .map(line => line.trim())
+    .filter(line => line !== "")
+    .map(importPath => (importPath === module ? "" : importPath.substring(module.length + 1)))
+    .sort();
+}
+
+/**
+ * @return each binary `go build -o <dir>/` writes for the main packages in
+ * `mains` of `module`, named by its program name with `suffix`, mapped to the
+ * name it is collected under: its package's directory, the root package's
+ * its own name. Throws where two build binaries of one name.
+ */
+function binariesOf(module: string, mains: readonly string[], suffix: string): Map<string, string> {
+  const named = new Map<string, string>();
+  for (const dir of mains) {
+    const binary = `${programName(module, dir === "" ? "." : dir)}${suffix}`;
+    const other = named.get(binary);
+    if (other !== undefined) {
+      const shown = (each: string): string => each || "(the root)";
+      throw new FabrError(`${module}'s main packages ${shown(other)} and ${shown(dir)} both build a binary named ${binary}`).withHelp(
+        "build one of them with a go_program, whose binary is named as the target is"
+      );
+    }
+    named.set(binary, dir === "" ? binary : `${dir}${suffix}`);
+  }
+  return named;
+}
+
+/** Check that `main`, a `go build` package argument (`.` or `./<dir>`), names
+ * one of `mains`, the directories of `module` holding a main package. Throws
+ * where it does not. */
+function checkMainPackage(module: string, main: string, mains: readonly string[]): void {
+  const dir = main === "." ? "" : main.substring("./".length);
+  if (mains.includes(dir)) {
+    return;
+  }
+  const shown = (each: string): string => (each === "" ? "the module's root" : each);
+  throw new FabrError(`${module} has no main package in ${shown(dir)}`).withHelp(
+    mains.length === 0 ? `${module} has no main package to build` : `its main packages are in ${mains.map(shown).join(", ")}`
+  );
 }
 
 /** Where `go test -json` writes its events, in the work directory. */
@@ -252,7 +352,7 @@ export function createGoTestAction(
 }
 
 /* Bump the version when what the step does changes. */
-const GO_BUILD_STEP: IBuildActionDefinition = { id: "go:build", version: 1, run: runGoBuild };
+const GO_BUILD_STEP: IBuildActionDefinition = { id: "go:build", version: 2, run: runGoBuild };
 
 /**
  * @return the `go build` flags `buildType` (`BUILD_TYPE`) asks for: under
@@ -265,19 +365,45 @@ export function buildTypeFlags(buildType: string): string[] {
 }
 
 /**
- * @return the action building with `argv` (the `go` command and its `build`
- * arguments) in a work directory holding `files`, under `env` (each
- * `NAME=value`) beside the step's own environment, and collecting `output`.
+ * @return the `go` flag giving the build tags `tags` (`GO_TAGS`: names
+ * separated by spaces or commas), sorted, or none where it names none.
+ */
+export function tagFlags(tags: string): string[] {
+  const names = [...new Set(tags.split(/[\s,]+/).filter(name => name !== ""))].sort();
+  return names.length === 0 ? [] : [`-tags=${names.join(",")}`];
+}
+
+/** @return the `go build` flags `buildType` (`BUILD_TYPE`) and `tags`
+ * (`GO_TAGS`) ask for: {@link buildTypeFlags}, then {@link tagFlags}. */
+export function buildFlags(buildType: string, tags: string): string[] {
+  return [...buildTypeFlags(buildType), ...tagFlags(tags)];
+}
+
+/**
+ * @return the action building `module` (the main module's path) with `argv`
+ * (the `go` command) and the build flags `flags` in a work directory holding
+ * `files`, under `env` (each `NAME=value`) beside the step's own environment:
+ * where `program` is given, the main package `program.main` (`.` or
+ * `./<dir>`) to the binary `program.binary`, otherwise every package of the
+ * module, each main package's binary at its package's directory.
  */
 export function createGoBuildAction(
   files: FileSet,
   argv: readonly RunnableArgument[],
+  flags: readonly string[],
   env: ReadonlyArray<readonly [string, string]>,
-  output: string
+  module: string,
+  program?: { readonly main: string; readonly binary: string }
 ): BuildAction {
   return new BuildAction(
     GO_BUILD_STEP,
     { files },
-    { argv, output, env: [...BUILD_ENVIRONMENT, ...env].map(([name, value]) => `${name}=${value}`) }
+    {
+      argv,
+      flags: ["-trimpath", "-buildvcs=false", ...flags],
+      module,
+      ...(program === undefined ? {} : { main: program.main, binary: program.binary }),
+      env: [...BUILD_ENVIRONMENT, ...env].map(([name, value]) => `${name}=${value}`),
+    }
   );
 }

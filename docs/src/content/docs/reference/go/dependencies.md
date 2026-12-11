@@ -74,8 +74,9 @@ require (
 A module of your project has no version, so it is required at the placeholder version
 `v0.0.0-00010101000000-000000000000`.
 
-Fabr refuses a `go.mod` in `srcs`, since the target already states everything it would; the
-build fails with `<module>'s srcs hold a go.mod, which the module writes itself`.
+A `go.mod` at the root of `srcs` is ignored, as are `go.sum`, `go.work` and `go.work.sum` there,
+since the target already states everything they would: the module path is the target's name, the
+`go` line a `go<version>` flag and the requirements the modules in `deps`.
 
 To see the `go.mod` fabr writes, read it from the module's sources:
 

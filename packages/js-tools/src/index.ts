@@ -45,3 +45,5 @@ export * as CoverageDriver from "./coverageDriver/coverage-driver";
 export * as PostcssDriver from "./cssDriver/postcss-driver";
 export * as SassDriver from "./cssDriver/sass-driver";
 export * as TscDriver from "./tscDriver/tsc-driver";
+export * as Ts6Compile from "./tscDriver/Ts6Compile";
+export * as Ts7Compile from "./tscDriver/Ts7Compile";

@@ -1,0 +1,33 @@
+diff --git a/internal/compiler/checkfiles.go b/internal/compiler/checkfiles.go
+new file mode 100644
+--- /dev/null
++++ b/internal/compiler/checkfiles.go
+@@ -0,0 +1,28 @@
++package compiler
++
++import (
++	"context"
++
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++)
++
++// GetSemanticDiagnosticsOfFiles returns the semantic diagnostics of each of
++// files, in their order, as GetSemanticDiagnostics returns one file's: checked
++// together, one task per checker over the files associated with it, as the
++// whole program is checked. A file whose checking is skipped has none.
++func (p *Program) GetSemanticDiagnosticsOfFiles(ctx context.Context, files []*ast.SourceFile) [][]*ast.Diagnostic {
++	checked := make([]*ast.SourceFile, 0, len(files))
++	indices := make([]int, 0, len(files))
++	for i, file := range files {
++		if !p.SkipTypeChecking(file, false) {
++			checked = append(checked, file)
++			indices = append(indices, i)
++		}
++	}
++	collected := p.collectCheckerDiagnosticsFromFiles(ctx, checked, p.getSemanticDiagnosticsWithChecker)
++	diagnostics := make([][]*ast.Diagnostic, len(files))
++	for i, index := range indices {
++		diagnostics[index] = filterAndSortDiagnostics(collected[i])
++	}
++	return diagnostics
++}

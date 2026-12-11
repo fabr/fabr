@@ -1,0 +1,171 @@
+# tsfabr: the `typescript` package of a TypeScript 7 release, built from the
+# release's sources, its compiler from their Go module. Published as
+# @fabr-build/tsfabr, with a package per platform holding the compiler, as
+# `typescript` is.
+
+plugin @fabr-build/go;
+
+# The commit of microsoft/TypeScript tsfabr is built from: the one its
+# `typescript` 7.1.1-rc package was built from. Its `tsc/` is the Go module
+# `github.com/microsoft/TypeScript/tsc`, and its `packages/typescript/` the
+# `typescript` package.
+TSFABR_COMMIT = 75280642094620aaa7fa01077be1f456d0178655;
+TSFABR_SOURCE = @github:microsoft/TypeScript:${TSFABR_COMMIT};
+
+# The `typescript` package's files at the commit.
+TS_SRC = TSFABR_SOURCE:packages/typescript:**;
+
+# The version tsfabr is published at.
+TSFABR_VERSION = 7.1.1-rc.fabr.0;
+
+# The module's files with tsfabr's patches applied.
+patched tsc-sources {
+  srcs = TSFABR_SOURCE:tsc/** -> **;
+  patches = patches:*.patch;
+}
+
+# The patched module. Its requirements are those of `tsc/go.mod` at the commit.
+go_module github.com/microsoft/TypeScript/tsc {
+  srcs = tsc-sources;
+  deps = go1.27
+         @go:github.com/Microsoft/go-winio:v0.6.4
+         @go:github.com/google/go-cmp:v0.7.0
+         @go:github.com/klauspost/compress:v1.20.5
+         @go:github.com/mackerelio/go-osstat:v0.2.8
+         @go:github.com/peter-evans/patience:v0.3.0
+         @go:github.com/zeebo/xxh3:v1.1.0
+         @go:golang.org/x/sync:v0.25.0
+         @go:golang.org/x/sys:v0.50.0
+         @go:golang.org/x/term:v0.48.0
+         @go:golang.org/x/text:v0.44.0
+         @go:gotest.tools/v3:v3.5.2
+         @go:github.com/klauspost/cpuid/v2:v2.2.10
+         @go:github.com/matryer/moq:v0.8.1
+         @go:github.com/pmezard/go-difflib:v1.0.1-0.20181226105442-5d4384ee4fb2
+         @go:golang.org/x/mod:v0.43.0
+         @go:golang.org/x/tools:v0.53.0;
+}
+
+# fabr's own program, over the patched compiler's `api` package: the module
+# whose `cmd/tsfabr` is the compiler tsfabr-platform ships, and whose tests are
+# the program's own. The emit corrections' cases are shared with js-tools' tsc
+# driver's tests.
+go_module tsfabr {
+  srcs = ./go:**/*.go;
+  deps = go1.27 github.com/microsoft/TypeScript/tsc! pnp @go:github.com/dlclark/regexp2:v1.12.0;
+  tests = ./go:**/*_test.go;
+  test_resources = ../../test/tsfabr:emit-corrections.json -> internal/emit/testdata/emit-corrections.json;
+}
+
+# The package for one platform: the compiler (tsfabr, which runs as `tsc` does
+# but where fabr's TypeScript driver asks for its own compile), built for
+# whatever TARGET it is built for and always optimised, and the lib files it
+# reads beside it.
+js_package tsfabr-platform {
+  resources = tsfabr<BUILD_TYPE=release, GO_TAGS=noembed>:cmd/tsfabr* -> lib/tsc*
+              TSFABR_SOURCE:tsc/internal/bundled/libs/* -> lib/*
+              TSFABR_SOURCE:LICENSE.txt -> LICENSE
+              TSFABR_SOURCE:NOTICE.txt
+              TSFABR_SOURCE:README.md;
+  metadata = TSFABR_METADATA;
+}
+
+# The platform packages, one per platform the `typescript` package has one for
+# that npm and Go agree on.
+variants @fabr-build/tsfabr-native {
+  @fabr-build/tsfabr-darwin-arm64 = tsfabr-platform<TARGET=aarch64-apple-macosx>;
+  @fabr-build/tsfabr-darwin-x64   = tsfabr-platform<TARGET=x86_64-apple-macosx>;
+  @fabr-build/tsfabr-linux-arm64  = tsfabr-platform<TARGET=aarch64-unknown-linux-gnu>;
+  @fabr-build/tsfabr-linux-x64    = tsfabr-platform<TARGET=x86_64-unknown-linux-gnu>;
+  @fabr-build/tsfabr-win32-arm64  = tsfabr-platform<TARGET=aarch64-pc-windows-msvc>;
+  @fabr-build/tsfabr-win32-x64    = tsfabr-platform<TARGET=x86_64-pc-windows-msvc>;
+}
+
+# The package: the `typescript` package, compiled from its sources and
+# depending on each of @fabr-build/tsfabr-native's variants. The declarations
+# its sources import are compiled against and shipped as they are; the
+# JavaScript beside them is shipped as it is. `fabr-compiler` names the module
+# locating the compiler for fabr's TypeScript driver.
+js_package @fabr-build/tsfabr {
+  srcs = TS_SRC:package.json
+         TS_SRC:src/**
+         TS_SRC:lib/*.d.*ts
+         TS_SRC:enums/*.d.ts
+         TS_SRC:vendor/**/*.d.ts;
+  resources = TS_SRC:bin/tsc
+              TS_SRC:lib/*.js
+              TS_SRC:lib/*.cjs
+              TS_SRC:schemas/*
+              TS_SRC:enums/*.js
+              TS_SRC:vendor/**/*.js
+              TS_SRC:vendor/**/*.json
+              TS_SRC:vendor/**/*.md
+              TS_SRC:vendor/**/*.txt
+              TSFABR_SOURCE:LICENSE.txt -> LICENSE
+              TSFABR_SOURCE:NOTICE.txt
+              TSFABR_SOURCE:README.md;
+  exports = TS_SRC:lib/version.cjs -> index.cjs
+            TS_SRC:schemas/*.json
+            TS_SRC:src/vscode/extensionApi.ts -> vscode.ts
+            TS_SRC:src/api/sync/api.ts -> sync.ts
+            TS_SRC:src/api/sync/transport.ts -> sync/transport.ts
+            TS_SRC:src/api/async/api.ts -> async.ts
+            TS_SRC:src/api/async/transport.ts -> async/transport.ts
+            TS_SRC:src/api/fs.ts -> fs.ts
+            TS_SRC:src/api/typedPaths.ts -> path.ts
+            TS_SRC:src/api/proto.ts -> proto.ts
+            TS_SRC:src/wasm/index.ts -> wasm.ts
+            TS_SRC:src/ast/index.ts -> ast.ts
+            TS_SRC:src/ast/factory.generated.ts -> ast/factory.ts
+            TS_SRC:src/ast/is.ts -> ast/is.ts
+            TS_SRC:src/ast/utils.ts -> ast/utils.ts
+            TS_SRC:src/ast/scanner.ts -> ast/scanner.ts
+            TS_SRC:src/ast/visitor.ts -> ast/visitor.ts
+            TS_SRC:src/ast/clone.ts -> ast/clone.ts;
+  deps = @fabr-build/tsfabr-native;
+  compile_deps = @pkg:@types/node ts/strip_internal;
+  version = ${TSFABR_VERSION};
+  metadata = { TSFABR_METADATA; fabr-compiler = ./lib/getExePath.js; }
+}
+
+TSFABR_METADATA = {
+  license = Apache-2.0;
+  description = "TypeScript compiler, modified by fabr";
+  homepage = https://fabr.build/;
+  repository = {
+    type = git;
+    url = https://github.com/fabr/fabr;
+  }
+};
+
+sync tsfabr_release {
+  @npm:@fabr-build/tsfabr:${TSFABR_VERSION} = @fabr-build/tsfabr<BUILD_TYPE=release, JS_TARGET=es2022-esm>;
+  @npm:@fabr-build/tsfabr-native:${TSFABR_VERSION} = @fabr-build/tsfabr-native<BUILD_TYPE=release>;
+}
+
+# js-tools' tsc driver's integration tests, compiling with tsfabr as the
+# platform package for this machine ships it.
+js_test tsfabr_driver_tests {
+  tests = ../js:src/integration/tsc-driver.test.ts;
+  deps = ../js:src/**/!(*.test).ts @fabr-build/core @fabr-build/js-tools @fabr-build/sass-pnp-importer
+         @pkg:@types/node @pkg:typescript chai jest_types;
+  resources = tsfabr-platform:lib/* -> bin/*
+              ../../test/tsfabr:emit-corrections.json -> test/tsfabr/emit-corrections.json;
+  env = { TSFABR_UNDER_TEST = bin/tsc; }
+}
+
+# js's incremental-compile tests, the real tsc driver dispatching to tsfabr:
+# what a wave of the compile emits against a compile of every file.
+js_test tsfabr_incremental_tests {
+  tests = ../js:src/integration/IncrementalCompile.test.ts;
+  deps = ../js:src/**/!(*.test).ts @fabr-build/core @fabr-build/js-tools @fabr-build/sass-pnp-importer
+         @fabr-build/tsfabr<JS_TARGET=es2022-esm> -> typescript @pkg:@types/node chai jest_types;
+}
+
+# The tsc driver dispatching to tsfabr where tsfabr is the `typescript` it is
+# installed with: through the package's `fabr-compiler`, to the platform
+# package for this machine.
+js_test tsfabr_dispatch_tests {
+  tests = test:*.test.ts;
+  deps = @fabr-build/js-tools @fabr-build/tsfabr<JS_TARGET=es2022-esm> -> typescript @pkg:@types/node chai jest_types;
+}

@@ -1,0 +1,399 @@
+{
+  "about": "Cases for resolving package.json `exports` and `imports` maps, run by both the TypeScript implementation (js-tools src/pnp/PackageExports.ts) and the Go one (packages/pnp-go). Each check calls one function: `exports`, `exportsAll`, `imports`, `importsAll`, `exportedSubpath`, `encode` (encodeTargetPath), `encodeRoundTrip` (a file name encoded as an exports target resolves back to itself) or `value` (reading a JSON value as an exports value). `conditions` names a set from `conditionSets` or lists the conditions; `validate` defaults to true; `expect` is the answer (null for none), or `throws` a pattern the error must match.",
+  "conditionSets": {
+    "TYPES": ["types", "import", "node"]
+  },
+  "groups": [
+    {
+      "describe": "resolveExports",
+      "it": "reads a bare string or a condition map as the main entry alone",
+      "checks": [
+        { "call": "exports", "map": "./index.js", "subpath": ".", "conditions": "TYPES", "expect": "./index.js" },
+        { "call": "exports", "map": { "types": "./index.d.ts", "default": "./index.js" }, "subpath": ".", "conditions": "TYPES", "expect": "./index.d.ts" },
+        { "why": "Sugar describes `.` and nothing else: a subpath of it is not exported.", "call": "exports", "map": "./index.js", "subpath": "./deep", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "takes the first condition the map lists that this world satisfies",
+      "why": "The map's own order is the priority, not the caller's: a package that lists `types` first means types first.",
+      "checks": [
+        { "call": "exports", "map": { "types": "./index.d.ts", "import": "./esm.js", "require": "./cjs.js", "default": "./fallback.js" }, "subpath": ".", "conditions": "TYPES", "expect": "./index.d.ts" },
+        { "call": "exports", "map": { "types": "./index.d.ts", "import": "./esm.js", "require": "./cjs.js", "default": "./fallback.js" }, "subpath": ".", "conditions": ["require"], "expect": "./cjs.js" },
+        { "why": "A world satisfying nothing still gets `default`.", "call": "exports", "map": { "types": "./index.d.ts", "import": "./esm.js", "require": "./cjs.js", "default": "./fallback.js" }, "subpath": ".", "conditions": [], "expect": "./fallback.js" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "resolves a declared subpath to the file the package names for it",
+      "checks": [
+        { "call": "exports", "map": { ".": "./dist/index.js", "./client": "./dist/client/index.js" }, "subpath": "./client", "conditions": "TYPES", "expect": "./dist/client/index.js" },
+        { "why": "What the map does not list has no name, whatever the package's directory contains.", "call": "exports", "map": { ".": "./dist/index.js", "./client": "./dist/client/index.js" }, "subpath": "./dist/client/index.js", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { ".": "./dist/index.js", "./client": "./dist/client/index.js" }, "subpath": "./internal", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "substitutes a pattern's wildcard into every star of its target",
+      "checks": [
+        { "call": "exports", "map": { "./*": "./src/*.js" }, "subpath": "./util/pad", "conditions": "TYPES", "expect": "./src/util/pad.js" },
+        { "call": "exports", "map": { "./*": { "types": "./types/*.d.ts", "default": "./src/*.js" } }, "subpath": "./a/b", "conditions": "TYPES", "expect": "./types/a/b.d.ts" },
+        { "why": "The star stands for the whole remainder, never nothing.", "call": "exports", "map": { "./*": "./src/*.js" }, "subpath": ".", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "prefers the most specific key, whatever order the map lists them in",
+      "why": "The same map written in every order answers identically: the ranking is the key's shape, never the manifest's layout.",
+      "checks": [
+        { "call": "exports", "map": { "./*": "./any/*.js", "./feature/*": "./feature/*.js", "./feature/known": "./feature/known.js" }, "subpath": "./feature/known", "conditions": "TYPES", "expect": "./feature/known.js" },
+        { "call": "exports", "map": { "./*": "./any/*.js", "./feature/*": "./feature/*.js", "./feature/known": "./feature/known.js" }, "subpath": "./feature/other", "conditions": "TYPES", "expect": "./feature/other.js" },
+        { "call": "exports", "map": { "./*": "./any/*.js", "./feature/*": "./feature/*.js", "./feature/known": "./feature/known.js" }, "subpath": "./elsewhere", "conditions": "TYPES", "expect": "./any/elsewhere.js" },
+        { "call": "exports", "map": { "./feature/known": "./feature/known.js", "./feature/*": "./feature/*.js", "./*": "./any/*.js" }, "subpath": "./feature/known", "conditions": "TYPES", "expect": "./feature/known.js" },
+        { "call": "exports", "map": { "./feature/known": "./feature/known.js", "./feature/*": "./feature/*.js", "./*": "./any/*.js" }, "subpath": "./feature/other", "conditions": "TYPES", "expect": "./feature/other.js" },
+        { "call": "exports", "map": { "./feature/known": "./feature/known.js", "./feature/*": "./feature/*.js", "./*": "./any/*.js" }, "subpath": "./elsewhere", "conditions": "TYPES", "expect": "./any/elsewhere.js" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "ranks a longer pattern base above a shorter one, and a pattern above a plain key",
+      "why": "Each tiebreak of PATTERN_KEY_COMPARE, separated so that dropping any one of them changes an answer.",
+      "checks": [
+        { "call": "exports", "map": { "./a*": "./short/*.js", "./ab*": "./long/*.js" }, "subpath": "./abc", "conditions": "TYPES", "expect": "./long/c.js" },
+        { "call": "exports", "map": { "./a*": "./star.js", "./a": "./plain.js" }, "subpath": "./a", "conditions": "TYPES", "expect": "./plain.js" },
+        { "call": "exports", "map": { "./*": "./short/*.js", "./*.js": "./long/*.js" }, "subpath": "./x.js", "conditions": "TYPES", "expect": "./long/x.js" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "takes the first entry of a fallback list that resolves",
+      "why": "A fallback list absorbs a refusal rather than propagating it: node skips a `null` entry and tries the next, and an entry naming something outside the package is skipped the same way.",
+      "checks": [
+        { "call": "exports", "map": { ".": [{ "browser": "./browser.js" }, "./index.js"] }, "subpath": ".", "conditions": "TYPES", "expect": "./index.js" },
+        { "call": "exports", "map": { ".": [null, "./index.js"] }, "subpath": ".", "conditions": "TYPES", "expect": "./index.js" },
+        { "call": "exports", "map": { ".": [{ "import": null }, "./index.js"] }, "subpath": ".", "conditions": "TYPES", "expect": "./index.js" },
+        { "call": "exports", "map": { ".": ["../outside.js", "./index.js"] }, "subpath": ".", "conditions": "TYPES", "expect": "./index.js" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "treats a null target as blocked rather than absent",
+      "why": "`null` is how a package carves a hole in a pattern it otherwise exports, and a later condition must not fill it back in.",
+      "checks": [
+        { "call": "exports", "map": { "./internal/*": null, "./*": "./src/*.js" }, "subpath": "./internal/secret", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./internal/*": null, "./*": "./src/*.js" }, "subpath": "./public", "conditions": "TYPES", "expect": "./src/public.js" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "refuses a target that would leave the package",
+      "checks": [
+        { "call": "exports", "map": { ".": "../sibling/index.js" }, "subpath": ".", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { ".": "/etc/passwd" }, "subpath": ".", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { ".": "other-package" }, "subpath": ".", "conditions": "TYPES", "expect": null },
+        { "why": "Including by way of a wildcard, which comes from the specifier and so is the one part of a target a consumer controls.", "call": "exports", "map": { "./*": "./src/*" }, "subpath": "./../../etc/passwd", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./*": "./src/*" }, "subpath": "./node_modules/evil", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "does not honor a trailing-slash folder key, even against itself",
+      "why": "Not a form the specification has (node removed it in v17). Node refuses the bare key too, which is why the exact-match path excludes it rather than only the subpaths below it.",
+      "checks": [
+        { "call": "exports", "map": { "./features/": "./src/features/" }, "subpath": "./features/a/b.js", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./features/": "./src/features/" }, "subpath": "./features/", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "honors a folder key when not validating, as the TypeScript compiler and esbuild do",
+      "checks": [
+        { "call": "exports", "map": { "./features/": "./src/features/", "./features/special/*": "./special/*.js" }, "subpath": "./features/a/b.js", "conditions": "TYPES", "validate": false, "expect": "./src/features/a/b.js" },
+        { "why": "Ordered among the pattern keys by length: the longer prefix wins.", "call": "exports", "map": { "./features/": "./src/features/", "./features/special/*": "./special/*.js" }, "subpath": "./features/special/x", "conditions": "TYPES", "validate": false, "expect": "./special/x.js" },
+        { "why": "The key alone names nothing.", "call": "exports", "map": { "./features/": "./src/features/", "./features/special/*": "./special/*.js" }, "subpath": "./features/", "conditions": "TYPES", "validate": false, "expect": null },
+        { "why": "A target that is not a directory takes no remainder.", "call": "exports", "map": { "./features/": "./src/features.js" }, "subpath": "./features/a.js", "conditions": "TYPES", "validate": false, "expect": null },
+        { "why": "The remainder is checked like a wildcard's capture.", "call": "exports", "map": { "./features/": "./src/features/", "./features/special/*": "./special/*.js" }, "subpath": "./features/../escape.js", "conditions": "TYPES", "validate": false, "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "leaves a `*` in a non-pattern key's target as the character it is",
+      "why": "Only a pattern substitutes. Elsewhere a `*` is an ordinary character of a file name, and node names the file `a*b.js`.",
+      "checks": [
+        { "call": "exports", "map": { ".": "./a*b.js" }, "subpath": ".", "conditions": "TYPES", "expect": "./a*b.js" },
+        { "call": "exports", "map": { "./x": "./dist/*.js" }, "subpath": "./x", "conditions": "TYPES", "expect": "./dist/*.js" },
+        { "why": "Substituting the empty string would resolve the package's own directory.", "call": "exports", "map": { ".": "./*" }, "subpath": ".", "conditions": "TYPES", "expect": "./*" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "refuses a forbidden segment however it is spelled",
+      "why": "The wildcard comes from the specifier, so every spelling that reaches the same place has to be refused: a case-insensitive filesystem answers `NODE_MODULES`, a backslash separates on Windows, and `%2e` is a `.` to anything that resolves the result as a URL.",
+      "checks": [
+        { "call": "exports", "map": { "./*": "./*" }, "subpath": "./NODE_MODULES/evil.js", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./*": "./dist/*" }, "subpath": "./%2e%2e/evil.js", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./*": "./dist/*" }, "subpath": "./..\\..\\evil.js", "conditions": "TYPES", "expect": null },
+        { "why": "And in a literal target, which the package controls but may still get wrong.", "call": "exports", "map": { ".": "./dist/NODE_MODULES/evil.js" }, "subpath": ".", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "checks the wildcard even when the target never uses it",
+      "why": "Without this the subpath is never examined at all, and every name the package could be asked for resolves to the same file.",
+      "checks": [
+        { "call": "exports", "map": { "./*": "./index.js" }, "subpath": "./../../evil", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./*": "./index.js" }, "subpath": "./node_modules/evil", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./*": "./index.js" }, "subpath": "./ordinary", "conditions": "TYPES", "expect": "./index.js" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "treats a target it may not name as a refusal, not as a miss",
+      "why": "Node throws here. Falling through to the next condition would answer with a different file, which is neither what the package meant nor what any other resolver does.",
+      "checks": [
+        { "call": "exports", "map": { ".": { "import": "../../evil.js", "default": "./ok.js" } }, "subpath": ".", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { ".": { "import": "other-package", "default": "./ok.js" } }, "subpath": ".", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "reports a map that mixes subpath keys with condition keys",
+      "checks": [
+        { "call": "exports", "map": { ".": "./index.js", "import": "./esm.js" }, "subpath": ".", "conditions": "TYPES", "throws": "cannot be mixed" }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "reads a mixed map as the TypeScript compiler does when not validating",
+      "why": "Its \".\" entry answers for the package itself; no other subpath resolves.",
+      "checks": [
+        { "call": "exports", "map": { ".": "./index.js", "import": "./esm.js", "./sub": "./sub.js" }, "subpath": ".", "conditions": "TYPES", "validate": false, "expect": "./index.js" },
+        { "call": "exports", "map": { ".": "./index.js", "import": "./esm.js", "./sub": "./sub.js" }, "subpath": "./sub", "conditions": "TYPES", "validate": false, "expect": null },
+        { "call": "exports", "map": { "import": "./esm.js", "./sub": "./sub.js" }, "subpath": ".", "conditions": "TYPES", "validate": false, "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExportsAll",
+      "it": "lists what the map publishes in the package's own order",
+      "why": "aws-jwt-verify's shape: the declaration file is behind a key the package lists last, so the answer to \"what runs\" and the answer to \"what declares it\" are different entries of one map; and the first of them is exactly what resolveExports answers.",
+      "checks": [
+        { "call": "exportsAll", "map": { "./https": { "import": "./dist/esm/https.js", "require": "./dist/cjs/https.js", "types": "./https.d.ts" } }, "subpath": "./https", "conditions": ["types", "require", "node"], "expect": ["./dist/cjs/https.js", "./https.d.ts"] },
+        { "call": "exports", "map": { "./https": { "import": "./dist/esm/https.js", "require": "./dist/cjs/https.js", "types": "./https.d.ts" } }, "subpath": "./https", "conditions": ["types", "require", "node"], "expect": "./dist/cjs/https.js" }
+      ]
+    },
+    {
+      "describe": "resolveExportsAll",
+      "it": "offers nothing a condition did not match, and nothing past a block",
+      "checks": [
+        { "why": "`import` is not this world's; only the types key answers.", "call": "exportsAll", "map": { "./x": { "import": "./esm.js", "types": "./x.d.ts" } }, "subpath": "./x", "conditions": ["types"], "expect": ["./x.d.ts"] },
+        { "why": "A world matching neither gets nothing, so listing alternatives can never make an unresolvable name resolvable.", "call": "exportsAll", "map": { "./x": { "import": "./esm.js", "types": "./x.d.ts" } }, "subpath": "./x", "conditions": ["require"], "expect": [] },
+        { "why": "A `null` ends the walk: what a package took away, a later key may not hand back.", "call": "exportsAll", "map": { "./x": { "require": null, "types": "./x.d.ts" } }, "subpath": "./x", "conditions": ["types", "require"], "expect": [] }
+      ]
+    },
+    {
+      "describe": "fallback lists",
+      "it": "skips an entry that refuses while a later one answers",
+      "checks": [
+        { "call": "exports", "map": { "./x": [null, "./b.js"] }, "subpath": "./x", "conditions": ["import"], "expect": "./b.js" }
+      ]
+    },
+    {
+      "describe": "fallback lists",
+      "it": "refuses when every entry refused, so a later condition cannot answer",
+      "why": "Node returns the last refusal, which the condition map then returns.",
+      "checks": [
+        { "call": "exports", "map": { "./x": { "import": [null], "default": "./b.js" } }, "subpath": "./x", "conditions": ["import"], "expect": null },
+        { "call": "exports", "map": { "./x": { "import": ["./../escape.js"], "default": "./b.js" } }, "subpath": "./x", "conditions": ["import"], "expect": null },
+        { "call": "exports", "map": { "./x": { "import": [], "default": "./b.js" } }, "subpath": "./x", "conditions": ["import"], "expect": null }
+      ]
+    },
+    {
+      "describe": "fallback lists",
+      "it": "goes on past a list whose entries merely matched no condition",
+      "checks": [
+        { "call": "exports", "map": { "./x": { "import": [{ "browser": "./c.js" }], "default": "./b.js" } }, "subpath": "./x", "conditions": ["import"], "expect": "./b.js" }
+      ]
+    },
+    {
+      "describe": "condition keys",
+      "it": "rejects a numeric key, whose place in the condition order cannot be read",
+      "checks": [
+        { "call": "exports", "map": { ".": { "import": "./a.mjs", "0": "./b.js" } }, "subpath": ".", "conditions": "TYPES", "throws": "numeric property key" }
+      ]
+    },
+    {
+      "describe": "condition keys",
+      "it": "reads a map with a numeric key in JavaScript's order when not validating",
+      "why": "No refusal: the keys are taken as JavaScript enumerates them (the numeric one first), as the compiler takes them, and the first matching one wins.",
+      "checks": [
+        { "call": "exports", "map": { ".": { "import": "./a.mjs", "0": "./b.js", "types": "./c.d.ts" } }, "subpath": ".", "conditions": "TYPES", "validate": false, "expect": "./a.mjs" }
+      ]
+    },
+    {
+      "describe": "condition keys",
+      "it": "leaves numeric subpath keys and file names alone",
+      "checks": [
+        { "call": "exports", "map": { "./0": "./0" }, "subpath": "./0", "conditions": "TYPES", "expect": "./0" },
+        { "call": "exports", "map": { "./sub/*": "./dir/*" }, "subpath": "./sub/1", "conditions": "TYPES", "expect": "./dir/1" }
+      ]
+    },
+    {
+      "describe": "percent-encoded targets",
+      "it": "names the decoded file",
+      "why": "A target is URL-relative: node resolves it against the package's URL and converts the result to a file path, so escapes decode.",
+      "checks": [
+        { "call": "exports", "map": { "./x": "./a%20b.js" }, "subpath": "./x", "conditions": "TYPES", "expect": "./a b.js" },
+        { "call": "exports", "map": { "./x": "./a b.js" }, "subpath": "./x", "conditions": "TYPES", "expect": "./a b.js" }
+      ]
+    },
+    {
+      "describe": "percent-encoded targets",
+      "it": "refuses what node refuses",
+      "why": "An encoded `node_modules` segment, a malformed escape, an encoded separator.",
+      "checks": [
+        { "call": "exports", "map": { "./x": "./%6Eode_modules/other/index.js" }, "subpath": "./x", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./x": "./100%.js" }, "subpath": "./x", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./x": "./a%2Fb.js" }, "subpath": "./x", "conditions": "TYPES", "expect": null },
+        { "call": "exports", "map": { "./x/*": "./lib/*" }, "subpath": "./x/%2e%2e/secret", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "percent-encoded targets",
+      "it": "encodes a file name so it decodes back to itself",
+      "checks": [
+        { "call": "encodeRoundTrip", "name": "100%.js", "conditions": "TYPES" },
+        { "call": "encodeRoundTrip", "name": "a#b.js", "conditions": "TYPES" },
+        { "call": "encodeRoundTrip", "name": "q?.js", "conditions": "TYPES" },
+        { "call": "encodeRoundTrip", "name": "a b.js", "conditions": "TYPES" },
+        { "call": "encodeRoundTrip", "name": "dir/*.js", "conditions": "TYPES" },
+        { "call": "encode", "name": "dir/*.js", "expect": "dir/*.js" }
+      ]
+    },
+    {
+      "describe": "resolveImports",
+      "it": "answers a private specifier from the map, file or redirection alike",
+      "checks": [
+        { "call": "imports", "map": { "#internal": "./src/internal.js", "#dep": "some-package/sub" }, "subpath": "#internal", "conditions": "TYPES", "expect": "./src/internal.js" },
+        { "why": "A bare target comes back as written: it names another package, which only the table can resolve.", "call": "imports", "map": { "#internal": "./src/internal.js", "#dep": "some-package/sub" }, "subpath": "#dep", "conditions": "TYPES", "expect": "some-package/sub" }
+      ]
+    },
+    {
+      "describe": "resolveImports",
+      "it": "picks the condition, and patterns, as exports does",
+      "checks": [
+        { "call": "imports", "map": { "#env": { "node": "./src/node.js", "default": "./src/browser.js" } }, "subpath": "#env", "conditions": "TYPES", "expect": "./src/node.js" },
+        { "call": "imports", "map": { "#lib/*": "./src/lib/*.js" }, "subpath": "#lib/pad", "conditions": "TYPES", "expect": "./src/lib/pad.js" }
+      ]
+    },
+    {
+      "describe": "resolveImports",
+      "it": "offers every candidate in preference order, as exports does",
+      "why": "A `types` key listed after `import` is still a candidate a compiler can take when the `import` file carries no declarations.",
+      "checks": [
+        { "call": "importsAll", "map": { "#x": { "import": "./x.mjs", "types": "./x.d.ts" } }, "subpath": "#x", "conditions": "TYPES", "expect": ["./x.mjs", "./x.d.ts"] }
+      ]
+    },
+    {
+      "describe": "resolveImports",
+      "it": "returns an empty target as written, telling it from none",
+      "checks": [
+        { "why": "The map defines the specifier, so the answer is its target, not none: the table then refuses it as a package name.", "call": "imports", "map": { "#empty": "" }, "subpath": "#empty", "conditions": "TYPES", "expect": "" }
+      ]
+    },
+    {
+      "describe": "resolveImports",
+      "it": "declines anything that is not a private specifier",
+      "checks": [
+        { "call": "imports", "map": { "#a": "./a.js" }, "subpath": "#missing", "conditions": "TYPES", "expect": null },
+        { "call": "imports", "map": { "#a": "./a.js" }, "subpath": "plain", "conditions": "TYPES", "expect": null },
+        { "call": "imports", "map": { "#a": "./a.js" }, "subpath": "#", "conditions": "TYPES", "expect": null },
+        { "why": "`#/x` is refused by the written specification and accepted by node, and node is what decides whether the import loads.", "call": "imports", "map": { "#/x": "./x.js" }, "subpath": "#/x", "conditions": "TYPES", "expect": "./x.js" }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "names the subpath a consumer would write to reach a file",
+      "checks": [
+        { "call": "exportedSubpath", "map": { ".": "./dist/index.js", "./client": "./dist/client/index.js" }, "file": "./dist/index.js", "conditions": "TYPES", "expect": "." },
+        { "call": "exportedSubpath", "map": { ".": "./dist/index.js", "./client": "./dist/client/index.js" }, "file": "./dist/client/index.js", "conditions": "TYPES", "expect": "./client" }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "tries each key against every file before the next key",
+      "why": "The files are one module's forms (its implementation and its declarations), so the first key naming any of them wins, as `tsc` tries a key against a file and its extension-swapped form together.",
+      "checks": [
+        { "call": "exportedSubpath", "map": { "./types": "./dist/index.d.ts", ".": "./dist/index.js" }, "files": ["./dist/index.js", "./dist/index.d.ts"], "conditions": "TYPES", "expect": "./types" }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "reverses a pattern, under every condition the name reaches",
+      "why": "One name, both files: `pkg/util/pad` publishes the declarations to a consumer resolving types and the implementation to one resolving code, so it is the right name for either. A world that satisfies no condition but `default` reaches only the one.",
+      "checks": [
+        { "call": "exportedSubpath", "map": { "./*": { "types": "./types/*.d.ts", "default": "./src/*.js" } }, "file": "./types/util/pad.d.ts", "conditions": "TYPES", "expect": "./util/pad" },
+        { "call": "exportedSubpath", "map": { "./*": { "types": "./types/*.d.ts", "default": "./src/*.js" } }, "file": "./src/util/pad.js", "conditions": "TYPES", "expect": "./util/pad" },
+        { "call": "exportedSubpath", "map": { "./*": { "types": "./types/*.d.ts", "default": "./src/*.js" } }, "file": "./src/util/pad.js", "conditions": [], "expect": "./util/pad" },
+        { "call": "exportedSubpath", "map": { "./*": { "types": "./types/*.d.ts", "default": "./src/*.js" } }, "file": "./types/util/pad.d.ts", "conditions": [], "expect": null }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "answers nothing for a file the package publishes no name for",
+      "checks": [
+        { "call": "exportedSubpath", "map": { ".": "./dist/index.js" }, "file": "./dist/internal/detail.d.ts", "conditions": "TYPES", "expect": null }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "takes the first key in the map's own order that reaches the file",
+      "why": "The two keys must reverse to different names, or the case cannot tell an ordered search from an unordered one.",
+      "checks": [
+        { "call": "exportedSubpath", "map": { "./*": "./dist/*.js", "./client": "./dist/other.js" }, "file": "./dist/other.js", "conditions": "TYPES", "expect": "./other" },
+        { "call": "exportedSubpath", "map": { "./*": "./dist/*.js", "./client": "./dist/other.js" }, "file": "./dist/plain.js", "conditions": "TYPES", "expect": "./plain" },
+        { "call": "exportedSubpath", "map": { ".": "./dist/index.js", "./v3": "./dist/index.js" }, "file": "./dist/index.js", "conditions": "TYPES", "expect": "." }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "never answers with a name that does not lead back to the file",
+      "why": "Each of these derives a plausible name that a forward lookup then resolves elsewhere or not at all, which is why the answer is checked rather than merely derived.",
+      "checks": [
+        { "why": "A more specific key intercepts the derived name.", "call": "exportedSubpath", "map": { "./aa*": "./z/*.js", "./a*": "./y/*.js" }, "file": "./y/ab.js", "conditions": "TYPES", "expect": null },
+        { "why": "A broader key would name a subpath a narrower `null` has blocked.", "call": "exportedSubpath", "map": { "./internal/*": null, "./*": "./src/*" }, "file": "./src/internal/secret.js", "conditions": "TYPES", "expect": null },
+        { "why": "A key with two wildcards expands to a name matching nothing.", "call": "exportedSubpath", "map": { "./*/*": "./s/*.js" }, "file": "./s/foo.js", "conditions": "TYPES", "expect": null },
+        { "why": "A literal `*` in a target is not a wildcard in either direction.", "call": "exportedSubpath", "map": { ".": "./a*b.js" }, "file": "./axb.js", "conditions": "TYPES", "expect": null },
+        { "call": "exportedSubpath", "map": { ".": "./a*b.js" }, "file": "./a*b.js", "conditions": "TYPES", "expect": "." }
+      ]
+    },
+    {
+      "describe": "exportedSubpath",
+      "it": "names a file the package publishes under a condition listed later",
+      "why": "The writer side of the reason resolveExportsAll exists: `pkg` reaches these declarations, because the consumer's compiler walks the same candidates this one did.",
+      "checks": [
+        { "call": "exportedSubpath", "map": { ".": { "import": "./esm.js", "types": "./index.d.ts" } }, "file": "./index.d.ts", "conditions": ["import", "types"], "expect": "." },
+        { "call": "exportedSubpath", "map": { ".": { "import": "./esm.js", "types": "./index.d.ts" } }, "file": "./esm.js", "conditions": ["import", "types"], "expect": "." }
+      ]
+    },
+    {
+      "describe": "toExportsValue",
+      "it": "keeps a map's shape, reading a target of another JSON type as null",
+      "checks": [
+        { "call": "value", "json": { ".": { "import": "./a.js", "require": 3 }, "./b": [true, "./b.js"], "./c": null }, "expect": { ".": { "import": "./a.js", "require": null }, "./b": [null, "./b.js"], "./c": null } },
+        { "call": "value", "json": "./main.js", "expect": "./main.js" },
+        { "call": "value", "json": false, "expect": null }
+      ]
+    },
+    {
+      "describe": "resolveExports",
+      "it": "substitutes a pattern's match literally, `$` included",
+      "why": "A replacement string would read `$$`, `$&` and `$'` as patterns of its own; the match is text.",
+      "checks": [
+        { "call": "exports", "map": { "./*": "./dist/*.js" }, "subpath": "./a$$b", "conditions": "TYPES", "expect": "./dist/a$$b.js" },
+        { "call": "exports", "map": { "./*": "./dist/*.js" }, "subpath": "./x$&y", "conditions": "TYPES", "expect": "./dist/x$&y.js" },
+        { "call": "imports", "map": { "#lib/*": "./src/*.js" }, "subpath": "#lib/a$'b", "conditions": "TYPES", "expect": "./src/a$'b.js" },
+        { "call": "exportedSubpath", "map": { "./*": "./dist/*.js" }, "file": "./dist/a$$b.js", "conditions": "TYPES", "expect": "./a$$b" }
+      ]
+    }
+  ]
+}

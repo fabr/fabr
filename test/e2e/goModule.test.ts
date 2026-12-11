@@ -29,14 +29,19 @@ import { removeTree, runFabr, withShell } from "./harness";
  * tree is not checked here. */
 
 /**
- * A stub `go` command, run as `GO`: `go build -o <dir>/ ./...` writes each
- * main package's "binary", refusing as `go` does where there is none,
+ * A stub `go` command, run as `GO`: `go list -f … ./...` prints each main
+ * package's import path, `go build -o <dir>/ ./...` writes each main
+ * package's "binary", refusing as `go` does where there is none,
  * `go build` with no `-o` compiles nothing and succeeds, `go build -o <file>
  * <package>` writes the one, and
  * `go test -json ./...` reports each `TestXxx` function of a package's
- * `_test.go` files as passing, or failing where its name holds `Fail`. A
- * binary is a shell script printing its import path and the modules vendored
- * beside it.
+ * `_test.go` files as passing, or failing where its name holds `Fail` or its
+ * package's tests name, on a `// needs <path>` line, a file beside them or a
+ * vendored module that is not there. A
+ * binary is a shell script printing its import path, the modules vendored
+ * beside it and any `-tags` flag it was built with. A file whose
+ * `//go:build` line names a tag `-tags` does not give, nor GOOS, is no part of
+ * its package, a test file included.
  */
 const STUB_GO: Record<string, string> = {
   "teststub/go/bin/go": `const fs = require("fs"), path = require("path");
@@ -56,8 +61,15 @@ const dirs = [];
 const importPath = dir => (dir === "." ? mod : mod + "/" + dir.replace(/^\\.\\//, ""));
 const sources = (dir, test) =>
   fs.readdirSync(dir).filter(n => n.endsWith(".go") && n.endsWith("_test.go") === test).map(n => fs.readFileSync(path.join(dir, n), "utf8"));
-const isMain = dir => sources(dir, false).some(s => /^package main\\b/m.test(s));
-if (args[0] === "build") {
+const tagged = (args.find(arg => arg.startsWith("-tags=")) || "-tags=").slice("-tags=".length).split(",").concat([process.env.GOOS]);
+const admitted = s => {
+  const constraint = s.match(/^\\/\\/go:build (\\S+)$/m);
+  return constraint === null || tagged.includes(constraint[1]);
+};
+const isMain = dir => sources(dir, false).filter(admitted).some(s => /^package main\\b/m.test(s));
+if (args[0] === "list") {
+  for (const dir of dirs.filter(isMain)) console.log(importPath(dir));
+} else if (args[0] === "build") {
   const at = args.indexOf("-o");
   if (at === -1) {
     process.exit(0);
@@ -72,21 +84,25 @@ if (args[0] === "build") {
   for (const dir of mains) {
     const file = out.endsWith("/") ? path.join(out, importPath(dir).split("/").pop()) : out;
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, "#!/bin/sh\\necho '" + importPath(dir) + " with " + (vendored.join(" ") || "nothing") + "'\\n", { mode: 0o755 });
+    const tags = args.find(arg => arg.startsWith("-tags="));
+    const built = importPath(dir) + " with " + (vendored.join(" ") || "nothing") + (tags ? " " + tags : "");
+    fs.writeFileSync(file, "#!/bin/sh\\necho '" + built + "'\\n", { mode: 0o755 });
   }
 } else if (args[0] === "test") {
   let failed = false;
   for (const dir of dirs) {
     const pkg = importPath(dir);
-    const tests = sources(dir, true).flatMap(s => [...s.matchAll(/^func (Test\\w+)\\(/gm)].map(m => m[1]));
+    const tests = sources(dir, true).filter(admitted).flatMap(s => [...s.matchAll(/^func (Test\\w+)\\(/gm)].map(m => m[1]));
     console.log(JSON.stringify({ Action: "start", Package: pkg }));
     if (tests.length === 0) {
       console.log(JSON.stringify({ Action: "skip", Package: pkg, Elapsed: 0 }));
       continue;
     }
+    const needs = sources(dir, true).filter(admitted).flatMap(s => [...s.matchAll(/^\\/\\/ needs (\\S+)$/gm)].map(m => m[1]));
+    const missing = needs.some(need => !fs.existsSync(path.join(dir, need)) && !vendored.includes(need));
     let packageFailed = false;
     for (const test of tests) {
-      const action = test.includes("Fail") ? "fail" : "pass";
+      const action = test.includes("Fail") || missing ? "fail" : "pass";
       packageFailed = packageFailed || action === "fail";
       console.log(JSON.stringify({ Action: "run", Package: pkg, Test: test }));
       console.log(JSON.stringify({ Action: action, Package: pkg, Test: test, Elapsed: 0 }));
@@ -143,6 +159,25 @@ describe("e2e: Go modules", () => {
     expect(result.stdout).to.equal("example.com/hello/cmd/hi with example.com/greet\n");
   });
 
+  withShell("builds a go_program with the build tags GO_TAGS names", () => {
+    const result = runFabr(
+      {
+        ...PROJECT,
+        "PROJECT.fabr":
+          PROJECT["PROJECT.fabr"] + "GO_TAGS = noembed netgo;\ngo_program tagged { srcs = example.com/hello; main = cmd/hi; }\n",
+      },
+      ["run", "tagged"]
+    );
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout).to.equal("example.com/hello/cmd/hi with example.com/greet -tags=netgo,noembed\n");
+  });
+
+  withShell("builds what a reference names with the quoted build tags it requires", () => {
+    const result = runFabr(PROJECT, ["run", 'hi<GO_TAGS="osusergo,netgo">']);
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout).to.equal("example.com/hello/cmd/hi with example.com/greet -tags=netgo,osusergo\n");
+  });
+
   withShell("runs a go_program built from its own sources, a module of its own", () => {
     const result = runFabr(PROJECT, ["run", "solo"]);
     expect(result.status, result.stderr).to.equal(0);
@@ -152,6 +187,33 @@ describe("e2e: Go modules", () => {
   it("builds a module with no main package to nothing", () => {
     const result = runFabr(PROJECT, ["build", "example.com/greet"]);
     expect(result.status, result.stderr).to.equal(0);
+  });
+
+  withShell("leaves out a main package the build tags exclude", () => {
+    const result = runFabr({ ...PROJECT, "hello/tools/hi/main.go": "//go:build tools\n\npackage main\n\nfunc main() {}\n" }, [
+      "ls",
+      "example.com/hello",
+    ]);
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout.split("\n").filter(Boolean).sort()).to.deep.equal(["cmd/hi", "hello"]);
+  });
+
+  it("refuses two main packages that build binaries of one name", () => {
+    const result = runFabr({ ...PROJECT, "hello/tools/hi/main.go": "package main\n\nfunc main() {}\n" }, [
+      "build",
+      "example.com/hello",
+    ]);
+    expect(result.status).to.not.equal(0);
+    expect(result.stderr).to.contain("example.com/hello's main packages cmd/hi and tools/hi both build a binary named hi");
+  });
+
+  it("refuses a go_program whose main is no main package", () => {
+    const result = runFabr(
+      { ...PROJECT, "PROJECT.fabr": PROJECT["PROJECT.fabr"] + "go_program lib { srcs = example.com/greet; }\n" },
+      ["build", "lib"]
+    );
+    expect(result.status).to.not.equal(0);
+    expect(result.stderr).to.contain("example.com/greet has no main package in the module's root");
   });
 
   it("reads a go_program built from a module as that module's sources", () => {
@@ -184,6 +246,20 @@ describe("e2e: Go modules", () => {
     expect(result.stderr).to.contain("mixed's srcs must be one module or the program's own Go sources, not both");
   });
 
+  withShell("takes files a reference selects among a go_program's own sources", () => {
+    const result = runFabr(
+      {
+        ...PROJECT,
+        "PROJECT.fabr":
+          PROJECT["PROJECT.fabr"] +
+          "go_program withdata { srcs = ./solo:**/*.go hi:hi -> data/hi; deps = go1.22 example.com/greet; }\n",
+      },
+      ["ls", "withdata<BUILD_OPERATION=sources>"]
+    );
+    expect(result.status, result.stderr).to.equal(0);
+    expect(result.stdout.split("\n").filter(Boolean).sort()).to.deep.equal(["data/hi", "go.mod", "main.go"]);
+  });
+
   it("writes a module's GODEBUG flags into its go.mod's godebug block", () => {
     const result = runFabr(
       {
@@ -199,11 +275,66 @@ describe("e2e: Go modules", () => {
     expect(result.stdout).to.equal("module example.com/greet\n\ngo 1.22\n\ngodebug (\n\thttp2client=0\n\tpanicnil=1\n)\n");
   });
 
+  it("ignores a go.mod, go.sum and go.work among a module's srcs", () => {
+    const project = {
+      ...PROJECT,
+      "PROJECT.fabr": PROJECT["PROJECT.fabr"].replace("srcs = greet:**/*.go;", "srcs = greet:**;"),
+      "greet/go.mod": "module example.com/other\n\ngo 1.10\n",
+      "greet/go.sum": "example.com/other v1.0.0 h1:AAAA=\n",
+      "greet/go.work": "go 1.22\n\nuse .\n",
+    };
+    const listed = runFabr(project, ["ls", "example.com/greet<BUILD_OPERATION=sources>"]);
+    expect(listed.status, listed.stderr).to.equal(0);
+    expect(listed.stdout.split("\n").filter(Boolean).sort()).to.deep.equal(["go.mod", "greet.go", "greet_test.go"]);
+    const written = runFabr(project, ["cat", "example.com/greet<BUILD_OPERATION=sources>:go.mod"]);
+    expect(written.status, written.stderr).to.equal(0);
+    expect(written.stdout).to.equal("module example.com/greet\n\ngo 1.22\n");
+  });
+
   it("tests a module with go test", () => {
     const result = runFabr(PROJECT, ["test", "example.com/hello", "example.com/greet"]);
     expect(result.status, result.stderr).to.equal(0);
     expect(result.stderr).to.contain("example.com/hello: 2 tests passed");
     expect(result.stderr).to.contain("example.com/greet: 1 test passed");
+  });
+
+  it("tests a module with the build tags GO_TAGS names", () => {
+    const project = {
+      ...PROJECT,
+      "greet/integration_test.go":
+        '//go:build integration\n\npackage greet\n\nimport "testing"\n\nfunc TestIntegration(t *testing.T) {}\n',
+    };
+    const untagged = runFabr(project, ["test", "example.com/greet"]);
+    expect(untagged.status, untagged.stderr).to.equal(0);
+    expect(untagged.stderr).to.contain("example.com/greet: 1 test passed");
+    const tagged = runFabr(project, ["test", "-DGO_TAGS=integration", "example.com/greet"]);
+    expect(tagged.status, tagged.stderr).to.equal(0);
+    expect(tagged.stderr).to.contain("example.com/greet: 2 tests passed");
+  });
+
+  it("tests a module with its tests, test_resources and test_deps, which the module leaves out", () => {
+    const project = {
+      ...PROJECT,
+      "PROJECT.fabr":
+        PROJECT["PROJECT.fabr"].replace(
+          "srcs = greet:**/*.go; deps = go1.22;",
+          "srcs = greet:**; deps = go1.22; tests = greet:**/*_test.go; " +
+            "test_resources = greet:testdata/**; test_deps = example.com/check;"
+        ) + "go_module example.com/check { srcs = check:**/*.go; deps = go1.22; }\n",
+      "greet/greet_test.go":
+        'package greet\n\nimport "testing"\n\n// needs testdata/in.txt\n// needs example.com/check\n\nfunc TestHello(t *testing.T) {}\n',
+      "greet/testdata/in.txt": "input\n",
+      "check/check.go": "package check\n",
+    };
+    const tested = runFabr(project, ["test", "example.com/greet"]);
+    expect(tested.status, tested.stderr).to.equal(0);
+    expect(tested.stderr).to.contain("example.com/greet: 1 test passed");
+    const listed = runFabr(project, ["ls", "example.com/greet<BUILD_OPERATION=sources>"]);
+    expect(listed.status, listed.stderr).to.equal(0);
+    expect(listed.stdout.split("\n").filter(Boolean).sort()).to.deep.equal(["go.mod", "greet.go"]);
+    const written = runFabr(project, ["cat", "example.com/greet<BUILD_OPERATION=sources>:go.mod"]);
+    expect(written.status, written.stderr).to.equal(0);
+    expect(written.stdout).to.equal("module example.com/greet\n\ngo 1.22\n");
   });
 
   it("reports a failing test as the target's failure", () => {

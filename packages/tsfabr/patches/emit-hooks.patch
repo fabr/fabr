@@ -1,0 +1,143 @@
+diff --git a/internal/compiler/customtransformers.go b/internal/compiler/customtransformers.go
+new file mode 100644
+index 0000000..07c39ae
+--- /dev/null
++++ b/internal/compiler/customtransformers.go
+@@ -0,0 +1,22 @@
++package compiler
++
++import (
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/printer"
++)
++
++// CustomTransform is a transform an embedder adds to a program's emit: given
++// the emit's resolver (its context, with the node factory and what makes
++// visitors, and what the checker answers about the file's names) and a file,
++// it returns the file transformed.
++type CustomTransform func(resolver printer.EmitResolver, file *ast.SourceFile) *ast.SourceFile
++
++// CustomTransformers are transforms added to a program's emit, as the
++// TypeScript API's `customTransformers` are: Before run on each file before
++// the emit's own script transforms, After after them, and AfterDeclarations
++// after the declaration transforms, on each file's declarations.
++type CustomTransformers struct {
++	Before            []CustomTransform
++	After             []CustomTransform
++	AfterDeclarations []CustomTransform
++}
+diff --git a/internal/compiler/emitter.go b/internal/compiler/emitter.go
+index d16f987..c1435ef 100644
+--- a/internal/compiler/emitter.go
++++ b/internal/compiler/emitter.go
+@@ -42,6 +42,7 @@ type emitter struct {
+ 	writeFile          WriteFile
+ 	tr                 *tracing.Tracing
+ 	prints             []func()
++	custom             *CustomTransformers
+ }
+ 
+ // transform runs the JS and declaration transformers for the file, the part of emit that uses the checker. print
+@@ -86,9 +87,19 @@ func (e *emitter) runScriptTransformers(emitResolver printer.EmitResolver, sourc
+ 	if e.tr != nil {
+ 		defer e.tr.Push(tracing.PhaseEmit, "transformNodes", map[string]any{"path": string(sourceFile.PathKey())}, false)()
+ 	}
++	if e.custom != nil {
++		for _, transform := range e.custom.Before {
++			sourceFile = transform(emitResolver, sourceFile)
++		}
++	}
+ 	for _, transformer := range getScriptTransformers(emitResolver, e.host, sourceFile) {
+ 		sourceFile = transformer.TransformSourceFile(sourceFile)
+ 	}
++	if e.custom != nil {
++		for _, transform := range e.custom.After {
++			sourceFile = transform(emitResolver, sourceFile)
++		}
++	}
+ 	return sourceFile
+ }
+ 
+@@ -101,6 +112,11 @@ func (e *emitter) runDeclarationTransformers(emitResolver printer.EmitResolver,
+ 		sourceFile = transformer.TransformSourceFile(sourceFile)
+ 		diags = append(diags, transformer.GetDiagnostics()...)
+ 	}
++	if e.custom != nil {
++		for _, transform := range e.custom.AfterDeclarations {
++			sourceFile = transform(emitResolver, sourceFile)
++		}
++	}
+ 	return sourceFile, diags
+ }
+ 
+diff --git a/internal/compiler/program.go b/internal/compiler/program.go
+index 30dc482..6b95187 100644
+--- a/internal/compiler/program.go
++++ b/internal/compiler/program.go
+@@ -2044,6 +2044,8 @@ type EmitOptions struct {
+ 	EmitOnly          EmitOnly
+ 	ForceEmit         bool
+ 	WriteFile         WriteFile
++	// CustomTransformers are transforms added to the emit's own.
++	CustomTransformers *CustomTransformers
+ }
+ 
+ type EmitResult struct {
+@@ -2100,6 +2102,7 @@ func (p *Program) Emit(ctx context.Context, options EmitOptions) *EmitResult {
+ 			sourceFile: sourceFile,
+ 			emitOnly:   options.EmitOnly,
+ 			forceEmit:  options.ForceEmit,
++			custom:     options.CustomTransformers,
+ 			writeFile: func(fileName tspath.RootedFilePath, text string, data *WriteFileData) error {
+ 				if err := ctx.Err(); err != nil {
+ 					return err
+diff --git a/internal/diagnostics/message_new.go b/internal/diagnostics/message_new.go
+new file mode 100644
+index 0000000..bb56c8c
+--- /dev/null
++++ b/internal/diagnostics/message_new.go
+@@ -0,0 +1,8 @@
++package diagnostics
++
++// NewMessage returns a message of its own, outside the compiler's catalogue:
++// code (outside every range the compiler assigns), category, and its text,
++// with `{0}`-style placeholders for its arguments. It is never localized.
++func NewMessage(code int32, category Category, text string) *Message {
++	return &Message{code: code, category: category, key: Key(text), text: text}
++}
+diff --git a/internal/execute/tsc/emit.go b/internal/execute/tsc/emit.go
+index fb65ce6..6336160 100644
+--- a/internal/execute/tsc/emit.go
++++ b/internal/execute/tsc/emit.go
+@@ -41,6 +41,11 @@ type EmitInput struct {
+ 	Testing            CommandLineTesting
+ 	TestingMTimesCache *collections.SyncMap[tspath.PathKey, time.Time]
+ 	Tracing            *tracing.Tracing
++	// FinishDiagnostics, where set, is given the compilation's diagnostics
++	// before they are sorted and reported, and returns those to report.
++	FinishDiagnostics func(diagnostics []*ast.Diagnostic) []*ast.Diagnostic
++	// CustomTransformers, where set, are added to the program's emit.
++	CustomTransformers *compiler.CustomTransformers
+ }
+ 
+ func EmitAndReportStatistics(ctx context.Context, input EmitInput) (CompileAndEmitResult, *Statistics) {
+@@ -138,7 +143,8 @@ func EmitFilesAndReportErrors(ctx context.Context, input EmitInput) (result Comp
+ 	if !input.ProgramLike.Options().ListFilesOnly.IsTrue() {
+ 		emitStart := input.Sys.Now()
+ 		emitResult = input.ProgramLike.Emit(ctx, compiler.EmitOptions{
+-			WriteFile: input.WriteFile,
++			WriteFile:          input.WriteFile,
++			CustomTransformers: input.CustomTransformers,
+ 		})
+ 		result.times.emitTime += input.Sys.Now().Sub(emitStart)
+ 	}
+@@ -152,6 +158,9 @@ func EmitFilesAndReportErrors(ctx context.Context, input EmitInput) (result Comp
+ 		input.Testing.OnEmittedFiles(emitResult, input.TestingMTimesCache)
+ 	}
+ 
++	if input.FinishDiagnostics != nil {
++		allDiagnostics = input.FinishDiagnostics(allDiagnostics)
++	}
+ 	allDiagnostics = compiler.SortAndDeduplicateDiagnostics(allDiagnostics)
+ 	for _, diagnostic := range allDiagnostics {
+ 		if ctx.Err() != nil {

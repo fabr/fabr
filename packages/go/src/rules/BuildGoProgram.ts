@@ -22,8 +22,8 @@
  * ({@link programModule}) with `GO`, for the target platform, over the module
  * and every module it reaches,
  * each read as its sources, in vendor mode, with the flags `BUILD_TYPE` asks
- * for (`buildTypeFlags`). It yields the binary, named as the target is (its
- * last part).
+ * for and the build tags `GO_TAGS` names (`buildFlags`). It yields the
+ * binary, named as the target is (its last part).
  */
 
 import * as path from "path";
@@ -31,21 +31,17 @@ import {
   Computable,
   defineRule,
   FabrError,
-  PackageFileSet,
   PackageSources,
   SOURCES_OVERRIDE,
   TARGET,
   TargetContext,
   TREE_MOUNT,
 } from "@fabr-build/core";
-import { buildTypeFlags, createGoBuildAction } from "../GoBuildAction";
+import { buildFlags, createGoBuildAction } from "../GoBuildAction";
 import { goTargetEnvironment } from "../GoToolchain";
 import { GO_FORMAT } from "../GoProtocol";
 import { mainModuleRequirements, namedModule } from "../MainModule";
-import { mainModuleOf, mainPackagesOf, vendoredTree } from "../Vendor";
-
-/** Where the step's `go build` writes the binary. */
-const BINARY_DIR = ".fabr-bin";
+import { mainModuleOf, vendoredTree } from "../Vendor";
 
 /** The `go_program` rule, under `build`. */
 export default defineRule({
@@ -62,28 +58,19 @@ export default defineRule({
         context.getGlobalString(TARGET),
         context.getGlobalString("BUILD_TYPE"),
         context.getProperty("main"),
+        context.getGlobalString("GO_TAGS"),
       ],
-      (go, target, buildType, main) => {
+      (go, target, buildType, main, tags) => {
         const built = mainModuleOf(context, module);
         const environment = goTargetEnvironment(target);
         const mainPackage = packagePathOf(context, main?.toString().toUnmaskedString() ?? ".");
         const windows = environment.some(([name, value]) => name === "GOOS" && value === "windows");
         const binary = `${path.posix.basename(context.name)}${windows ? ".exe" : ""}`;
-        return Computable.forAll(
-          [vendoredTree(built), mainPackagesOf(built), context.execution.buildCache.ensureTree(go)],
-          (files, mains) => {
-            checkMainPackage(context, built, mainPackage, mains);
-            /* Written apart from the module's files, which may hold a directory of the binary's name. */
-            const flags = buildTypeFlags(buildType.toUnmaskedString());
-            const argv = go.toCommandLine(
-              ["build", "-trimpath", "-buildvcs=false", ...flags, "-o", `${BINARY_DIR}/${binary}`, mainPackage],
-              {
-                base: path.posix.join(TREE_MOUNT, go.toManifestHash()),
-              }
-            );
-            return createGoBuildAction(files, argv, environment, `${BINARY_DIR}:${binary}`);
-          }
-        );
+        return Computable.forAll([vendoredTree(built), context.execution.buildCache.ensureTree(go)], files => {
+          const flags = buildFlags(buildType.toUnmaskedString(), tags.toUnmaskedString());
+          const argv = go.toCommandLine([], { base: path.posix.join(TREE_MOUNT, go.toManifestHash()) });
+          return createGoBuildAction(files, argv, flags, environment, built.packageName!, { main: mainPackage, binary });
+        });
       }
     );
   },
@@ -118,19 +105,4 @@ function packagePathOf(context: TargetContext, main: string): string {
     throw new FabrError(`${context.name}'s main, '${main}', is not a directory of its module`);
   }
   return normal === "." ? "." : `./${normal}`;
-}
-
-/** Check that `main`, a `go build` package argument, names one of `mains`, the
- * directories of `module` holding a main package. Throws where it does not. */
-function checkMainPackage(context: TargetContext, module: PackageFileSet, main: string, mains: readonly string[]): void {
-  const dir = main === "." ? "" : main.substring("./".length);
-  if (mains.includes(dir)) {
-    return;
-  }
-  const shown = (each: string): string => (each === "" ? "the module's root" : each);
-  throw new FabrError(`${module.packageName} has no main package in ${shown(dir)}, which ${context.name} builds`).withHelp(
-    mains.length === 0
-      ? `${module.packageName} has no main package to build`
-      : `its main packages are in ${mains.map(shown).join(", ")}`
-  );
 }

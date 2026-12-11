@@ -1,0 +1,48 @@
+diff --git a/internal/compiler/fileloader.go b/internal/compiler/fileloader.go
+index 44b4d9d..a09ce11 100644
+--- a/internal/compiler/fileloader.go
++++ b/internal/compiler/fileloader.go
+@@ -908,7 +908,11 @@ func (p *fileLoader) resolveImportsAndModuleAugmentations(ctx context.Context, t
+ 			var resolvedModule *module.ResolvedModule
+ 			var trace []module.DiagAndArgs
+ 			var err error
+-			resolvedModule, trace, err = p.resolver.ResolveModuleName(moduleName, fileName, mode, redirect)
++			if usageResolver, ok := p.resolver.(module.UsageResolver); ok {
++				resolvedModule, trace, err = usageResolver.ResolveModuleNameForUsage(moduleName, fileName, mode, redirect, file, entry)
++			} else {
++				resolvedModule, trace, err = p.resolver.ResolveModuleName(moduleName, fileName, mode, redirect)
++			}
+ 			if err != nil {
+ 				p.moduleResolutionErrorOnce.Do(func() {
+ 					p.moduleResolutionError = err
+diff --git a/internal/module/usage.go b/internal/module/usage.go
+new file mode 100644
+index 0000000..70d3cf4
+--- /dev/null
++++ b/internal/module/usage.go
+@@ -0,0 +1,25 @@
++package module
++
++import (
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++	"github.com/microsoft/TypeScript/tsc/internal/tspath"
++)
++
++// UsageResolver is a Resolver that is told, for a module name a program
++// imports, the import it was written in. A program asks it in place of
++// ResolveModuleName for each of a file's imports; it answers per module name
++// and resolution mode of the file, the last import of a name deciding.
++type UsageResolver interface {
++	Resolver
++	// ResolveModuleNameForUsage resolves moduleName as ResolveModuleName does,
++	// where it is written at usage (its specifier) in file.
++	ResolveModuleNameForUsage(
++		moduleName string,
++		containingFile tspath.RootedFilePath,
++		resolutionMode core.ResolutionMode,
++		redirectedReference ResolvedProjectReference,
++		file *ast.SourceFile,
++		usage *ast.Node,
++	) (*ResolvedModule, []DiagAndArgs, error)
++}

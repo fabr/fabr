@@ -30,9 +30,8 @@ import { PnpResolver, splitSpecifier } from "../pnp/PnPResolver";
 import type { IPnpSerializedState } from "../pnp/PnPState";
 import { realpathKeepingVirtual } from "../pnp/VirtualPath";
 import { DECLARATION_EXTENSION } from "../tscDriver/Planning";
+import { type CompilerOptions, DECLARATION_FILE } from "../tscDriver/Driver";
 import {
-  type CompilerOptions,
-  DECLARATION_FILE,
   type IImportRewrite,
   type IInstalledResolution,
   type IResolutionHost,
@@ -40,7 +39,7 @@ import {
   configHost,
   conditionsOf,
   installResolution,
-} from "../tscDriver/tsc-driver";
+} from "../tscDriver/Ts6Compile";
 import { toPosix } from "../support/Paths";
 
 /** A compilation unit, as the editor's TypeScript server is shown it. */

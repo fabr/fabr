@@ -4,6 +4,7 @@ plugin @fabr-boot/js;
 
 include docs/BUILD.fabr;
 include packages/*/BUILD.fabr;
+include test/pnp/BUILD.fabr;
 
 FABR_VERSION=0.4.5;
 FABR_METADATA = {
@@ -27,7 +28,7 @@ FABR_METADATA = {
 };
 
 catalog @pkg {
-  deps = @npm:typescript:5.4.5 @npm:@types/node:22.15.3
+  deps = @npm:typescript:6.0.3 @npm:@types/node:22.15.3
          @npm:chai:4.3.6 @npm:@types/chai:4.3.1
          @npm:@types/jest:30.0.0
          @npm:@types/vscode:1.90.0
@@ -122,7 +123,7 @@ unicode_properties = @pkg:unicode-properties @pkg:@types/unicode-properties;
 @fabr-boot = @fabr-home:@fabr-build;
 js_script TSC_DRIVER {
   entry = @fabr-boot/js-tools:fabr-tsc;
-  deps = ${TYPESCRIPT};
+  deps = TYPESCRIPT -> typescript;
 }
 
 # Formatting, with the repository's .prettierrc. `fabr build prettier_check`
@@ -188,4 +189,5 @@ js_installation fabr_install {
 
 all = @fabr-build/core @fabr-build/js @fabr-build/js-tools @fabr-build/cli 
       @fabr-build/sass-pnp-importer @fabr-build/java @fabr-build/aws 
-      @fabr-build/container @fabr-build/migration @fabr-build/go fabr;
+      @fabr-build/container @fabr-build/migration @fabr-build/go fabr
+      pnp pnp_conformance;

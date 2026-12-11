@@ -1,0 +1,24 @@
+diff --git a/internal/compiler/program.go b/internal/compiler/program.go
+--- a/internal/compiler/program.go
++++ b/internal/compiler/program.go
+@@ -50,6 +50,11 @@
+ 	// SkipModuleResolution avoids all module and type reference resolution while
+ 	// still collecting import metadata needed for emit.
+ 	SkipModuleResolution bool
++	// RewritesTsExtensions is true where the caller's emit rewrites each
++	// relative specifier written with a TypeScript extension to the file the
++	// compile emits, so `allowImportingTsExtensions` is accepted in a compile
++	// that emits JavaScript, unless `noEmitOnError` is set.
++	RewritesTsExtensions bool
+ }
+ 
+ type ProgramHosts struct {
+@@ -1492,7 +1497,7 @@
+ 
+ 	moduleKind := options.GetEmitModuleKind()
+ 
+-	if options.AllowImportingTsExtensions.IsTrue() && !(options.NoEmit.IsTrue() || options.EmitDeclarationOnly.IsTrue() || options.RewriteRelativeImportExtensions.IsTrue()) {
++	if options.AllowImportingTsExtensions.IsTrue() && !(options.NoEmit.IsTrue() || options.EmitDeclarationOnly.IsTrue() || options.RewriteRelativeImportExtensions.IsTrue() || p.opts.RewritesTsExtensions && !options.NoEmitOnError.IsTrue()) {
+ 		createOptionValueDiagnostic("allowImportingTsExtensions", diagnostics.Option_allowImportingTsExtensions_can_only_be_used_when_one_of_noEmit_emitDeclarationOnly_or_rewriteRelativeImportExtensions_is_set)
+ 	}
+ 

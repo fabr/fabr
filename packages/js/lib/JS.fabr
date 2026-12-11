@@ -31,8 +31,9 @@ default JS_BUNDLE_FORMAT<JS_TARGET=*-commonjs> = cjs;
 default JS_BUNDLE_FORMAT<JS_TARGET=!(*-*)> = cjs;
 
 #
-# The TypeScript compiler that compiles your sources, as a version or a range.
-# A dist-tag such as `latest` is not accepted.
+# The TypeScript compiler that compiles your sources, as a version or a range:
+# `typescript` 5 or 6, or `@fabr-build/tsfabr` for TypeScript 7. A dist-tag
+# such as `latest` is not accepted.
 #
 
 default TYPESCRIPT = @npm:typescript:5.6.3;
@@ -678,7 +679,7 @@ default NODE = @node:24.22.1:node;
 #
 default js_script TSC_DRIVER {
     entry = @fabr-build/js-tools:fabr-tsc;
-    deps = ${TYPESCRIPT};
+    deps = TYPESCRIPT -> typescript;
 }
 
 #

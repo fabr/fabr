@@ -18,7 +18,7 @@
  */
 
 import { expect } from "chai";
-import { goQuoted } from "./GoBuildAction";
+import { buildFlags, buildTypeFlags, goQuoted, tagFlags } from "./GoBuildAction";
 
 describe("a word of a command line Go splits", () => {
   it("is quoted only where it holds a space or a quote, with no escapes", () => {
@@ -29,5 +29,31 @@ describe("a word of a command line Go splits", () => {
 
   it("cannot hold both kinds of quote", () => {
     expect(() => goQuoted(`a'b"c`)).to.throw("holds both kinds of quote");
+  });
+});
+
+describe("the go build flags of a configuration", () => {
+  it("asks for no optimization under debug, no symbols under release, and nothing otherwise", () => {
+    expect(buildTypeFlags("debug")).to.deep.equal(["-gcflags=all=-N -l"]);
+    expect(buildTypeFlags("release")).to.deep.equal(["-ldflags=-s -w"]);
+    expect(buildTypeFlags("fastbuild")).to.deep.equal([]);
+  });
+
+  it("gives no -tags flag for no tags", () => {
+    expect(tagFlags("")).to.deep.equal([]);
+    expect(tagFlags(" , ")).to.deep.equal([]);
+  });
+
+  it("gives the tags separated by spaces or commas as one sorted -tags flag, each once", () => {
+    expect(tagFlags("netgo")).to.deep.equal(["-tags=netgo"]);
+    expect(tagFlags("osusergo netgo")).to.deep.equal(["-tags=netgo,osusergo"]);
+    expect(tagFlags("netgo,osusergo")).to.deep.equal(["-tags=netgo,osusergo"]);
+    expect(tagFlags(" osusergo,  netgo ,netgo ")).to.deep.equal(["-tags=netgo,osusergo"]);
+  });
+
+  it("puts the build type's flags before the tags", () => {
+    expect(buildFlags("release", "netgo")).to.deep.equal(["-ldflags=-s -w", "-tags=netgo"]);
+    expect(buildFlags("debug", "")).to.deep.equal(["-gcflags=all=-N -l"]);
+    expect(buildFlags("fastbuild", "")).to.deep.equal([]);
   });
 });

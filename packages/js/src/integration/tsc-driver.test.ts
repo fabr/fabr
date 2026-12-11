@@ -25,7 +25,7 @@
 import { expect } from "chai";
 import { cssImportRewrites } from "../CSSCompile";
 import { importRewrites } from "../rules/BuildJSCompile";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -45,22 +45,25 @@ import {
   parseChangesDocument,
   toCompileTelemetry,
   toRunReport,
+  Ts6Compile,
+  Ts7Compile,
   TscDriver,
 } from "@fabr-build/js-tools";
 
+const { main } = TscDriver;
+const { compileTs7 } = Ts7Compile;
 const {
   assertDrivableCompiler,
   canonicalizeUnions,
   emittedPathOf,
   emittedSpecifier,
-  main,
   CHECK_SIDE_EFFECT_IMPORTS,
   relativizeBuildRoot,
   resolutionFor,
   supportsOption,
   rewriteDeclaration,
   withinSourceRoot,
-} = TscDriver;
+} = Ts6Compile;
 
 /** A staged workspace: sources, a tsconfig, a manifest, and a store the
  * manifest's locations point into through the same link a build step stages. */
@@ -111,6 +114,12 @@ function fixture(): IFixture {
       return reference;
     },
   };
+}
+
+/** @return a stand-in for the compile's resolution, for a rewrite run with no
+ * compile: the first file the table publishes for a specifier. */
+function forward(resolver: PnpResolver, conditions: ReadonlySet<string>): (specifier: string, issuer: string) => string | undefined {
+  return (specifier, issuer) => resolver.resolveAll(specifier, issuer, conditions)[0];
 }
 
 /** Write the workspace's project and manifest. */
@@ -190,6 +199,15 @@ function stage(
   );
 }
 
+/** The tsfabr binary the suite compiles with through `compileTs7`, where
+ * the test's environment names one (`TSFABR_UNDER_TEST`, relative to the
+ * working directory, its Windows `.exe` left off); the driver's in-process
+ * `main` otherwise. */
+const TSFABR =
+  process.env.TSFABR_UNDER_TEST === undefined
+    ? undefined
+    : path.resolve(process.env.TSFABR_UNDER_TEST + (process.platform === "win32" ? ".exe" : ""));
+
 /** Run the driver in `root`, capturing what it writes where tsc writes its
  * diagnostics. */
 function compile(root: string, argv: string[] = []): { status: number; output: string } {
@@ -202,7 +220,7 @@ function compile(root: string, argv: string[] = []): { status: number; output: s
   }) as typeof process.stdout.write;
   try {
     process.chdir(root);
-    return { status: main(argv), output };
+    return { status: TSFABR === undefined ? main(argv) : compileTs7(TSFABR, argv), output };
   } finally {
     process.stdout.write = write;
     process.chdir(cwd);
@@ -293,6 +311,16 @@ describe("the tsc driver", () => {
     expect(emitted).to.not.contain("./a.ts");
   });
 
+  it("reports type errors in a compile accepting imports written with a TypeScript extension", () => {
+    stageTsExtensions("commonjs");
+    fs.writeFileSync(path.join(work.root, "src/index.ts"), 'import { a } from "./a.ts";\nexport const b: string = a;\n');
+
+    const { status, output } = compile(work.root);
+    expect(output).to.contain("TS2322");
+    expect(output).to.not.contain("TS5096");
+    expect(status).to.not.equal(0);
+  });
+
   it("reports the refusal of TypeScript-extension imports where it stops the emit under noEmitOnError", () => {
     stageTsExtensions("commonjs", { noEmitOnError: true });
     fs.writeFileSync(path.join(work.root, "src/index.ts"), 'export { a } from "./a.ts";\n');
@@ -341,10 +369,11 @@ describe("the tsc driver", () => {
     expect(withPool.output).to.equal("");
     expect(withPool.status).to.equal(0);
 
-    /* And with the pool emptied it fails exactly where it should: the sidecar
-     * is reachable to nobody, so the phantom edge has no types. */
+    /* And with the sidecar undeclared it fails exactly where it should: it is
+     * reachable to nobody, so the phantom edge has no types. */
     fs.rmSync(path.join(work.root, "build"), { recursive: true, force: true });
-    stage(work.root, rows, declared, []);
+    const undeclared = declared.filter(([name]) => name !== "@types/three");
+    stage(work.root, rows, undeclared, undeclared);
     const strict = compile(work.root);
     expect(strict.status).to.not.equal(0);
     /* Reported exactly as the compiler reports a typeless dependency anywhere
@@ -809,6 +838,79 @@ describe("the tsc driver", () => {
     expect(fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8")).to.contain("the sidecar types");
   });
 
+  it("leaves a dependency's JavaScript unchecked under allowJs, its imports untyped", () => {
+    /* A package that ships no typings is an untyped module: with implicit
+     * `any` allowed its imports are `any`, whatever names they take. Its
+     * JavaScript is not part of the program, so what it exports is not checked
+     * against them. */
+    const untyped = work.add("untyped", { "index.js": "exports.made = 1;\n" }, { main: "index.js" });
+    stage(work.root, [["untyped", untyped, [["untyped", untyped]]]], [["untyped", untyped]], []);
+    const configPath = path.join(work.root, "tsconfig.json");
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    config.compilerOptions = { ...config.compilerOptions, allowJs: true, noImplicitAny: false };
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    fs.writeFileSync(
+      work.root + "/src/index.ts",
+      'import { Shape, made } from "untyped";\nexport const shaped: Shape | undefined = undefined;\nexport const which = made;\n'
+    );
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    expect(output).to.not.contain("TS2305");
+  });
+
+  it("names a type an @types package declares by the module it types, in an emitted declaration", () => {
+    /* The declaration emitter writes `import("…")` for a type the source never
+     * imports (here reached through `maker`). A consumer imports the module, and
+     * its own resolution finds the `@types` package, so the declaration names
+     * the module, scoped names included. */
+    const plain = work.add(
+      "@types/gadget",
+      { "index.d.ts": "export interface Gadget { size: number }\n" },
+      { main: "", types: "index.d.ts" }
+    );
+    const scoped = work.add(
+      "@types/acme__widgets",
+      { "index.d.ts": "export interface Widget { spin(): void }\n" },
+      { main: "", types: "index.d.ts" }
+    );
+    const maker = work.add(
+      "maker",
+      {
+        "index.js": "exports.make = () => ({ size: 1 });\nexports.makeWidget = () => ({ spin() {} });\n",
+        "index.d.ts":
+          'import type { Gadget } from "gadget";\nimport type { Widget } from "@acme/widgets";\n' +
+          "export declare function make(): Gadget;\nexport declare function makeWidget(): Widget;\n",
+      },
+      { main: "index.js", types: "index.d.ts" }
+    );
+    const types: Array<[string, string]> = [
+      ["@types/gadget", plain],
+      ["@types/acme__widgets", scoped],
+    ];
+    stage(
+      work.root,
+      [
+        ["maker", maker, [["maker", maker], ...types]],
+        ["@types/gadget", plain, [["@types/gadget", plain]]],
+        ["@types/acme__widgets", scoped, [["@types/acme__widgets", scoped]]],
+      ],
+      [["maker", maker], ...types],
+      []
+    );
+    fs.writeFileSync(
+      work.root + "/src/index.ts",
+      'import { make, makeWidget } from "maker";\nexport const both = { g: make(), w: makeWidget() };\n'
+    );
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    const declaration = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(declaration).to.contain('import("gadget").Gadget');
+    expect(declaration).to.contain('import("@acme/widgets").Widget');
+    expect(declaration).to.not.contain("@types/");
+  });
+
   it("refuses a subpath the map does not publish, whatever the sidecar offers", () => {
     /* An `@types` package describes a module the program can LOAD. It may fill
      * in declarations for a name the package published and left untyped; it may
@@ -1174,17 +1276,292 @@ describe("the tsc driver", () => {
       { exports: { ".": "./dist/index.d.ts", "./client": "./dist/client/index.d.ts" } }
     );
     stage(work.root, [["modern", modern, [["modern", modern]]]], [["modern", modern]], []);
-    const resolver = PnpResolver.load(work.root, ["types", "require", "node"])!;
+    const conditions = new Set(["types", "require", "node"]);
+    const resolver = PnpResolver.load(work.root, conditions)!;
     const emitted = path.join(work.root, "build/index.d.ts");
 
-    expect(
-      rewriteDeclaration(emitted, `export declare const s: import("../.fabr-tree/${modern}/dist/client/index.d.ts").x;\n`, resolver)
-    ).to.contain('import("modern/client")');
+    /* However the compiler spelled the file: by name, by the JavaScript beside
+     * it, or by its directory. */
+    for (const spelled of ["dist/client/index.d.ts", "dist/client/index.js", "dist/client"]) {
+      expect(
+        rewriteDeclaration(
+          emitted,
+          `export declare const s: import("../.fabr-tree/${modern}/${spelled}").x;\n`,
+          resolver,
+          conditions,
+          forward(resolver, conditions)
+        ),
+        spelled
+      ).to.contain('import("modern/client")');
+    }
     /* A file the map publishes no name for still leaves the pool — it is named
      * by path, which is the honest answer and not a tree reference. */
     expect(
-      rewriteDeclaration(emitted, `export declare const s: import("../.fabr-tree/${modern}/dist/internal.d.ts").y;\n`, resolver)
+      rewriteDeclaration(
+        emitted,
+        `export declare const s: import("../.fabr-tree/${modern}/dist/internal.d.ts").y;\n`,
+        resolver,
+        conditions,
+        forward(resolver, conditions)
+      )
     ).to.contain('import("modern/dist/internal.d.ts")');
+  });
+
+  it("ships the name a package publishes for a file under the compile's conditions", () => {
+    /* `chain` publishes its types for `require` under `types`: a consumer
+     * compiled as CommonJS that reaches them only through `wrapper` names them
+     * by the package, not by the file the map leads to. */
+    const chain = work.add(
+      "chain",
+      {
+        "dist/index.d.cts": "export interface Tool { name: string; }\nexport declare function tool(): Tool;\n",
+        "dist/index.cjs": "exports.tool = () => ({ name: 'tool' });\n",
+        "dist/index.d.ts": "export interface Tool { name: string; }\nexport declare function tool(): Tool;\n",
+        "dist/index.js": "export const tool = () => ({ name: 'tool' });\n",
+      },
+      {
+        exports: {
+          ".": {
+            require: { types: "./dist/index.d.cts", default: "./dist/index.cjs" },
+            import: { types: "./dist/index.d.ts", default: "./dist/index.js" },
+          },
+        },
+      }
+    );
+    const wrapper = work.add("wrapper", { "index.d.ts": 'export { tool } from "chain";\n' });
+    stage(
+      work.root,
+      [
+        [
+          "wrapper",
+          wrapper,
+          [
+            ["wrapper", wrapper],
+            ["chain", chain],
+          ],
+        ],
+        ["chain", chain, [["chain", chain]]],
+      ],
+      [["wrapper", wrapper]],
+      []
+    );
+    fs.writeFileSync(work.root + "/src/index.ts", 'import { tool } from "wrapper";\nexport const made = tool();\n');
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    const emitted = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(emitted, emitted).to.contain('import("chain").Tool');
+  });
+
+  /** Stage `name` as a dependency of `wrapper`, which re-exports its `object`,
+   * and compile a source calling it; return the declaration emitted. */
+  function emittedThroughWrapper(name: string, files: Record<string, string>, manifest: Record<string, unknown>): string {
+    const reached = work.add(name, files, manifest);
+    const wrapper = work.add("wrapper", { "index.d.ts": `export { object } from "${name}";\n` });
+    stage(
+      work.root,
+      [
+        [
+          "wrapper",
+          wrapper,
+          [
+            ["wrapper", wrapper],
+            [name, reached],
+          ],
+        ],
+        [name, reached, [[name, reached]]],
+      ],
+      [["wrapper", wrapper]],
+      []
+    );
+    fs.writeFileSync(work.root + "/src/index.ts", 'import { object } from "wrapper";\nexport const made = object();\n');
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    return fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+  }
+
+  it("names no file by a key whose types lead elsewhere", () => {
+    /* `split`'s `default` names the JavaScript beside the declaration the type
+     * is in, but `types` comes first: `split` reads as another file. */
+    const emitted = emittedThroughWrapper(
+      "split",
+      {
+        "types/index.d.ts": 'export { object } from "../dist/index";\n',
+        "dist/index.d.ts": "export interface Schema { kind: string; }\nexport declare function object(): Schema;\n",
+        "dist/index.js": "exports.object = () => ({ kind: 'object' });\n",
+      },
+      { exports: { ".": { types: "./types/index.d.ts", default: "./dist/index.js" } } }
+    );
+    expect(emitted, emitted).to.not.contain('import("split")');
+  });
+
+  it("names no file by a key whose JavaScript is untyped where a later target is typed", () => {
+    /* For a type, `sibling` reads as `b.d.ts`, the first target with typings;
+     * the declaration beside `a.cjs` is only a recovery where none has. */
+    const emitted = emittedThroughWrapper(
+      "sibling",
+      {
+        "a.d.ts": "export interface Schema { kind: string; }\nexport declare function object(): Schema;\n",
+        "a.cjs": "exports.object = () => ({ kind: 'object' });\n",
+        "b.d.ts": 'export { object } from "./a";\n',
+      },
+      { exports: { ".": { require: "./a.cjs", default: "./b.d.ts" } } }
+    );
+    expect(emitted, emitted).to.not.contain('import("sibling")');
+  });
+
+  it("names a file by a pattern key as the file, never its directory", () => {
+    /* A target names a file exactly: `wild/dist/types` names nothing, though
+     * the compiler wrote the directory. */
+    const emitted = emittedThroughWrapper(
+      "wild",
+      {
+        "index.d.ts": 'export { object } from "./dist/types/index.js";\n',
+        "dist/types/index.d.ts": "export interface Schema { kind: string; }\nexport declare function object(): Schema;\n",
+        "dist/types/index.js": "exports.object = () => ({ kind: 'object' });\n",
+      },
+      { exports: { ".": "./index.js", "./*": "./*" } }
+    );
+    expect(emitted, emitted).to.contain('import("wild/dist/types/index.js").Schema');
+  });
+
+  it("ships the name a package publishes for an index file", () => {
+    /* `shape` publishes `dist/types/index.d.ts` as the package itself, which
+     * the emitter names by its directory, and again as `shape/v3`: the first
+     * key in the map's order names it, as `tsc` names it. */
+    const shape = work.add(
+      "shape",
+      {
+        "dist/types/index.d.ts": "export interface Schema { kind: string; }\nexport declare function object(): Schema;\n",
+        "dist/cjs/index.js": "exports.object = () => ({ kind: 'object' });\n",
+      },
+      {
+        exports: {
+          ".": {
+            import: { types: "./dist/types/index.d.ts", default: "./dist/cjs/index.js" },
+            require: { types: "./dist/types/index.d.ts", default: "./dist/cjs/index.js" },
+          },
+          "./v3": {
+            import: { types: "./dist/types/index.d.ts", default: "./dist/cjs/index.js" },
+            require: { types: "./dist/types/index.d.ts", default: "./dist/cjs/index.js" },
+          },
+        },
+      }
+    );
+    const wrapper = work.add("wrapper", { "index.d.ts": 'export { object } from "shape";\n' });
+    stage(
+      work.root,
+      [
+        [
+          "wrapper",
+          wrapper,
+          [
+            ["wrapper", wrapper],
+            ["shape", shape],
+          ],
+        ],
+        ["shape", shape, [["shape", shape]]],
+      ],
+      [["wrapper", wrapper]],
+      []
+    );
+    fs.writeFileSync(work.root + "/src/index.ts", 'import { object } from "wrapper";\nexport const made = object();\n');
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    const emitted = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(emitted, emitted).to.contain('import("shape").Schema');
+  });
+
+  it("ships the name a package publishes for a file under a versioned types key", () => {
+    /* `versioned` publishes its types for every compiler this driver runs
+     * under `types@>=4.0`, ahead of the plain `types` key. */
+    const versioned = work.add(
+      "versioned",
+      {
+        "ts4/index.d.ts": "export interface Schema { kind: string; }\nexport declare function object(): Schema;\n",
+        "index.d.ts": "export {};\n",
+        "index.js": "exports.object = () => ({ kind: 'object' });\n",
+      },
+      { exports: { ".": { "types@>=4.0": "./ts4/index.d.ts", types: "./index.d.ts", default: "./index.js" } } }
+    );
+    const wrapper = work.add("wrapper", { "index.d.ts": 'export { object } from "versioned";\n' });
+    stage(
+      work.root,
+      [
+        [
+          "wrapper",
+          wrapper,
+          [
+            ["wrapper", wrapper],
+            ["versioned", versioned],
+          ],
+        ],
+        ["versioned", versioned, [["versioned", versioned]]],
+      ],
+      [["wrapper", wrapper]],
+      []
+    );
+    fs.writeFileSync(work.root + "/src/index.ts", 'import { object } from "wrapper";\nexport const made = object();\n');
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    const emitted = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(emitted, emitted).to.contain('import("versioned").Schema');
+  });
+
+  it("ships the name a package publishes for a JavaScript file, for its declaration beside it", () => {
+    /* `plain` publishes only its JavaScript; the compiler finds the declaration
+     * beside it, and names it by the package. */
+    const plain = work.add(
+      "plain",
+      {
+        "dist/index.d.ts": "export interface Schema { kind: string; }\nexport declare function object(): Schema;\n",
+        "dist/index.js": "exports.object = () => ({ kind: 'object' });\n",
+      },
+      { exports: { ".": "./dist/index.js" } }
+    );
+    const wrapper = work.add("wrapper", { "index.d.ts": 'export { object } from "plain";\n' });
+    stage(
+      work.root,
+      [
+        [
+          "wrapper",
+          wrapper,
+          [
+            ["wrapper", wrapper],
+            ["plain", plain],
+          ],
+        ],
+        ["plain", plain, [["plain", plain]]],
+      ],
+      [["wrapper", wrapper]],
+      []
+    );
+    fs.writeFileSync(work.root + "/src/index.ts", 'import { object } from "wrapper";\nexport const made = object();\n');
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    const emitted = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(emitted, emitted).to.contain('import("plain").Schema');
+  });
+
+  it("emits each union and type literal in canonical order", () => {
+    /* The compiler prints an inferred union in the order its member types were
+     * made, and a written one and a type literal's members as written; the
+     * declaration ships each sorted, so a wave and a full compile print one
+     * type alike. */
+    stage(work.root, [], [], []);
+    fs.writeFileSync(
+      work.root + "/src/index.ts",
+      ['export type Mode = "strict" | "off" | "moderate";', 'export const held = { b: 1, a: "x" };', ""].join("\n")
+    );
+
+    const { status, output } = compile(work.root);
+    expect(status, output).to.equal(0);
+    const emitted = fs.readFileSync(path.join(work.root, "build/index.d.ts"), "utf8");
+    expect(emitted, emitted).to.contain('Mode = "moderate" | "off" | "strict";');
+    expect(emitted.replace(/\s+/g, " "), emitted).to.contain("{ a: string; b: number; }");
   });
 
   it("refuses to emit a declaration naming a tree it cannot name a package for", () => {
@@ -1192,14 +1569,27 @@ describe("the tsc driver", () => {
      * ship a pool path that resolves to nothing outside this build. */
     const known = work.add("zustand", { "index.d.ts": "export declare const x: number;\n" });
     stage(work.root, [["zustand", known, [["zustand", known]]]], [["zustand", known]], []);
-    const resolver = PnpResolver.load(work.root, ["types", "import"])!;
+    const conditions = new Set(["types", "import"]);
+    const resolver = PnpResolver.load(work.root, conditions)!;
     const emitted = path.join(work.root, "build/index.d.ts");
 
-    expect(rewriteDeclaration(emitted, `export declare const s: import("../.fabr-tree/${known}").x;\n`, resolver)).to.contain(
-      'import("zustand")'
-    );
+    expect(
+      rewriteDeclaration(
+        emitted,
+        `export declare const s: import("../.fabr-tree/${known}").x;\n`,
+        resolver,
+        conditions,
+        forward(resolver, conditions)
+      )
+    ).to.contain('import("zustand")');
     expect(() =>
-      rewriteDeclaration(emitted, 'export declare const s: import("../.fabr-tree/nosuchkey/deep").x;\n', resolver)
+      rewriteDeclaration(
+        emitted,
+        'export declare const s: import("../.fabr-tree/nosuchkey/deep").x;\n',
+        resolver,
+        conditions,
+        forward(resolver, conditions)
+      )
     ).to.throw(/would ship a path into this build.s tree pool/);
   });
 
@@ -1393,7 +1783,8 @@ describe("rewriteDeclaration, over every form a declaration can carry a path in"
   it("rewrites each of them to the package name", () => {
     const zustand = work.add("zustand", { "index.d.ts": "export declare const x: number;\n" });
     stage(work.root, [["zustand", zustand, [["zustand", zustand]]]], [["zustand", zustand]], []);
-    const resolver = PnpResolver.load(work.root, ["types", "require"])!;
+    const conditions = new Set(["types", "require"]);
+    const resolver = PnpResolver.load(work.root, conditions)!;
     const emitted = path.join(work.root, "build/index.d.ts");
     const forms = [
       `export declare const a: import("../.fabr-tree/${zustand}").x;`,
@@ -1402,8 +1793,12 @@ describe("rewriteDeclaration, over every form a declaration can carry a path in"
       `/// <reference path="../.fabr-tree/${zustand}" />`,
     ];
     for (const form of forms) {
-      expect(rewriteDeclaration(emitted, `${form}\n`, resolver), form).to.contain('"zustand"');
-      expect(rewriteDeclaration(emitted, `${form}\n`, resolver), form).to.not.contain(".fabr-tree");
+      expect(rewriteDeclaration(emitted, `${form}\n`, resolver, conditions, forward(resolver, conditions)), form).to.contain(
+        '"zustand"'
+      );
+      expect(rewriteDeclaration(emitted, `${form}\n`, resolver, conditions, forward(resolver, conditions)), form).to.not.contain(
+        ".fabr-tree"
+      );
     }
   });
 });
@@ -1648,6 +2043,12 @@ describe("bridging module-system globals across the emit format", () => {
     expect(emitted).to.contain("{ __dirname: import.meta.dirname }");
   });
 
+  it("rewrites a path global exported as the default", () => {
+    const { status, output, read } = compileBridged("esnext", { "index.ts": "export default __dirname;\n" });
+    expect(status, output).to.equal(0);
+    expect(read("index.js")).to.contain("export default import.meta.dirname;");
+  });
+
   it("leaves a typeof guard and a shadowing binding exactly as written", () => {
     const { status, output, read } = compileBridged("esnext", {
       "index.ts":
@@ -1660,6 +2061,26 @@ describe("bridging module-system globals across the emit format", () => {
      * what makes the guard take its other branch honestly. */
     expect(emitted).to.contain('typeof __dirname !== "undefined" ? import.meta.dirname : "none"');
     expect(emitted).to.contain("function shadowed(__dirname) { return __dirname; }");
+  });
+
+  it("leaves a member, property or label that shares a global's name as written", () => {
+    const { status, output, read } = compileBridged("esnext", {
+      "index.ts":
+        "export const methods = { __filename() { return 1; }, get __dirname() { return 2; } };\n" +
+        "export class Fields { __dirname = 1; __filename(): number { return 2; } }\n" +
+        "export function destructured(o: { __filename: string }): string { const { __filename: f } = o; return f; }\n" +
+        "export function labelled(): void { __dirname: for (;;) { break __dirname; } }\n" +
+        "export const read = methods.__filename() + __dirname.length;\n",
+    });
+    expect(status, output).to.equal(0);
+    const emitted = read("index.js");
+    expect(emitted).to.contain("__filename() { return 1; }");
+    expect(emitted).to.contain("get __dirname() { return 2; }");
+    expect(emitted).to.contain("__dirname = 1;");
+    expect(emitted).to.contain("const { __filename: f } = o;");
+    expect(emitted).to.contain("__dirname: for (;;) {");
+    expect(emitted).to.contain("break __dirname;");
+    expect(emitted).to.contain("methods.__filename() + import.meta.dirname.length");
   });
 
   it("passes CommonJS scaffolding through an ES-module emit as the compiler does", () => {
@@ -1899,237 +2320,101 @@ describe("binding default imports of packages under an ES-module emit", () => {
   });
 });
 
-describe("relativizeBuildRoot", () => {
-  it("leaves text naming nothing under the root untouched", () => {
-    const text = 'const a = "/elsewhere/src/App.tsx";\n';
-    expect(relativizeBuildRoot(text, "/build/root")).to.equal(text);
-  });
+/* The corrections' cases, shared with tsfabr's Go port of them: the nearest
+ * test/tsfabr/emit-corrections.json above this test, the repository's own or
+ * the copy staged with the tests. Its `about` describes the format. */
+const CORRECTIONS_FILE = "test/tsfabr/emit-corrections.json";
 
-  it("takes the root however it is spelled, and every occurrence", () => {
-    const text = 'a("/build/root/src/a.tsx"); b("/build/root/src/b.tsx");';
-    const expected = 'a("src/a.tsx"); b("src/b.tsx");';
-    expect(relativizeBuildRoot(text, "/build/root")).to.equal(expected);
-    expect(relativizeBuildRoot(text, "/build/root/")).to.equal(expected);
-  });
-});
+/** One check: a call and what it must answer. */
+interface ICorrectionCheck {
+  call: "canonicalizeUnions" | "relativizeBuildRoot" | "emittedPathOf" | "withinSourceRoot" | "emittedSpecifier";
+  text?: string;
+  root?: string;
+  source?: string;
+  layout?: { rootDir?: string; outDir?: string; preserveJsx: boolean };
+  specifier?: string;
+  issuer?: string;
+  rootDir?: string | null;
+  from?: string;
+  target?: string;
+  expect: string | boolean | null;
+}
 
-describe("canonicalizeUnions", () => {
-  /* The real compiler, since the whole pass is a parse: the driver's own
-   * `typescript` is what it will run against. */
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const ts = require("typescript");
-  const canonical = (text: string): string => canonicalizeUnions(ts, "a.d.ts", text);
+/** @return the path of the corrections' case file, searching up from `dir`. */
+function findCorrections(dir: string): string {
+  const candidate = path.join(dir, CORRECTIONS_FILE);
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
+  const parent = path.dirname(dir);
+  if (parent === dir) {
+    throw new Error(`${CORRECTIONS_FILE} is not above ${__dirname}`);
+  }
+  return findCorrections(parent);
+}
 
-  it("leaves a declaration holding no union exactly as it was", () => {
-    const text = "export declare const value: number;\n";
-    expect(canonical(text)).to.equal(text);
-  });
+/** @return what the driver's function `check` names answers for it, paths in forward slashes. */
+function correctionOf(check: ICorrectionCheck): string | boolean | null {
+  const posix = (name: string | undefined): string | null => (name === undefined ? null : name.split(path.sep).join("/"));
+  switch (check.call) {
+    case "canonicalizeUnions":
+      /* The real compiler, since the whole pass is a parse: the driver's own
+       * `typescript` is what it will run against. */
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      return canonicalizeUnions(require("typescript"), "a.d.ts", check.text!);
+    case "relativizeBuildRoot":
+      return relativizeBuildRoot(check.text!, check.root!);
+    case "emittedPathOf":
+      return posix(emittedPathOf(check.source!, { ...check.layout!, rewriteExtensions: true }));
+    case "withinSourceRoot":
+      return withinSourceRoot(
+        check.specifier!,
+        path.resolve(check.issuer!),
+        check.rootDir === null ? undefined : path.resolve(check.rootDir!)
+      );
+    case "emittedSpecifier":
+      return emittedSpecifier(check.from!, check.target!);
+  }
+}
 
-  it("puts a union's members in one order however they arrived", () => {
-    const orders = [
-      'export declare const mode: "strict" | "off" | "moderate";\n',
-      'export declare const mode: "off" | "moderate" | "strict";\n',
-      'export declare const mode: "moderate" | "strict" | "off";\n',
-    ];
-    const answers = new Set(orders.map(canonical));
-    expect([...answers], "every permutation lands on the same text").to.have.length(1);
-    expect([...answers][0]).to.equal('export declare const mode: "moderate" | "off" | "strict";\n');
-  });
-
-  it("orders a nested union by what the inner one canonicalizes to", () => {
-    /* The outer sort keys on the members' CANONICAL text, so it cannot depend on
-     * the order the inner union happened to be printed in. */
-    const written = 'export declare const held: ("z" | "a")[] | "m";\n';
-    const other = 'export declare const held: ("a" | "z")[] | "m";\n';
-    expect(canonical(written)).to.equal(canonical(other));
-    expect(canonical(written)).to.equal('export declare const held: "m" | ("a" | "z")[];\n');
-  });
-
-  it("moves the members and not the layout around them", () => {
-    /* Splicing spans rather than reprinting: every separator, line break and
-     * indent stays where the compiler put it. */
-    const text = ["export declare const held: {", "    b: 2;", "} | {", "    a: 1;", "};", ""].join("\n");
-    expect(canonical(text)).to.equal(["export declare const held: {", "    a: 1;", "} | {", "    b: 2;", "};", ""].join("\n"));
-  });
-
-  it("canonicalizes a union the author wrote, like any other", () => {
-    /* A `.d.ts` is a generated artifact, and a consumer's compiler re-sorts
-     * every union by its own type ids on load, so the written order reaches
-     * nobody as meaning. */
-    expect(canonical('export type Mode = "b" | "a";\n')).to.equal('export type Mode = "a" | "b";\n');
-  });
-
-  it("sorts a type literal's members by name", () => {
-    const text = ["export declare const held: {", "    b: number;", "    a: string;", "};", ""].join("\n");
-    expect(canonical(text)).to.equal(["export declare const held: {", "    a: string;", "    b: number;", "};", ""].join("\n"));
-  });
-
-  it("leaves an interface exactly as it was written", () => {
-    /* The boundary of the pass: inference never synthesizes an `interface`, so
-     * one is always authored, always round-trips in written order, and is
-     * already deterministic — there is nothing to canonicalize. */
-    const text = ["export interface Held {", "    b: number;", "    a: string;", "}", ""].join("\n");
-    expect(canonical(text)).to.equal(text);
-  });
-
-  it("leaves a class's members exactly as they were written", () => {
-    const text = ["export declare class Held {", "    b: number;", "    a: string;", "}", ""].join("\n");
-    expect(canonical(text)).to.equal(text);
-  });
-
-  it("sorts an authored type-literal alias too, which is the cost of the boundary", () => {
-    /* The other side of that boundary: a type literal's member order carries
-     * the least meaning of any construct, and an interface is where a project
-     * that cares about order keeps it. */
-    expect(canonical("export type Held = { b: number; a: string; };\n")).to.equal("export type Held = { a: string; b: number; };\n");
-  });
-
-  it("never moves a member that has no name", () => {
-    /* Overload resolution reads call signatures in order, so permuting them
-     * would change meaning rather than bytes. The named members sort among the
-     * slots they already occupy; the signatures keep their index exactly. */
-    const text = [
-      "export declare const held: {",
-      "    (a: string): void;",
-      "    z: number;",
-      "    [key: string]: unknown;",
-      "    a: number;",
-      "};",
-      "",
-    ].join("\n");
-    expect(canonical(text)).to.equal(
-      [
-        "export declare const held: {",
-        "    (a: string): void;",
-        "    a: number;",
-        "    [key: string]: unknown;",
-        "    z: number;",
-        "};",
-        "",
-      ].join("\n")
-    );
-  });
-
-  it("carries a member's own doc comment along with it", () => {
-    const text = ["export declare const held: {", "    /** b. */", "    b: number;", "    /** a. */", "    a: string;", "};", ""].join(
-      "\n"
-    );
-    expect(canonical(text)).to.equal(
-      ["export declare const held: {", "    /** a. */", "    a: string;", "    /** b. */", "    b: number;", "};", ""].join("\n")
-    );
-  });
-
-  it("canonicalizes a literal nested in a union nested in a literal", () => {
-    const text = [
-      "export declare const held: {",
-      "    outer: {",
-      "        d: 1;",
-      "        c: 2;",
-      '    } | "z" | "y";',
-      "    inner: number;",
-      "};",
-      "",
-    ].join("\n");
-    expect(canonical(text)).to.equal(
-      [
-        "export declare const held: {",
-        "    inner: number;",
-        '    outer: "y" | "z" | {',
-        "        c: 2;",
-        "        d: 1;",
-        "    };",
-        "};",
-        "",
-      ].join("\n")
-    );
-  });
-
-  it("keeps a `|` that is not a union out of it", () => {
-    const text = "export declare const mask: number;\n";
-    expect(canonical(`${text}export declare function or(a: number): number;\n`)).to.equal(
-      `${text}export declare function or(a: number): number;\n`
-    );
-  });
-});
-
-describe("emittedPathOf", () => {
-  const layout = { rootDir: "/work/src", outDir: "/work/build", preserveJsx: false, rewriteExtensions: true };
-
-  it("re-roots a source into the output directory under its runtime extension", () => {
-    expect(emittedPathOf("/work/src/a/b.ts", layout)).to.equal(path.join("/work/build", "a/b.js"));
-    expect(emittedPathOf("/work/src/b.tsx", layout)).to.equal(path.join("/work/build", "b.js"));
-    expect(emittedPathOf("/work/src/b.mts", layout)).to.equal(path.join("/work/build", "b.mjs"));
-    expect(emittedPathOf("/work/src/b.cts", layout)).to.equal(path.join("/work/build", "b.cjs"));
-  });
-
-  it("keeps a .tsx extension where the project preserves JSX", () => {
-    expect(emittedPathOf("/work/src/b.tsx", { ...layout, preserveJsx: true })).to.equal(path.join("/work/build", "b.jsx"));
-    /* Only the JSX extension is affected — a .ts still emits JavaScript. */
-    expect(emittedPathOf("/work/src/b.ts", { ...layout, preserveJsx: true })).to.equal(path.join("/work/build", "b.js"));
-  });
-
-  it("emits beside the source when the project has no outDir", () => {
-    expect(emittedPathOf("/work/src/b.ts", { preserveJsx: false, rewriteExtensions: true })).to.equal("/work/src/b.js");
-  });
-
-  it("names nothing for a source this compile does not emit", () => {
-    /* A declaration emits no JavaScript at all... */
-    expect(emittedPathOf("/work/src/b.d.ts", layout)).to.equal(undefined);
-    /* ...an unknown extension is another producer's artifact... */
-    expect(emittedPathOf("/work/src/b.scss", layout)).to.equal(undefined);
-    /* ...and a source outside the root is a dependency, named by a package. */
-    expect(emittedPathOf("/elsewhere/b.ts", layout)).to.equal(undefined);
-    /* An outDir with no rootDir leaves the mapping under-determined. */
-    expect(emittedPathOf("/work/src/b.ts", { outDir: "/work/build", preserveJsx: false, rewriteExtensions: true })).to.equal(
-      undefined
-    );
-  });
-
-  describe("with import rewrites", () => {
-    /* The real rules, from the producer that ships them — so the driver's
-     * interpretation and the rule generating them cannot drift apart. */
-    const withRewrites = { ...layout, rewrites: importRewrites(cssImportRewrites()) };
-
-    it("takes no part in naming an output, the rules keying on specifiers", () => {
-      /* A resource declaration emits nothing, and the rules are consulted by the
-       * specifier transformer rather than here. */
-      expect(emittedPathOf("/work/src/a/Card.d.css.ts", withRewrites)).to.equal(undefined);
-      expect(emittedPathOf("/work/src/a/b.ts", withRewrites)).to.equal(path.join("/work/build", "a/b.js"));
-      expect(emittedPathOf("/work/src/b.d.ts", withRewrites)).to.equal(undefined);
+{
+  const corrections = JSON.parse(fs.readFileSync(findCorrections(__dirname), "utf8")) as {
+    groups: Array<{ describe: string; it: string; checks: ICorrectionCheck[] }>;
+  };
+  const suites = new Map<string, Array<{ it: string; checks: ICorrectionCheck[] }>>();
+  for (const group of corrections.groups) {
+    suites.set(group.describe, [...(suites.get(group.describe) ?? []), group]);
+  }
+  for (const [name, tests] of suites) {
+    describe(name, () => {
+      for (const test of tests) {
+        it(test.it, () => {
+          for (const check of test.checks) {
+            expect(correctionOf(check), JSON.stringify(check)).to.equal(check.expect);
+          }
+        });
+      }
     });
-  });
-});
+  }
+}
 
-describe("withinSourceRoot", () => {
-  const root = path.resolve("/work/src");
+describe("emittedPathOf with import rewrites", () => {
+  /* The real rules, from the producer that ships them — so the driver's
+   * interpretation and the rule generating them cannot drift apart. */
+  const withRewrites = {
+    rootDir: "/work/src",
+    outDir: "/work/build",
+    preserveJsx: false,
+    rewriteExtensions: true,
+    rewrites: importRewrites(cssImportRewrites()),
+  };
 
-  it("admits a specifier naming a file under the root, at any climb depth", () => {
-    expect(withinSourceRoot("./Card.module.scss", path.join(root, "a/Card.ts"), root)).to.equal(true);
-    /* A deep climb that still lands inside is ordinary, not suspicious. */
-    expect(withinSourceRoot("../../../etc/x.scss", path.join(root, "a/b/c/d/Deep.ts"), root)).to.equal(true);
-  });
-
-  it("refuses a specifier that climbs out of the root", () => {
-    /* The depth is not what decides it: this climb is shallower than the
-     * admitted one above, and leaves. */
-    expect(withinSourceRoot("../../outside/x.scss", path.join(root, "a/Card.ts"), root)).to.equal(false);
-    expect(withinSourceRoot("../x.scss", root + "/Card.ts", root)).to.equal(false);
-  });
-
-  it("refuses everything where the root is unstated", () => {
-    /* Without a rootDir there is nothing to be inside of. */
-    expect(withinSourceRoot("./Card.module.scss", path.join(root, "a/Card.ts"), undefined)).to.equal(false);
-  });
-});
-
-describe("emittedSpecifier", () => {
-  it("names a sibling relatively, and says so explicitly", () => {
-    expect(emittedSpecifier("/build", "/build/bar.js")).to.equal("./bar.js");
-    expect(emittedSpecifier("/build", "/build/dir/index.js")).to.equal("./dir/index.js");
-  });
-
-  it("climbs where the target is above the importer", () => {
-    expect(emittedSpecifier("/build/deep", "/build/bar.js")).to.equal("../bar.js");
+  it("takes no part in naming an output, the rules keying on specifiers", () => {
+    /* A resource declaration emits nothing, and the rules are consulted by the
+     * specifier transformer rather than here. */
+    expect(emittedPathOf("/work/src/a/Card.d.css.ts", withRewrites)).to.equal(undefined);
+    expect(emittedPathOf("/work/src/a/b.ts", withRewrites)).to.equal(path.join("/work/build", "a/b.js"));
+    expect(emittedPathOf("/work/src/b.d.ts", withRewrites)).to.equal(undefined);
   });
 });
 
@@ -2916,6 +3201,37 @@ describe("the tsc driver's wave", () => {
     expect(diagnosticKeys(red.compile)).to.have.lengthOf.greaterThan(0);
   });
 
+  it("reports syntax errors alone, as tsc does, whether or not the compile has a base", () => {
+    stageProject();
+    sources({ "a.ts": "export const a = 1;\n", "b.ts": "export const b = 2;\n" });
+    const base = baseline();
+    expect(base.status, base.output).to.equal(0);
+
+    sources({ "a.ts": "export const a = ;\n", "b.ts": "export const b: string = 2;\n" });
+    for (const run of [compile(work.root), baseline(), wave(base.memo, ["src/a.ts", "src/b.ts"])]) {
+      expect(run.output).to.contain("TS1109");
+      expect(run.output).to.not.contain("TS2322");
+      expect(run.status).to.not.equal(0);
+    }
+
+    /* With the syntax error gone, the type error is reported. */
+    sources({ "a.ts": "export const a = 1;\n" });
+    for (const run of [compile(work.root), baseline(), wave(base.memo, ["src/a.ts", "src/b.ts"])]) {
+      expect(run.output).to.contain("TS2322");
+    }
+  });
+
+  it("reports a syntax error in a dependency's declarations alone, as tsc does, whether or not the compile has a base", () => {
+    const broken = work.add("broken", { "index.d.ts": "export declare const x: ;\n" });
+    stage(work.root, [["broken", broken, [["broken", broken]]]], [["broken", broken]], [["broken", broken]]);
+    sources({ "index.ts": 'import { x } from "broken";\nexport const y: string = 2;\nexport const z = x;\n' });
+    for (const run of [compile(work.root), baseline()]) {
+      expect(run.output).to.contain("TS1110");
+      expect(run.output).to.not.contain("TS2322");
+      expect(run.status).to.not.equal(0);
+    }
+  });
+
   it("reaches a consumer through an interface whose bytes never moved", () => {
     /* `a` declares the type, `b` returns it, `c` uses the result. Changing the
      * type does not move b's declaration bytes at all — a wave that stopped at
@@ -2955,6 +3271,24 @@ describe("the tsc driver's wave", () => {
     const run = wave(base.memo, ["src/a.ts"]);
     expect([...run.compile.wave].sort()).to.deep.equal(["src/a.ts", "src/c.ts", "src/mid.ts"]);
     expect(run.status, "c's now-wrong literal is reported").to.not.equal(0);
+  });
+
+  it("follows an import-equals declaration a declaration keeps", () => {
+    stageProject();
+    sources({
+      "a.ts": "export interface Thing {\n  n: number;\n}\n",
+      "b.ts": 'import a = require("./a");\nexport function get(): a.Thing {\n  return { n: 1 };\n}\n',
+      "c.ts": 'import { get } from "./b";\nexport const value = get().n;\n',
+    });
+    const base = baseline();
+    expect(base.status, base.output).to.equal(0);
+    expect(output("b.d.ts")).to.contain('import a = require("./a")');
+    expect(edgeSpecifiers(base.memo, "src/b.ts", "forwarding")).to.deep.equal(["./a"]);
+
+    sources({ "a.ts": "export interface Thing {\n  renamed: number;\n}\n" });
+    const run = wave(base.memo, ["src/a.ts"]);
+    expect([...run.compile.wave].sort()).to.deep.equal(["src/a.ts", "src/b.ts", "src/c.ts"]);
+    expect(run.status, "and c's error surfaces").to.not.equal(0);
   });
 
   it("records a forwarding edge the source never wrote", () => {
@@ -3632,13 +3966,49 @@ describe("assertDrivableCompiler", () => {
     expect(() => assertDrivableCompiler("6.0.3")).to.not.throw();
   });
 
-  it("rejects TypeScript 7 as a different job, not a stricter one", () => {
+  it("rejects TypeScript 7, naming the compiler that drives it", () => {
     /* 7's entry point exports version information and nothing else, so an
      * unchecked run dies on an undefined host member instead. */
-    expect(() => assertDrivableCompiler("7.0.2")).to.throw(/driver of its own/);
+    expect(() => assertDrivableCompiler("7.0.2")).to.throw(/@fabr-build\/tsfabr/);
   });
 
   it("rejects a compiler predating the resolution hooks", () => {
     expect(() => assertDrivableCompiler("4.9.5")).to.throw(/find none of the build's dependencies/);
+  });
+});
+
+(TSFABR === undefined ? describe.skip : describe)("tsfabr's command line", () => {
+  let work: IFixture;
+
+  beforeEach(() => {
+    work = fixture();
+    const left = work.add("left-pad", { "index.d.ts": "export declare function pad(text: string): string;\n" });
+    stage(work.root, [["left-pad", left, [["left-pad", left]]]], [["left-pad", left]], [["left-pad", left]]);
+    fs.writeFileSync(path.join(work.root, "src/index.ts"), 'import { pad } from "left-pad";\nexport const padded = pad("x");\n');
+  });
+
+  it("takes tsc's runtime options in fabr's compile", () => {
+    const run = spawnSync(TSFABR!, ["--fabr", "--checkers", "2", "--singleThreaded"], { cwd: work.root, encoding: "utf8" });
+    expect(run.stderr).to.equal("");
+    expect(run.status).to.equal(0);
+    expect(fs.existsSync(path.join(work.root, "build/index.js"))).to.equal(true);
+  });
+
+  it("refuses any other option in fabr's compile", () => {
+    const run = spawnSync(TSFABR!, ["--fabr", "--strict"], { cwd: work.root, encoding: "utf8" });
+    expect(run.stderr).to.contain("'--strict' is no option of fabr's compile");
+    expect(run.status).to.not.equal(0);
+  });
+
+  it("takes the options TSC_OPTIONS holds, profiling the compile with --pprofDir", () => {
+    const profiles = path.join(work.root, "profiles");
+    process.env.TSC_OPTIONS = `--pprofDir ${profiles}`;
+    try {
+      /* Planned, so the driver's own options are left out of tsfabr's. */
+      expect(compile(work.root, ["--deps-report", ".fabr-deps.json", "--state-dir", ".fabr-state"]).status).to.equal(0);
+    } finally {
+      delete process.env.TSC_OPTIONS;
+    }
+    expect(fs.readdirSync(profiles).some(name => name.endsWith("-cpuprofile.pb.gz"))).to.equal(true);
   });
 });

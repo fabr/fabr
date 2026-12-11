@@ -342,6 +342,7 @@ rule script s<BUILD_OPERATION=run> = @fabr-build/core:rules/RunScript;
 rule serve s<BUILD_OPERATION=run> = @fabr-build/core:rules/RunServe;
 rule generate g<BUILD_OPERATION=build> = @fabr-build/core:rules/BuildGenerate;
 rule patched p<BUILD_OPERATION=build> = @fabr-build/core:rules/BuildPatched;
+rule patched p<BUILD_OPERATION=sources> = @fabr-build/core:rules/BuildPatched;
 rule zip z<BUILD_OPERATION=build> = @fabr-build/core:rules/BuildZip;
 
 repository catalog = @fabr-build/core:rules/CatalogRepository;

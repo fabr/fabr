@@ -599,13 +599,13 @@ function incrementalScenarios(): void {
       await compile.build();
       expect(await contentOf(await compile.build(), "util.js")).to.contain("function pad");
 
-      compile.emit("es5");
+      compile.emit("es2021-esm-node");
       const retargeted = await compile.build();
       expect(compile.runs).to.equal(2);
       /* Every output carries the new target, not just the one that would have
        * been in a wave. */
-      expect(await contentOf(retargeted, "util.js"), "the unedited file was re-emitted too").to.contain("function pad");
-      expect(await contentOf(retargeted, "index.js")).to.contain("var ");
+      expect(await contentOf(retargeted, "util.js"), "the unedited file was re-emitted too").to.contain("export function pad");
+      expect(await contentOf(retargeted, "index.js")).to.contain('from "./util.js"');
 
       /* And the target key is unchanged: an ordinary edit after it is bounded
        * again, against the memo this run left. */

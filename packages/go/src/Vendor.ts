@@ -30,9 +30,13 @@ import { IGoMod, IGoModRequirement, parseGoMod, writeGoMod } from "./GoMod";
 /** The version a module built in the project is vendored at: Go's placeholder for a version not yet known. */
 export const UNVERSIONED = "v0.0.0-00010101000000-000000000000";
 
+/** The files at a module's root that fabr leaves out of it: it writes its own
+ * go.mod, and a vendored build reads no go.sum or workspace. */
+export const MODULE_FILES: ReadonlySet<string> = new Set(["go.mod", "go.sum", "go.work", "go.work.sum"]);
+
 /** @return true if `name`, a main module's file, is staged as it is, otherwise false: its go.mod is written afresh, and its go.sum, workspace and vendor tree mean nothing to a vendored build. */
 function isStaged(name: string): boolean {
-  return name !== "go.mod" && name !== "go.sum" && name !== "go.work" && name !== "go.work.sum" && !name.startsWith("vendor/");
+  return !MODULE_FILES.has(name) && !name.startsWith("vendor/");
 }
 
 /**
@@ -101,13 +105,14 @@ function goModOf(module: PackageFileSet): Computable<IGoMod> {
 }
 
 /**
- * @return `main` and every module it reaches through its dependencies, each
- * once, `main` first; throws where two modules of one path are reached (two
- * versions, or two builds of different content).
+ * @return `main`, the modules among `also` and every module they reach
+ * through their dependencies, each once, `main` first; throws where two
+ * modules of one path are reached (two versions, or two builds of different
+ * content).
  */
-function closureOf(main: PackageFileSet): PackageFileSet[] {
+function closureOf(main: PackageFileSet, also: readonly PackageFileSet[]): PackageFileSet[] {
   const seen = new Map<string, PackageFileSet>();
-  const queue = [main];
+  const queue = [main, ...also];
   while (queue.length > 0) {
     const next = queue.shift()!;
     const name = next.packageName;
@@ -141,7 +146,8 @@ function mainModuleOnly(goMod: IGoMod): string {
 }
 
 /**
- * Make the tree `go build` runs over for `main` and the modules it reaches:
+ * Make the tree `go build` runs over for `main` and the modules it and those
+ * among `also` (a test's `test_deps`) reach:
  * `main`'s files at the root, but for its go.mod, which is written to require
  * every other module at the version selected (a module built in the project
  * at {@link UNVERSIONED}), keeping `main`'s language version, `godebug`
@@ -152,8 +158,8 @@ function mainModuleOnly(goMod: IGoMod): string {
  * module's own source. A module of the project's has its go.mod written from
  * its deps, which the vendored modules already follow.
  */
-export function vendoredTree(main: PackageFileSet): Computable<FileSet> {
-  const modules = closureOf(main);
+export function vendoredTree(main: PackageFileSet, also: readonly PackageFileSet[] = []): Computable<FileSet> {
+  const modules = closureOf(main, also);
   const [, ...others] = modules;
   const sorted = [...others].sort((a, b) => (a.packageName! < b.packageName! ? -1 : a.packageName! > b.packageName! ? 1 : 0));
   return Computable.forAll([goModOf(main), ...sorted.map(goModOf)], (mainMod: IGoMod, ...mods: IGoMod[]) => {
@@ -192,61 +198,6 @@ export function vendoredTree(main: PackageFileSet): Computable<FileSet> {
       )
     );
   });
-}
-
-/**
- * Read the directories of `module` holding a main package: those with a
- * non-test `.go` file declaring `package main`, but for one excluded from
- * every build (`//go:build ignore`, or `// +build ignore`) and one its
- * go.mod's `ignore` paths leave out ({@link isIgnored}).
- */
-export function mainPackagesOf(module: PackageFileSet): Computable<string[]> {
-  const dirs = new Set(packageDirectoriesOf([...module].map(([name]) => name)));
-  const candidates = [...module]
-    .map(([name]) => name)
-    .filter(name => name.endsWith(".go") && !name.endsWith("_test.go"))
-    .filter(name => dirs.has(directoryOf(name)));
-  return goModOf(module).then(goMod => {
-    const kept = candidates.filter(name => !isIgnored(directoryOf(name), goMod.ignore));
-    return Computable.forAll(
-      kept.map(name => module.readFile(name)),
-      (...texts: string[]) => [...new Set(kept.filter((_, i) => isMainPackage(texts[i])).map(directoryOf))].sort()
-    );
-  });
-}
-
-/** @return the directory of the file `name` within its module, `""` for its root. */
-function directoryOf(name: string): string {
-  return path.posix.dirname(name) === "." ? "" : path.posix.dirname(name);
-}
-
-/**
- * @return true if `dir`, a directory of a module (`""` for its root), is left
- * out of `./...` by one of `ignore`, its go.mod's `ignore` paths, as Go reads
- * them, otherwise false: a path starting `./` names that directory of the
- * module and everything under it; any other path names every directory at
- * that path, at any depth, and everything under it.
- */
-export function isIgnored(dir: string, ignore: readonly string[]): boolean {
-  const within = (prefix: string): boolean => dir === prefix || dir.startsWith(`${prefix}/`);
-  return ignore.some(entry => {
-    const pattern = entry.replace(/\/+$/, "");
-    if (pattern.startsWith("./")) {
-      return within(path.posix.normalize(pattern));
-    }
-    const parts = dir.split("/");
-    const wanted = pattern.split("/");
-    return parts.some((_, start) => wanted.every((part, i) => parts[start + i] === part));
-  });
-}
-
-/** @return true if a Go source file's package clause is `package main` and no build constraint excludes it from every build, otherwise false. */
-function isMainPackage(text: string): boolean {
-  if (/^\/\/(?:go:build|\s*\+build)\s+ignore\b/m.test(text)) {
-    return false;
-  }
-  const withoutComments = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-  return /^\s*package\s+main\b/m.test(withoutComments);
 }
 
 /** @return the one module among `module`; throws where there is none or several. */

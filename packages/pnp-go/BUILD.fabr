@@ -1,0 +1,14 @@
+# pnp: resolving JavaScript packages through fabr's Plug'n'Play table, for
+# programs written in Go. A port of js-tools' src/pnp, tested against it: the
+# `exports` and virtual path cases are shared with its tests, and the resolver
+# answers every conformance query as the TypeScript one does (test/pnp).
+
+plugin @fabr-build/go;
+
+go_module pnp {
+  srcs = ./**/*.go;
+  deps = go1.27;
+  tests = ./**/*_test.go;
+  test_resources = ../../test/pnp:package-exports.json -> testdata/package-exports.json
+                   ../../test/pnp:virtual-paths.json -> testdata/virtual-paths.json;
+}

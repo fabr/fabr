@@ -23,7 +23,8 @@
  * target writes for them: the module path (the target's name), the language
  * version its `go<version>` flag states, a requirement for each module
  * among its `deps`, read under `sources` too, and the `godebug` settings its
- * `GODEBUG` flags state.
+ * `GODEBUG` flags state. What `tests` and `test_resources` hold is left out;
+ * go_module[test] lays it in.
  */
 
 import {
@@ -44,13 +45,18 @@ import {
 import { IGoModReplacement, IGoModRequirement, prunesModuleGraph, writeGoMod } from "../GoMod";
 import { GO_FORMAT } from "../GoProtocol";
 import { languageVersion } from "../MainModule";
-import { UNVERSIONED } from "../Vendor";
+import { MODULE_FILES, UNVERSIONED } from "../Vendor";
 
 /** The `go_module` rule, under `sources`. */
 export default defineRule({
   requirements(context) {
     return context.getPackageProperty("deps", undefined, GO_FORMAT).then(dependencies => ({
-      build: { srcs: context.getFileProperty("srcs", BUILD_OVERRIDE), dependencies },
+      build: {
+        srcs: context.getFileProperty("srcs", BUILD_OVERRIDE),
+        tests: context.getFileProperty("tests", BUILD_OVERRIDE),
+        test_resources: context.getFileProperty("test_resources", BUILD_OVERRIDE),
+        dependencies,
+      },
       result: { package: context.name, format: GO_FORMAT },
       intransitive: prunesModuleGraph(languageVersion(dependencies.sources)),
     }));
@@ -63,21 +69,19 @@ export default defineRule({
     const dependencies = entries.flatMap(({ source, reference }): Dependency[] =>
       reference !== undefined && isPackage(source) ? [{ reference, package: source }] : []
     );
-    return requirements.materialize("srcs").then(srcs =>
-      goModOf(context, dependencies, languageVersion(flags), godebugSettings(context, flags)).then(goMod => {
-        const files = FileSet.unionAll(...srcs);
-        if (files.getFile("go.mod") !== undefined) {
-          throw new FabrError(`${context.name}'s srcs hold a go.mod, which the module writes itself`).withHelp(
-            "leave go.mod out of srcs: its module path is the target's name, its `go` line a `go<version>` flag in deps, and its requirements the modules in deps"
+    return Computable.forAll(
+      [requirements.materialize("srcs"), requirements.materialize("tests"), requirements.materialize("test_resources")],
+      (srcs, tests, testResources) =>
+        goModOf(context, dependencies, languageVersion(flags), godebugSettings(context, flags)).then(goMod => {
+          const testOnly = new Set([...tests, ...testResources].flatMap(set => [...set].map(([name]) => name)));
+          const files = FileSet.unionAll(...srcs).remap(name => (MODULE_FILES.has(name) || testOnly.has(name) ? undefined : name));
+          return new PackageFileSet(
+            FileSet.unionAll(files, new FileSet(new Map([["go.mod", MemoryFile.from(goMod)]]))),
+            context.name,
+            undefined,
+            dependencies.map(({ reference }) => ({ reference }))
           );
-        }
-        return new PackageFileSet(
-          FileSet.unionAll(files, new FileSet(new Map([["go.mod", MemoryFile.from(goMod)]]))),
-          context.name,
-          undefined,
-          dependencies.map(({ reference }) => ({ reference }))
-        );
-      })
+        })
     );
   },
 });

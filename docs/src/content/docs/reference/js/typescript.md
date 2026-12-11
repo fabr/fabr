@@ -59,7 +59,9 @@ The strictness flags each turn off one option: `ts/no_strict` (all of `strict`),
 `ts/no_strict_bind_call_apply` and `ts/no_use_unknown_in_catch_variables`.
 
 `TYPESCRIPT` names the compiler package, as a pinned version or a range
-(`TYPESCRIPT = @npm:typescript:5.6.3;`).
+(`TYPESCRIPT = @npm:typescript:5.6.3;`). `fabr-tsc` drives TypeScript 5 and 6 itself. TypeScript 7's
+compiler is a native program with no API to drive, so for TypeScript 7 use `@fabr-build/tsfabr`, its
+compiler with fabr's compile built in (`TYPESCRIPT = @npm:@fabr-build/tsfabr:7.1.1-rc.fabr.0;`).
 
 ## How fabr's output differs from tsc
 
@@ -122,7 +124,7 @@ and `module-sync`.
 
 **tsc:** implements most of Node.js's
 [`exports` specification](https://nodejs.org/api/esm.html#resolution-algorithm-specification), but
-departs from it in three places. **fabr:** follows the specification in each:
+departs from it in four places. **fabr:** follows the specification in each:
 
 - **Targets are URLs.** A target is resolved as a URL relative to the package, so `"./a%20b.js"`
   names the file `a b.js`, and a malformed escape (`"./100%.js"`) or an encoded `/` or `\`
@@ -134,8 +136,12 @@ departs from it in three places. **fabr:** follows the specification in each:
   `"../outside.js"`), the import doesn't resolve, where `tsc` moves on to the next condition.
 - **A wildcard must match something.** A pattern key such as `"./foo*"` doesn't match `pkg/foo`,
   because the `*` has to stand for at least one character, where `tsc` lets it match nothing.
+- **An `imports` target is never another `#` import.** In a package's `imports` map, a target such
+  as `"#a": "#b"` is read as a package name, as the specification reads any bare target, so the
+  import doesn't resolve. `tsc` looks the target up in the map again, and runs out of stack where
+  an entry names itself.
 
-Node.js refuses all three imports too, so code that compiles under `tsc` but not under fabr would
+Node.js refuses all four imports too, so code that compiles under `tsc` but not under fabr would
 fail when Node.js loads it. Change the import to a path the package exports.
 
 Fabr keeps `tsc`'s behaviour for **trailing-slash "folder" keys** such as

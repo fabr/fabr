@@ -19,7 +19,7 @@
 
 import { expect } from "chai";
 import { Computable, dependenciesOn, FileSet, IFile, MemoryFile, PackageFileSet } from "@fabr-build/core";
-import { isIgnored, mainPackagesOf, packageDirectoriesOf, UNVERSIONED, vendoredTree, writeModulesTxt } from "./Vendor";
+import { packageDirectoriesOf, UNVERSIONED, vendoredTree, writeModulesTxt } from "./Vendor";
 
 /** A module of `files` (name to content), named `path` at `version`, depending on `dependencies`. */
 function moduleOf(
@@ -64,36 +64,6 @@ describe("a vendored module", () => {
       "",
       "toolsx",
     ]);
-  });
-
-  it("finds its main packages, passing over one excluded from every build in either spelling", async () => {
-    const module = moduleOf("example.com/tools", "v1.0.0", {
-      "go.mod": "module example.com/tools\n",
-      "main.go": "package main\n",
-      "cmd/a/a.go": "package main\n",
-      "cmd/b/b.go": "//go:build ignore\n\npackage main\n",
-      "cmd/c/c.go": "// +build ignore\n\npackage main\n",
-      "lib/lib.go": "package lib\n",
-    });
-    expect(await toPromise(mainPackagesOf(module))).to.deep.equal(["", "cmd/a"]);
-  });
-
-  it("passes over a main package its go.mod's ignore paths leave out", async () => {
-    const module = moduleOf("example.com/tools", "v1.0.0", {
-      "go.mod": "module example.com/tools\n\nignore (\n\t./cmd/a\n\ttestdata\n)\n",
-      "cmd/a/a.go": "package main\n",
-      "cmd/b/b.go": "package main\n",
-      "cmd/b/testdata/t/t.go": "package main\n",
-      "testdata/x.go": "package main\n",
-    });
-    expect(await toPromise(mainPackagesOf(module))).to.deep.equal(["cmd/b"]);
-  });
-
-  it("reads an ignore path starting ./ from the module's root, and any other at any depth", () => {
-    expect(isIgnored("cmd/a", ["./cmd"])).to.equal(true);
-    expect(isIgnored("x/cmd/a", ["./cmd"])).to.equal(false);
-    expect(isIgnored("x/node_modules/y", ["node_modules"])).to.equal(true);
-    expect(isIgnored("x/node_modulesy", ["node_modules"])).to.equal(false);
   });
 
   it("is listed in modules.txt as go mod vendor lists it", () => {

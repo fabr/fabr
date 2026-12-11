@@ -138,30 +138,44 @@ export function resolveImportsAll(imports: ExportsValue, specifier: string, cond
 }
 
 /**
- * Look up, in reverse, the subpath a consumer would write to reach the
- * package-relative `file` (`./dist/index.d.ts` → `./client`), or undefined
- * where the `exports` map gives it no name. Node has no such step.
+ * Look up, in reverse, the subpath a consumer would write to reach one of the
+ * package-relative `files` (`./dist/index.d.ts` → `./client`), or undefined
+ * where the `exports` map gives none of them a name. Node has no such step.
  *
- * Keys are tried most specific first, each target under `conditions` in turn,
- * and the first candidate name whose forward resolution
- * ({@link resolveExportsAll}) includes `file` is the answer. The forward check
- * rejects a name a more specific key intercepts (`./aa*` shadowing what `./a*`
- * derived), one a narrower `null` blocks, and one a key with two wildcards
- * expands to.
+ * Keys are tried in the map's own order, as `tsc` names a file, each target
+ * under `conditions` in turn against each of `files`, and the first candidate
+ * name whose forward resolution ({@link resolveExportsAll}) includes the file
+ * it was made for, and which `accepts` (by default every name), is the answer.
+ * The forward check rejects a name a more specific key intercepts (`./aa*`
+ * shadowing what `./a*` derived), one a narrower `null` blocks, and one a key
+ * with two wildcards expands to.
  */
-export function exportedSubpath(exports: ExportsValue, file: string, conditions: IConditionSet, validate = true): string | undefined {
+export function exportedSubpath(
+  exports: ExportsValue,
+  files: readonly string[],
+  conditions: IConditionSet,
+  validate = true,
+  accepts: (subpath: string) => boolean = () => true
+): string | undefined {
   const map = subpathMap(exports, validate);
-  for (const key of [...map.keys()].sort(compareKeys)) {
+  for (const key of map.keys()) {
     /* Every target the key can name, not only the first, unexpanded: with
      * `wildcard: undefined` a pattern's `*` stays in place to match the file
      * against. */
     const targets: string[] = [];
     collectTargets(map.get(key)!, undefined, conditions, false, targets, validate, false);
-    for (const candidate of targets.map(target => nameFor(key, target, file))) {
-      /* Check against every file the name resolves to, not only the first, as
-       * a compiler looking for declarations walks them all. */
-      if (candidate !== undefined && resolveExportsAll(exports, candidate, conditions, validate).includes(file)) {
-        return candidate;
+    for (const target of targets) {
+      for (const file of files) {
+        const candidate = nameFor(key, target, file);
+        /* Check against every file the name resolves to, not only the first,
+         * as a compiler looking for declarations walks them all. */
+        if (
+          candidate !== undefined &&
+          resolveExportsAll(exports, candidate, conditions, validate).includes(file) &&
+          accepts(candidate)
+        ) {
+          return candidate;
+        }
       }
     }
   }
@@ -177,7 +191,7 @@ function nameFor(key: string, target: string, file: string): string | undefined 
     return target === file ? key : undefined;
   }
   const wildcard = matchPattern(target, file);
-  return wildcard === undefined ? undefined : key.replaceAll("*", wildcard);
+  return wildcard === undefined ? undefined : key.replaceAll("*", () => wildcard);
 }
 
 /** @return true if `value` is a plain object (a map), otherwise false. */
@@ -378,7 +392,7 @@ function expandTarget(target: string, wildcard: string | undefined, external: bo
   if (folder && !target.endsWith("/")) {
     return undefined;
   }
-  const expanded = wildcard === undefined ? target : folder ? target + wildcard : target.replaceAll("*", wildcard);
+  const expanded = wildcard === undefined ? target : folder ? target + wildcard : target.replaceAll("*", () => wildcard);
   if (expanded.startsWith("./")) {
     /* Past the leading `./`, which is the one `.` segment every target has. */
     const file = decodeTargetPath(expanded.slice(2));

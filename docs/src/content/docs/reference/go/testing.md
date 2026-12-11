@@ -4,8 +4,22 @@ description: How fabr runs a go_module's tests with go test, selects tests, repo
 ---
 
 `fabr test` on a `go_module` runs `go test ./...` over the module with the `GO` toolchain and
-reports each test and subtest. Tests are ordinary `_test.go` files among the module's `srcs`, so
-there is nothing to declare beyond the module.
+reports each test and subtest. The tests are the `_test.go` files the module's `tests` holds, the
+modules only they import are its `test_deps`, and the files they read are its `test_resources`:
+
+```
+go_module example.com/parser {
+  srcs = **/*.go;
+  deps = go1.22;
+  tests = **/*_test.go;
+  test_deps = @go:github.com/google/go-cmp:v0.7.0;
+  test_resources = **/testdata/**;
+}
+```
+
+Each is laid out at its path within the module, beside the sources, when the tests run, and only
+then: building the module, or a module that depends on it, leaves them out, even where `srcs` holds
+them too. A test file among `srcs` but not `tests` is part of the module and runs all the same.
 
 ## Coming from the `go` command
 
@@ -14,8 +28,10 @@ there is nothing to declare beyond the module.
 | `go test ./...`                   | `fabr test <module>`.                                                                                                                                        |
 | `go test -run 'TestParse'`        | `fabr test -t TestParse <module>`; see [Running some of the tests](#running-some-of-the-tests).                                                              |
 | `go test -cover`, `-coverprofile` | `fabr test --coverage <module>`; see [Coverage](#coverage).                                                                                                  |
-| `testdata/`                       | Among `srcs`, like any other file the tests read.                                                                                                            |
-| Test-only modules in `go.mod`     | `deps`, as with `go`: a module's tests and code share one `go.mod`.                                                                                          |
+| `go test -tags=integration`       | `fabr test -DGO_TAGS=integration <module>`; see [Build tags](/reference/go/building/#build-tags).                                                            |
+| `_test.go` files                  | `tests`.                                                                                                                                                     |
+| `testdata/`                       | `test_resources`.                                                                                                                                            |
+| Test-only modules in `go.mod`     | `test_deps`; see [Test-only modules](#test-only-modules).                                                                                                    |
 | The test cache                    | Fabr caches each module's results, failures included; `fabr test --retry-failed <module>` reruns after a failure; see [When tests rerun](#when-tests-rerun). |
 
 ## Running tests
@@ -37,14 +53,15 @@ The tests run in fabr's environment, not yours: `PATH` is empty and variables su
 unset, so a test that runs another program by name (`exec.Command("go", …)`, `exec.LookPath`) or
 reads your home directory fails.
 
-A test that reads a file reads it from the module's sources, so put `testdata/` files in `srcs`:
+A test that reads a file reads it from the module's directory, so give the files it reads, such as
+`testdata/`, in `test_resources`, at their paths within the module.
 
-```
-go_module example.com/parser {
-  srcs = **/*.go **/testdata/**;
-  deps = go1.22;
-}
-```
+## Test-only modules
+
+`test_deps` are resolved together with the module's `deps`, so a version either forces with `!`
+holds in both, and are vendored beside them when the tests run. Unlike a module whose `go.mod`
+lists the modules only its tests import, the `go.mod` fabr writes for the module leaves them out,
+so a module that depends on it never requires them.
 
 ## Reading the results
 
@@ -104,7 +121,7 @@ test opens, and each run builds in a directory of its own.
 
 ## Known issues
 
-- **No other `go test` flags.** The command line is fixed apart from `-run` and coverage, so there
-  is no `-short`, `-race`, `-tags`, `-bench`, `-timeout` or `-count`; tests run with `go test`'s
-  default 10-minute timeout per package.
+- **No other `go test` flags.** The command line is fixed apart from `-run`, coverage and the build
+  tags, so there is no `-short`, `-race`, `-bench`, `-timeout` or `-count`; tests run with
+  `go test`'s default 10-minute timeout per package.
 - **Tests can't run programs from your machine**, as [Running tests](#running-tests) describes.

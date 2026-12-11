@@ -9,6 +9,12 @@
 
 default GO = @gotoolchain:1.27.4:go;
 
+#
+# The build tags Go builds and tests with, as `go build -tags` takes them:
+# names separated by spaces or commas (`netgo noembed`). None by default.
+#
+default GO_TAGS = ;
+
 #################### Source version flags ##################
 
 # The module is written for Go 1.16: its go.mod's `go` line. A module with no
@@ -180,12 +186,19 @@ default flag go/no-zipinsecurepath { }
 #
 
 targetdef go_module {
-    # The module's files: its Go sources and tests, and any file they embed or
-    # read (`testdata/`).
+    # The module's files: its Go sources, and any file they embed or read.
     srcs = FILES;
     # The modules the sources import, a `go<version>` flag, and `GODEBUG`
     # flags (`go/panicnil`, `go/no-http2client`).
     deps = PACKAGES;
+    # The test files (`**/*_test.go`), each beside the package it tests. Left
+    # out of the module even where `srcs` holds them too.
+    tests = FILES;
+    # Modules only the tests import. Not required by the module's go.mod.
+    test_deps = PACKAGES;
+    # Files the tests read when they run (`testdata/`), at their paths within
+    # the module. Left out of the module even where `srcs` holds them too.
+    test_resources = FILES;
 }
 
 #

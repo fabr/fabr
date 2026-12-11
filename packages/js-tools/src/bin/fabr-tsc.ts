@@ -18,6 +18,7 @@
  */
 
 import { runMain } from "../support/Main";
-import { EXIT_ERRORS, main } from "../tscDriver/tsc-driver";
+import { EXIT_ERRORS } from "../tscDriver/Driver";
+import { main } from "../tscDriver/tsc-driver";
 
 runMain(() => main(process.argv.slice(2)), EXIT_ERRORS);

@@ -1,0 +1,433 @@
+{
+  "about": [
+    "The cases of the corrections fabr's TypeScript drivers make to what the compiler emits, run against js-tools' tsc driver (packages/js/src/integration/tsc-driver.test.ts) and against tsfabr's Go port of them (packages/tsfabr/go/internal/emit).",
+    "Each group is a test, `describe` naming the function and `it` the behaviour; each check calls `call` and expects `expect`. Paths are absolute POSIX paths, compared in forward slashes; a null `expect` of emittedPathOf is no output, and a null `rootDir` of withinSourceRoot no root.",
+    "canonicalizeUnions: `text`, a declaration file's text. relativizeBuildRoot: `text`, `root`. emittedPathOf: `source`, `layout` (`rootDir` and `outDir` where the project states them, `preserveJsx`), under an ES-module emit. withinSourceRoot: `specifier`, `issuer`, `rootDir`. emittedSpecifier: `from`, `target`."
+  ],
+  "groups": [
+    {
+      "describe": "relativizeBuildRoot",
+      "it": "leaves text naming nothing under the root untouched",
+      "checks": [
+        {
+          "call": "relativizeBuildRoot",
+          "text": "const a = \"/elsewhere/src/App.tsx\";\n",
+          "root": "/build/root",
+          "expect": "const a = \"/elsewhere/src/App.tsx\";\n"
+        }
+      ]
+    },
+    {
+      "describe": "relativizeBuildRoot",
+      "it": "takes the root however it is spelled, and every occurrence",
+      "checks": [
+        {
+          "call": "relativizeBuildRoot",
+          "text": "a(\"/build/root/src/a.tsx\"); b(\"/build/root/src/b.tsx\");",
+          "root": "/build/root",
+          "expect": "a(\"src/a.tsx\"); b(\"src/b.tsx\");"
+        },
+        {
+          "call": "relativizeBuildRoot",
+          "text": "a(\"/build/root/src/a.tsx\"); b(\"/build/root/src/b.tsx\");",
+          "root": "/build/root/",
+          "expect": "a(\"src/a.tsx\"); b(\"src/b.tsx\");"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "leaves a declaration holding no union exactly as it was",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const value: number;\n",
+          "expect": "export declare const value: number;\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "puts a union's members in one order however they arrived",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const mode: \"strict\" | \"off\" | \"moderate\";\n",
+          "expect": "export declare const mode: \"moderate\" | \"off\" | \"strict\";\n"
+        },
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const mode: \"off\" | \"moderate\" | \"strict\";\n",
+          "expect": "export declare const mode: \"moderate\" | \"off\" | \"strict\";\n"
+        },
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const mode: \"moderate\" | \"strict\" | \"off\";\n",
+          "expect": "export declare const mode: \"moderate\" | \"off\" | \"strict\";\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "orders a nested union by what the inner one canonicalizes to",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: (\"z\" | \"a\")[] | \"m\";\n",
+          "expect": "export declare const held: \"m\" | (\"a\" | \"z\")[];\n"
+        },
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: (\"a\" | \"z\")[] | \"m\";\n",
+          "expect": "export declare const held: \"m\" | (\"a\" | \"z\")[];\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "moves the members and not the layout around them",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: {\n    b: 2;\n} | {\n    a: 1;\n};\n",
+          "expect": "export declare const held: {\n    a: 1;\n} | {\n    b: 2;\n};\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "canonicalizes a union the author wrote, like any other",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export type Mode = \"b\" | \"a\";\n",
+          "expect": "export type Mode = \"a\" | \"b\";\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "sorts a type literal's members by name",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: {\n    b: number;\n    a: string;\n};\n",
+          "expect": "export declare const held: {\n    a: string;\n    b: number;\n};\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "leaves an interface exactly as it was written",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export interface Held {\n    b: number;\n    a: string;\n}\n",
+          "expect": "export interface Held {\n    b: number;\n    a: string;\n}\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "leaves a class's members exactly as they were written",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare class Held {\n    b: number;\n    a: string;\n}\n",
+          "expect": "export declare class Held {\n    b: number;\n    a: string;\n}\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "sorts an authored type-literal alias too, which is the cost of the boundary",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export type Held = { b: number; a: string; };\n",
+          "expect": "export type Held = { a: string; b: number; };\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "never moves a member that has no name",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: {\n    (a: string): void;\n    z: number;\n    [key: string]: unknown;\n    a: number;\n};\n",
+          "expect": "export declare const held: {\n    (a: string): void;\n    a: number;\n    [key: string]: unknown;\n    z: number;\n};\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "carries a member's own doc comment along with it",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: {\n    /** b. */\n    b: number;\n    /** a. */\n    a: string;\n};\n",
+          "expect": "export declare const held: {\n    /** a. */\n    a: string;\n    /** b. */\n    b: number;\n};\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "canonicalizes a literal nested in a union nested in a literal",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const held: {\n    outer: {\n        d: 1;\n        c: 2;\n    } | \"z\" | \"y\";\n    inner: number;\n};\n",
+          "expect": "export declare const held: {\n    inner: number;\n    outer: \"y\" | \"z\" | {\n        c: 2;\n        d: 1;\n    };\n};\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "keeps a `|` that is not a union out of it",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export declare const mask: number;\nexport declare function or(a: number): number;\n",
+          "expect": "export declare const mask: number;\nexport declare function or(a: number): number;\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "orders by code units, not code points",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export type Mode = \"～\" | \"😀\";\n",
+          "expect": "export type Mode = \"😀\" | \"～\";\n"
+        }
+      ]
+    },
+    {
+      "describe": "canonicalizeUnions",
+      "it": "sorts deeply nested unions in linear time",
+      "checks": [
+        {
+          "call": "canonicalizeUnions",
+          "text": "export type Deep = \"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | (\"y\" | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\") | \"x\";\n",
+          "expect": "export type Deep = \"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\" | (\"x\" | \"y\"))))))))))))))))))))))))))))));\n"
+        }
+      ]
+    },
+    {
+      "describe": "emittedPathOf",
+      "it": "re-roots a source into the output directory under its runtime extension",
+      "checks": [
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/a/b.ts",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": "/work/build/a/b.js"
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.tsx",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": "/work/build/b.js"
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.mts",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": "/work/build/b.mjs"
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.cts",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": "/work/build/b.cjs"
+        }
+      ]
+    },
+    {
+      "describe": "emittedPathOf",
+      "it": "keeps a .tsx extension where the project preserves JSX",
+      "checks": [
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.tsx",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": true
+          },
+          "expect": "/work/build/b.jsx"
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.ts",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": true
+          },
+          "expect": "/work/build/b.js"
+        }
+      ]
+    },
+    {
+      "describe": "emittedPathOf",
+      "it": "emits beside the source when the project has no outDir",
+      "checks": [
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.ts",
+          "layout": {
+            "preserveJsx": false
+          },
+          "expect": "/work/src/b.js"
+        }
+      ]
+    },
+    {
+      "describe": "emittedPathOf",
+      "it": "names nothing for a source this compile does not emit",
+      "checks": [
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.d.ts",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": null
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.scss",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": null
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/elsewhere/b.ts",
+          "layout": {
+            "rootDir": "/work/src",
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": null
+        },
+        {
+          "call": "emittedPathOf",
+          "source": "/work/src/b.ts",
+          "layout": {
+            "outDir": "/work/build",
+            "preserveJsx": false
+          },
+          "expect": null
+        }
+      ]
+    },
+    {
+      "describe": "withinSourceRoot",
+      "it": "admits a specifier naming a file under the root, at any climb depth",
+      "checks": [
+        {
+          "call": "withinSourceRoot",
+          "specifier": "./Card.module.scss",
+          "issuer": "/work/src/a/Card.ts",
+          "rootDir": "/work/src",
+          "expect": true
+        },
+        {
+          "call": "withinSourceRoot",
+          "specifier": "../../../etc/x.scss",
+          "issuer": "/work/src/a/b/c/d/Deep.ts",
+          "rootDir": "/work/src",
+          "expect": true
+        }
+      ]
+    },
+    {
+      "describe": "withinSourceRoot",
+      "it": "refuses a specifier that climbs out of the root",
+      "checks": [
+        {
+          "call": "withinSourceRoot",
+          "specifier": "../../outside/x.scss",
+          "issuer": "/work/src/a/Card.ts",
+          "rootDir": "/work/src",
+          "expect": false
+        },
+        {
+          "call": "withinSourceRoot",
+          "specifier": "../x.scss",
+          "issuer": "/work/src/Card.ts",
+          "rootDir": "/work/src",
+          "expect": false
+        }
+      ]
+    },
+    {
+      "describe": "withinSourceRoot",
+      "it": "refuses everything where the root is unstated",
+      "checks": [
+        {
+          "call": "withinSourceRoot",
+          "specifier": "./Card.module.scss",
+          "issuer": "/work/src/a/Card.ts",
+          "rootDir": null,
+          "expect": false
+        }
+      ]
+    },
+    {
+      "describe": "emittedSpecifier",
+      "it": "names a sibling relatively, and says so explicitly",
+      "checks": [
+        {
+          "call": "emittedSpecifier",
+          "from": "/build",
+          "target": "/build/bar.js",
+          "expect": "./bar.js"
+        },
+        {
+          "call": "emittedSpecifier",
+          "from": "/build",
+          "target": "/build/dir/index.js",
+          "expect": "./dir/index.js"
+        }
+      ]
+    },
+    {
+      "describe": "emittedSpecifier",
+      "it": "climbs where the target is above the importer",
+      "checks": [
+        {
+          "call": "emittedSpecifier",
+          "from": "/build/deep",
+          "target": "/build/bar.js",
+          "expect": "../bar.js"
+        }
+      ]
+    }
+  ]
+}

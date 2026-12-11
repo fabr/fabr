@@ -83,6 +83,17 @@ export function typesPackageName(name: string): string {
   return name.startsWith("@") ? `@types/${name.substring(1).replace("/", "__")}` : `@types/${name}`;
 }
 
+/** @return the package an `@types` package supplies typings for
+ * (`@types/scope__pkg` → `@scope/pkg`), or `name` where it is no `@types`
+ * package. */
+export function typedPackageName(name: string): string {
+  if (!name.startsWith("@types/")) {
+    return name;
+  }
+  const typed = name.substring("@types/".length);
+  return typed.includes("__") ? `@${typed.replace("__", "/")}` : typed;
+}
+
 /**
  * Split a bare specifier into the package it names and the subpath within it —
  * `three/examples/x` → `three` + `examples/x`, one segment deeper for a scoped
@@ -142,8 +153,6 @@ export class PnpResolver implements IPnpApi {
   /** The paths, relative to the root, that belong to no package of the table:
    * a file there is resolved as node would resolve it (Yarn's `ignorePattern`). */
   private readonly ignored: RegExp | undefined;
-  private readonly fallbackPool = new Map<string, PnpDependencyTarget>();
-  private readonly fallbackExclusions = new Map<string, Set<string>>();
   /** Rows by locator. */
   private readonly rows = new Map<LocatorKey, IPnpRow>();
   /** Every row not marked `discardFromLookup`, under its location and, where
@@ -203,12 +212,6 @@ export class PnpResolver implements IPnpApi {
     this.topLevelKey = locatorKey(null, null);
     this.dependencyTreeRoots = state.dependencyTreeRoots.map(({ name, reference }) => ({ name, reference }));
     this.topLevelFallback = state.enableTopLevelFallback;
-    for (const [name, target] of state.fallbackPool) {
-      this.fallbackPool.set(name, target);
-    }
-    for (const [name, references] of state.fallbackExclusionList) {
-      this.fallbackExclusions.set(name, new Set(references));
-    }
     for (const [name, references] of state.packageRegistryData) {
       const store = this.registry.get(name) ?? new Map<string | null, IPackageInformation>();
       this.registry.set(name, store);
@@ -369,17 +372,25 @@ export class PnpResolver implements IPnpApi {
   }
 
   /**
-   * Look up the package name and subpath a consumer would write to reach
-   * `file`, the reverse of {@link locationOf}, or undefined where no
-   * materialized package contains it (the source rows never answer).
+   * Look up the package name and subpath a consumer would write to reach the
+   * file a specifier names, the reverse of {@link locationOf}, or undefined
+   * where no materialized package contains it (the source rows never answer).
    *
-   * The name is the first, in code-unit order, of the rows located at the
-   * package's directory. The subpath is the one the package's `exports` map
-   * publishes for the file ({@link exportedSubpath}), else the file's path
-   * within the package; `""` for the package itself. Throws as {@link owning}
-   * does, or where the `exports` map is invalid.
+   * `file` is where the specifier points. The name is the first, in code-unit
+   * order, of the rows located at the directory of the package holding it. The
+   * subpath is the first name the package's `exports` map publishes under
+   * `conditions` (the resolver's own by default) for any of `candidates` (by
+   * default `file`), keys in the map's order, that `accepts` (by default every
+   * one): a specifier and a file in the package to resolve it from. Otherwise it is
+   * `file`'s path within the package; `""` for the package itself. Throws as
+   * {@link owning} does, or where the `exports` map is invalid.
    */
-  public packageOf(file: string): { name: string; subpath: string } | undefined {
+  public packageOf(
+    file: string,
+    conditions: IConditionSet = this.conditions,
+    candidates: readonly string[] = [file],
+    accepts: (specifier: string, issuer: string) => boolean = () => true
+  ): { name: string; subpath: string } | undefined {
     const target = canonicalPath(file);
     /* Start at the path itself, so a package root matches its own location. */
     const innermost = this.owning(
@@ -391,28 +402,33 @@ export class PnpResolver implements IPnpApi {
     }
     /* The rows sharing a location are that directory's list in the index. */
     const sharing = (this.byDirectory.get(innermost.prefix.slice(0, -1)) ?? []).filter(entry => entry.name !== null);
-    const relative = toPosix(path.relative(innermost.prefix, target));
-    return {
-      name: sharing.map(entry => entry.name!).sort()[0],
-      /* Read through the row's location, not the matched prefix (which may be
-       * its realpath), so each package has one manifest cache entry. */
-      subpath: this.publishedAs(this.rows.get(innermost.locator)!.location, relative),
-    };
+    const name = sharing.map(entry => entry.name!).sort()[0];
+    /* Read through the row's location, not the matched prefix (which may be
+     * its realpath), so each package has one manifest cache entry. */
+    const location = this.rows.get(innermost.locator)!.location;
+    const issuer = path.join(location, "package.json");
+    const within = (each: string): string => toPosix(path.relative(innermost.prefix, canonicalPath(each)));
+    const resolvable = (subpath: string): boolean => accepts(subpath === "." ? name : name + subpath.slice(1), issuer);
+    const published = this.publishedAs(location, candidates.map(within), conditions, resolvable);
+    return { name, subpath: published ?? within(file) };
   }
 
-  /** @return the subpath a consumer writes to reach the package-relative
-   * `file`: its published name where the package's `exports` map gives it one,
-   * else the file itself. */
-  private publishedAs(location: string, file: string): string {
+  /** @return the subpath a consumer writes to reach one of the
+   * package-relative `files` where the package's `exports` map publishes a
+   * name for it under `conditions` that `accepts` (`""` for the package
+   * itself), otherwise undefined. */
+  private publishedAs(
+    location: string,
+    files: readonly string[],
+    conditions: IConditionSet,
+    accepts: (subpath: string) => boolean
+  ): string | undefined {
     const exports = this.manifestAt(location).exports;
     const published =
       exports === undefined || exports === null
         ? undefined
-        : describing(location, () => exportedSubpath(exports, exportsSubpath(file), this.conditions, this.validate));
-    if (published === undefined) {
-      return file;
-    }
-    return published === "." ? "" : published.slice(2);
+        : describing(location, () => exportedSubpath(exports, files.map(exportsSubpath), conditions, this.validate, accepts));
+    return published === undefined ? undefined : published === "." ? "" : published.slice(2);
   }
 
   /**
@@ -434,20 +450,56 @@ export class PnpResolver implements IPnpApi {
 
   /**
    * @return the directory of the package `name` binds to from `issuer`: by the
-   * issuer's row, else by the fallback pool unless the issuer is a source row
-   * or excluded from the pool; undefined where neither answers. Records the
+   * issuer's row, else, where the table enables the top-level fallback and the
+   * issuer is neither a source row nor excluded from it, by the top level's row
+   * and then the fallback pool; undefined where none answers. Records the
    * lookup ({@link edges}).
    */
   public locationOf(name: string, issuer: string): string | undefined {
     const locator = this.locatorOf(issuer);
-    const from = this.rows.get(locator);
-    const instance = this.sources.has(locator) ? undefined : instanceOfLocator(locator);
-    const barred = this.sources.has(locator) || this.excluded.has(locator);
-    const own = from?.dependencies.get(name);
-    const bound = own ?? (barred ? undefined : this.fallback.get(name));
-    this.recordResolution(instance ?? "", name, bound, own !== undefined);
+    const bound = this.bind(locator, name, this.sources.has(locator), this.rowBinding);
     return bound === undefined ? undefined : this.rows.get(bound)?.location;
   }
+
+  /**
+   * Bind `name`, looked up from the row `locator`, through `bindingOf` (the row
+   * a row's dependencies bind a name to): to the issuer's own binding, else,
+   * where the table has a top-level fallback and the issuer is neither
+   * `barred`, unnamed (the top level's) nor excluded from the pool, to the top
+   * level's binding and then the fallback pool's. Records the lookup
+   * ({@link edges}).
+   *
+   * @return the row `name` binds to, or undefined where nothing answers.
+   */
+  private bind(
+    locator: LocatorKey,
+    name: string,
+    barred: boolean,
+    bindingOf: (locator: LocatorKey, name: string) => LocatorKey | undefined
+  ): LocatorKey | undefined {
+    const own = bindingOf(locator, name);
+    const fallsBack = this.topLevelFallback && !barred && !locator.startsWith("\0") && !this.excluded.has(locator);
+    const bound = own ?? (fallsBack ? (bindingOf(this.topLevelKey, name) ?? this.fallback.get(name)) : undefined);
+    this.recordResolution(this.sources.has(locator) ? "" : instanceOfLocator(locator), name, bound, own !== undefined);
+    return bound;
+  }
+
+  /** @return the row the dependencies of the row `locator` bind `name` to:
+   * fabr's reading, rows sharing a location sharing their dependencies. */
+  private readonly rowBinding = (locator: LocatorKey, name: string): LocatorKey | undefined =>
+    this.rows.get(locator)?.dependencies.get(name);
+
+  /** @return the row the table's own entry for `locator` binds `name` to:
+   * Yarn's reading. */
+  private readonly registryBinding = (locator: LocatorKey, name: string): LocatorKey | undefined => {
+    const split = locator.indexOf("\0");
+    const part = (text: string): string | null => (text === "" ? null : text);
+    const target = this.registry
+      .get(part(locator.slice(0, split)))
+      ?.get(part(locator.slice(split + 1)))
+      ?.packageDependencies.get(name);
+    return target === undefined ? undefined : targetKey(name, target);
+  };
 
   /**
    * Record that `requirer` (an instance name, `""` for the compilation) looked
@@ -662,6 +714,14 @@ export class PnpResolver implements IPnpApi {
     if (specifier.startsWith("#")) {
       return this.resolveSubpathImport(specifier, issuer, conditions);
     }
+    return this.resolvePackageAll(specifier, issuer, conditions);
+  }
+
+  /** @return every file `specifier`, a bare package specifier, may name from
+   * `issuer`, as {@link resolveAll} gives them; a `#` specifier names nothing,
+   * as node's `PACKAGE_RESOLVE` finds nothing for an `imports` target naming
+   * another `#` import. */
+  private resolvePackageAll(specifier: string, issuer: string, conditions: IConditionSet): string[] {
     const split = splitSpecifier(specifier);
     const location = split && this.locationOf(split.name, issuer);
     if (location === undefined || split === undefined) {
@@ -695,8 +755,8 @@ export class PnpResolver implements IPnpApi {
   }
 
   /** Resolve a `#name` specifier through the `imports` map of `issuer`'s
-   * package scope, to a file of that package, or to another package's name
-   * resolved from `issuer`. */
+   * package scope, to a file of that package, or to a package specifier
+   * resolved from `issuer` (never another `#` import). */
   private resolveSubpathImport(specifier: string, issuer: string, conditions: IConditionSet): string[] {
     const scope = this.scopeOf(issuer);
     const imports = scope && this.manifestAt(scope).imports;
@@ -705,7 +765,7 @@ export class PnpResolver implements IPnpApi {
     }
     const targets = describing(scope, () => resolveImportsAll(imports, specifier, conditions, this.validate));
     const found = targets.flatMap(target =>
-      target.startsWith("./") ? [path.join(scope, target.slice(2))] : this.resolveAll(target, issuer, conditions)
+      target.startsWith("./") ? [path.join(scope, target.slice(2))] : this.resolvePackageAll(target, issuer, conditions)
     );
     return [...new Set(found)];
   }
@@ -816,51 +876,32 @@ export class PnpResolver implements IPnpApi {
     if (issuerLocator === null) {
       throw pnpError("BUILTIN_NODE_RESOLUTION_FAILED", `pnp: '${from}' is outside the dependency tree`, { request, issuer: from });
     }
-    const issuerInformation = this.informationOf(issuerLocator);
-    const issuerKey = locatorKey(issuerLocator.name, issuerLocator.reference);
-    const requirer = this.sources.has(issuerKey) ? "" : instanceOfLocator(issuerKey);
-    let bound = issuerInformation.packageDependencies.get(dependencyName);
-    const own = bound !== undefined && bound !== null;
-    let fallback: PnpDependencyTarget = null;
-    if (bound === undefined || bound === null) {
-      const excluded = issuerLocator.name !== null && this.fallbackExclusions.get(issuerLocator.name)?.has(issuerLocator.reference);
-      if (issuerLocator.name !== null && !excluded && this.topLevelFallback) {
-        const fromTop = this.informationOf(this.topLevel).packageDependencies.get(dependencyName);
-        if (fromTop !== undefined && fromTop !== null) {
-          bound = fromTop;
-        } else {
-          fallback = this.fallbackPool.get(dependencyName) ?? null;
-        }
-      }
+    const target = this.informationOf(issuerLocator).packageDependencies.get(dependencyName);
+    const bound = this.bind(locatorKey(issuerLocator.name, issuerLocator.reference), dependencyName, false, this.registryBinding);
+    if (bound === undefined) {
+      const who = issuerLocator.name === null ? "your application" : issuerLocator.name;
+      throw target === null
+        ? pnpError(
+            "MISSING_PEER_DEPENDENCY",
+            `pnp: ${who} tried to access ${dependencyName} (a peer dependency), which nothing provides`,
+            {
+              request,
+              issuer: from,
+              dependencyName,
+            }
+          )
+        : pnpError(
+            "UNDECLARED_DEPENDENCY",
+            `pnp: ${who} tried to access ${dependencyName}, but it isn't declared in its dependencies`,
+            {
+              request,
+              issuer: from,
+              dependencyName,
+            }
+          );
     }
-    if (bound === undefined || bound === null) {
-      if (fallback === null) {
-        this.recordResolution(requirer, dependencyName, undefined, false);
-        const who = issuerLocator.name === null ? "your application" : issuerLocator.name;
-        throw bound === null
-          ? pnpError(
-              "MISSING_PEER_DEPENDENCY",
-              `pnp: ${who} tried to access ${dependencyName} (a peer dependency), which nothing provides`,
-              {
-                request,
-                issuer: from,
-                dependencyName,
-              }
-            )
-          : pnpError(
-              "UNDECLARED_DEPENDENCY",
-              `pnp: ${who} tried to access ${dependencyName}, but it isn't declared in its dependencies`,
-              {
-                request,
-                issuer: from,
-                dependencyName,
-              }
-            );
-      }
-      bound = fallback;
-    }
-    const dependency = this.getLocator(dependencyName, bound);
-    this.recordResolution(requirer, dependencyName, locatorKey(dependency.name, dependency.reference), own);
+    const split = bound.indexOf("\0");
+    const dependency = { name: bound.slice(0, split), reference: bound.slice(split + 1) };
     const location = this.informationOf(dependency).packageLocation;
     if (!location) {
       throw pnpError("MISSING_DEPENDENCY", `pnp: ${dependency.name}@${dependency.reference} has no location`, {
@@ -991,7 +1032,7 @@ const STRICT_REQUEST = /^(\/|\.{1,2}(\/|$))/;
  * compares paths: absolute, with a Windows drive letter in upper case, since
  * Windows reads `c:\x` and `C:\x` as one path and callers spell it either way.
  */
-function canonicalPath(file: string): string {
+export function canonicalPath(file: string): string {
   return path.resolve(file).replace(/^[a-z](?=:)/, drive => drive.toUpperCase());
 }
 

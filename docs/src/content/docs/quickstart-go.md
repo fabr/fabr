@@ -57,7 +57,7 @@ something fabr can build, test or run; its name is the module path, which `go.mo
 line would otherwise give.
 
 - `srcs` are the module's files: here every `.go` file in the directory and below it. Add any
-  file the module embeds with `//go:embed` or its tests read.
+  file the module embeds with `//go:embed`.
 - `deps` are the modules it imports from, each written `@go:<module path>:<version>`, plus
   `go1.22`, a _flag_: a name you list in `deps` to state something about the module, here the Go
   version it is written for, which is `go.mod`'s `go` line.
@@ -108,6 +108,16 @@ func TestAdd(t *testing.T) {
 }
 ```
 
+name the test files in the module's `tests`:
+
+```
+go_module example.com/hello {
+  srcs = **/*.go;
+  deps = go1.22 @go:golang.org/x/text:v0.21.0;
+  tests = **/*_test.go;
+}
+```
+
 and run the module's tests:
 
 ```sh
@@ -115,8 +125,10 @@ fabr test example.com/hello
 ```
 
 Fabr runs `go test ./...` over the module and reports each test, as
-[Testing](/reference/go/testing/) describes. Test files are part of `srcs` like any other `.go`
-file. If your tests read files under `testdata/`, add those to `srcs` too.
+[Testing](/reference/go/testing/) describes. The test files are left out of the module wherever
+it is built or required, though `srcs` holds them too. If your tests read files under `testdata/`,
+add those to the module's `test_resources`, and the modules only the tests import to its
+`test_deps`.
 
 ## Building one program
 

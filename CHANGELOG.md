@@ -17,6 +17,7 @@ together and share a version number.
 - Add global (host-wide) process slot management.
 - Add force (-f) option to fabr cache purge.
 - Add git support
+- Patched also applies under BUILD_OPERATION=sources
 
 @fabr-build/go
 
@@ -30,6 +31,9 @@ together and share a version number.
 - js_package exports now accept renames eg `src:foo.ts -> bar.ts`
 - Add the `ts/strip_internal` flag, leaving `@internal` declarations out of a package's `.d.ts` files.
 - Allow relative imports by .ts by default.
+- Introduce patched TypeScript 7 compiler through `@fabr-build/tsfabr`.
+- An `imports` target naming another `#` import no longer resolves.
+- Fix written export specifiers to take the first by order.
 
 @fabr-build/java
 

@@ -49,7 +49,7 @@ import { GO_FORMAT } from "./GoProtocol";
  */
 export function namedModule(context: TargetContext): Computable<PackageSources | undefined> {
   return context.getPackageProperty("srcs", SOURCES_OVERRIDE, GO_FORMAT).then(srcs => {
-    const references = srcs.sources.filter(source => source instanceof Reference);
+    const references = srcs.sources.filter(source => source instanceof Reference && source.whole);
     if (references.length === 0) {
       return undefined;
     }

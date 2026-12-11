@@ -17,6 +17,7 @@ every machine.
 | `go build -o server ./cmd/server`           | A [`go_program`](#programs), `fabr build server`.                                                    |
 | `go run .`, `go run ./cmd/server`           | `fabr run <module>` or `fabr run <module>:server`; see [Running programs](#running-programs).        |
 | `go install example.com/tool@v1.2.3`        | `fabr run @go:example.com/tool:v1.2.3:<command>`, with no install step.                              |
+| `go build -tags=netgo`                      | `-DGO_TAGS=netgo`; see [Build tags](#build-tags).                                                    |
 | `GOOS=linux GOARCH=amd64 go build`          | `fabr build -DTARGET=x86_64-unknown-linux-gnu`; see [Target platforms](#target-platforms).           |
 | `go build -gcflags='all=-N -l'` (debugging) | The default, a debug build; see [Build types](#build-types).                                         |
 | `go build -ldflags='-s -w'` (stripped)      | `-DBUILD_TYPE=release`.                                                                              |
@@ -25,11 +26,13 @@ every machine.
 
 ## A module's files
 
-A `go_module`'s `srcs` are its files: its `.go` files and tests, any other source `go build` reads
-(`.s` assembly files), files a `//go:embed` directive embeds, and `testdata/` files its tests read.
+A `go_module`'s `srcs` are its files: its `.go` files, any other source `go build` reads (`.s`
+assembly files) and files a `//go:embed` directive embeds. Its tests and the files they read are
+its `tests` and `test_resources`; see [Testing](/reference/go/testing/).
 A file left out of `srcs` isn't there when the module is built, so `srcs = **/*.go;` is enough only
-for a module that has none of the others. Don't put a `go.mod` in `srcs`: fabr writes one for the
-module; see [The `go.mod` fabr writes](/reference/go/dependencies/#the-gomod-fabr-writes).
+for a module that has none of the others. A `go.mod`, `go.sum`, `go.work` or `go.work.sum` at the
+root of `srcs` is ignored: fabr writes the module's `go.mod`; see
+[The `go.mod` fabr writes](/reference/go/dependencies/#the-gomod-fabr-writes).
 
 ## What a module builds
 
@@ -185,6 +188,14 @@ The `BUILD_TYPE` setting decides how a build is compiled:
 Set it for one build with `-DBUILD_TYPE=release`, or for the project with `BUILD_TYPE = release;`
 in `PROJECT.fabr`. Debug and release builds are cached separately.
 
+## Build tags
+
+The `GO_TAGS` setting holds the build tags every Go build and test runs with, as `go build -tags`
+takes them: names separated by spaces or commas. There are none by default. Set it for one build
+with `-DGO_TAGS=netgo`, for the project with `GO_TAGS = netgo osusergo;` in `PROJECT.fabr`, or for
+what one reference builds with `server<GO_TAGS="netgo,osusergo">`. Builds with different tags are
+cached separately.
+
 ## How a build runs
 
 Fabr stages the module and every module it requires as a
@@ -217,7 +228,7 @@ each build compiles from scratch.
   builds use Go's default, `v1`.
 - **A module's `tool` directives aren't supported**, so there is no `go tool <name>`.
 - **Workspaces (`go.work`) aren't supported.** Every build runs with `GOWORK=off`.
-- **No other `go build` flags.** The command line is fixed, so there is no `-tags`, no
+- **No other `go build` flags.** The command line is fixed apart from the build tags, so there is no
   `-ldflags=-X` to set a variable at link time, no `-race` and no `-buildmode`.
 - **Running one command of a module builds them all.** `fabr run <module>:<command>`, including
   for a published module, builds every package of the module, as `go build ./...` does, where

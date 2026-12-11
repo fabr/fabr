@@ -1,0 +1,791 @@
+diff --git a/api/api.go b/api/api.go
+new file mode 100644
+index 0000000..89334fe
+--- /dev/null
++++ b/api/api.go
+@@ -0,0 +1,45 @@
++// Package api exposes the compiler to Go programs outside this module.
++package api
++
++import (
++	"context"
++	"strings"
++
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++	"github.com/microsoft/TypeScript/tsc/internal/execute"
++	"github.com/microsoft/TypeScript/tsc/internal/execute/tsc"
++	"github.com/microsoft/TypeScript/tsc/internal/pprof"
++	"github.com/microsoft/TypeScript/tsc/internal/semver"
++)
++
++// System is what the compiler runs in: its file system, working directory,
++// output and environment.
++type System = tsc.System
++
++// ExitStatus is the status the compiler's command line exits with.
++type ExitStatus = tsc.ExitStatus
++
++// Version returns the compiler's version.
++func Version() string {
++	return core.Version()
++}
++
++// CommandLine runs the compiler in sys with the command-line arguments args,
++// as `tsc` runs, and returns the status it exits with.
++func CommandLine(ctx context.Context, sys System, args []string) ExitStatus {
++	pprof.DisableMemProfiling()
++	return execute.CommandLine(ctx, sys, args, nil).Status
++}
++
++// compilerVersion is Version, parsed.
++var compilerVersion = semver.MustParse(core.Version())
++
++// CompilerSatisfies reports whether the compiler's version satisfies the
++// version range text, as it judges a `typesVersions` key.
++func CompilerSatisfies(text string) bool {
++	versionRange, ok := semver.TryParseVersionRange(text)
++	if !ok {
++		return strings.TrimSpace(text) == "*"
++	}
++	return versionRange.Test(&compilerVersion)
++}
+diff --git a/api/ast.go b/api/ast.go
+new file mode 100644
+index 0000000..eb0c3a9
+--- /dev/null
++++ b/api/ast.go
+@@ -0,0 +1,105 @@
++package api
++
++import (
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/compiler"
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++	"github.com/microsoft/TypeScript/tsc/internal/printer"
++)
++
++// EmitContext is an emit's context: its node factory, and what makes visitors.
++type EmitContext = printer.EmitContext
++
++// EmitResolver is what an emit's transforms ask of the checker, with the
++// emit's context: GetReferencedValueDeclarations answers what an identifier
++// refers to.
++type EmitResolver = printer.EmitResolver
++
++// SourceFileOf returns the file node is in.
++func SourceFileOf(node *Node) *SourceFile {
++	return ast.GetSourceFileOfNode(node)
++}
++
++// IsValueReference reports whether node, an identifier, is an expression
++// naming a value: a shorthand property's name, the expression of an
++// `export default` or `export =`, or any other identifier that is not a
++// declaration's name, a member or property name, a label, or a name in a type.
++func IsValueReference(node *Node) bool {
++	if parent := node.Parent; parent != nil {
++		switch parent.Kind {
++		case ast.KindShorthandPropertyAssignment:
++			if parent.Name() == node {
++				return true
++			}
++		case ast.KindExportAssignment:
++			if parent.Expression() == node {
++				return true
++			}
++		}
++	}
++	return !ast.IsIdentifierName(node) && !ast.IsDeclarationName(node) && ast.IsExpressionNode(node) && !ast.IsPartOfTypeNode(node)
++}
++
++// NodeFactory makes syntax tree nodes, as an emit's context holds it.
++type NodeFactory = printer.NodeFactory
++
++// NodeList is a list of a node's children.
++type NodeList = ast.NodeList
++
++// ModifierList is a declaration's modifiers (`export`, `declare`, …).
++type ModifierList = ast.ModifierList
++
++// NodeVisitor visits a node's children, as a transform does.
++type NodeVisitor = ast.NodeVisitor
++
++// Kind is the kind of a syntax tree node.
++type Kind = ast.Kind
++
++// The kinds of node fabr's transforms look for.
++const (
++	KindIdentifier                  = ast.KindIdentifier
++	KindNamedImports                = ast.KindNamedImports
++	KindNamedExports                = ast.KindNamedExports
++	KindStringLiteral               = ast.KindStringLiteral
++	KindImportDeclaration           = ast.KindImportDeclaration
++	KindImportEqualsDeclaration     = ast.KindImportEqualsDeclaration
++	KindExternalModuleReference     = ast.KindExternalModuleReference
++	KindExportDeclaration           = ast.KindExportDeclaration
++	KindImportType                  = ast.KindImportType
++	KindCallExpression              = ast.KindCallExpression
++	KindLiteralType                 = ast.KindLiteralType
++	KindImportKeyword               = ast.KindImportKeyword
++	KindQuestionToken               = ast.KindQuestionToken
++	KindColonToken                  = ast.KindColonToken
++	KindTypeOfExpression            = ast.KindTypeOfExpression
++	KindShorthandPropertyAssignment = ast.KindShorthandPropertyAssignment
++	KindPropertyAccessExpression    = ast.KindPropertyAccessExpression
++	KindQualifiedName               = ast.KindQualifiedName
++	KindTypeQuery                   = ast.KindTypeQuery
++	KindMetaProperty                = ast.KindMetaProperty
++	KindUnionType                   = ast.KindUnionType
++	KindTypeLiteral                 = ast.KindTypeLiteral
++)
++
++// The module kinds bounding the ES-module emits, and JSX's preserving emit.
++const (
++	ModuleKindES2015 = core.ModuleKindES2015
++	ModuleKindNode16 = core.ModuleKindNode16
++	JsxEmitPreserve  = core.JsxEmitPreserve
++)
++
++// CustomTransform is a transform added to a program's emit.
++type CustomTransform = compiler.CustomTransform
++
++// CustomTransformers are transforms added to a program's emit: Before the
++// emit's own script transforms, After them, and AfterDeclarations.
++type CustomTransformers = compiler.CustomTransformers
++
++// NodeFlags are a node's flags.
++type NodeFlags = ast.NodeFlags
++
++// The flags of a variable declaration list: none (`var`), and `const`.
++const (
++	NodeFlagsNone  = ast.NodeFlagsNone
++	NodeFlagsConst = ast.NodeFlagsConst
++)
+diff --git a/api/diagnostics.go b/api/diagnostics.go
+new file mode 100644
+index 0000000..25ede64
+--- /dev/null
++++ b/api/diagnostics.go
+@@ -0,0 +1,42 @@
++package api
++
++import (
++	"strings"
++
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
++	"github.com/microsoft/TypeScript/tsc/internal/diagnosticwriter"
++	"github.com/microsoft/TypeScript/tsc/internal/locale"
++	"github.com/microsoft/TypeScript/tsc/internal/scanner"
++)
++
++// Diagnostic is a compilation's report of a problem.
++type Diagnostic = ast.Diagnostic
++
++// NewErrorDiagnostic returns an error in file spanning pos to end, with code
++// (outside every range the compiler assigns) and text, which is never
++// localized.
++func NewErrorDiagnostic(file *SourceFile, pos, end int, code int32, text string) *Diagnostic {
++	return ast.NewDiagnostic(file, core.NewTextRange(pos, end), diagnostics.NewMessage(code, diagnostics.CategoryError, text))
++}
++
++// NodeStart returns where node starts in file, its leading trivia skipped.
++func NodeStart(file *SourceFile, node *Node) int {
++	return scanner.GetTokenPosOfNode(node, file, false)
++}
++
++// FlattenedMessage returns diagnostic's message with its chain, each part
++// joined to the next with separator, in the compiler's default locale.
++func FlattenedMessage(diagnostic *Diagnostic, separator string) string {
++	var message strings.Builder
++	diagnosticwriter.WriteFlattenedASTDiagnosticMessage(&message, diagnostic, separator, locale.Default)
++	return message.String()
++}
++
++// LineAndCharacterOf returns the 0-based line of position in file, and its
++// 0-based character in UTF-16 code units, as the TypeScript API counts them.
++func LineAndCharacterOf(file *SourceFile, position int) (int, int) {
++	line, character := scanner.GetECMALineAndUTF16CharacterOfPosition(file, position)
++	return line, int(character)
++}
+diff --git a/api/fs.go b/api/fs.go
+new file mode 100644
+index 0000000..f16e718
+--- /dev/null
++++ b/api/fs.go
+@@ -0,0 +1,40 @@
++package api
++
++import (
++	"github.com/microsoft/TypeScript/tsc/internal/tspath"
++	"github.com/microsoft/TypeScript/tsc/internal/vfs"
++)
++
++// FS is the file system a program reads and writes through.
++type FS = vfs.FS
++
++// Entries are a directory's files and subdirectories.
++type Entries = vfs.Entries
++
++// FileInfo is what Stat answers about a path.
++type FileInfo = vfs.FileInfo
++
++// RootedPath is an absolute path, of a file or a directory.
++type RootedPath = tspath.RootedPath
++
++// CaseSensitivity is whether a file system tells names apart by case.
++type CaseSensitivity = tspath.CaseSensitivity
++
++// RootedPathFromAbsolute returns the absolute path path.
++func RootedPathFromAbsolute(path string) RootedPath {
++	return tspath.RootedPathFromAbsolute(path)
++}
++
++// WithFS returns sys with its file system replaced by fs.
++func WithFS(sys System, fs FS) System {
++	return &systemWithFS{System: sys, fs: fs}
++}
++
++type systemWithFS struct {
++	System
++	fs FS
++}
++
++func (s *systemWithFS) FS() FS {
++	return s.fs
++}
+diff --git a/api/imports.go b/api/imports.go
+new file mode 100644
+index 0000000..aa93ab1
+--- /dev/null
++++ b/api/imports.go
+@@ -0,0 +1,39 @@
++package api
++
++import (
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++)
++
++// SourceFile is a file of a program, parsed.
++type SourceFile = ast.SourceFile
++
++// Node is a node of a parsed file's syntax tree.
++type Node = ast.Node
++
++// ImportLoadsAtRuntime reports whether the import whose specifier is usage, in
++// file, loads anything when the program runs: an import in a declaration
++// file, an `import type` or `export type`, and an `import("…")` type load
++// nothing.
++func ImportLoadsAtRuntime(file *SourceFile, usage *Node) bool {
++	if file != nil && file.IsDeclarationFile {
++		return false
++	}
++	parent := usage.Parent
++	switch {
++	case parent == nil:
++		return true
++	case ast.IsImportDeclaration(parent):
++		clause := parent.AsImportDeclaration().ImportClause
++		return clause == nil || !clause.IsTypeOnly()
++	case ast.IsExportDeclaration(parent):
++		return !parent.AsExportDeclaration().IsTypeOnly
++	}
++	return !ast.IsLiteralTypeNode(parent)
++}
++
++// IsSideEffectImport reports whether usage is the specifier of an import that
++// binds nothing (`import "./theme.css"`).
++func IsSideEffectImport(usage *Node) bool {
++	parent := usage.Parent
++	return parent != nil && ast.IsImportDeclaration(parent) && parent.AsImportDeclaration().ImportClause == nil
++}
+diff --git a/api/parse.go b/api/parse.go
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/api/parse.go
+@@ -0,0 +1,15 @@
++package api
++
++import (
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++	"github.com/microsoft/TypeScript/tsc/internal/parser"
++	"github.com/microsoft/TypeScript/tsc/internal/tspath"
++)
++
++// ParseDeclarationFile returns the syntax tree of text, the declaration file
++// at the absolute path fileName.
++func ParseDeclarationFile(fileName, text string) *SourceFile {
++	options := ast.SourceFileParseOptions{FileName: tspath.RootedFilePathFromAbsolute(fileName)}
++	return parser.ParseSourceFile(options, text, core.ScriptKindTS)
++}
+diff --git a/api/program.go b/api/program.go
+new file mode 100644
+index 0000000..46e76f2
+--- /dev/null
++++ b/api/program.go
+@@ -0,0 +1,318 @@
++package api
++
++import (
++	"context"
++
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/collections"
++	"github.com/microsoft/TypeScript/tsc/internal/compiler"
++	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
++	"github.com/microsoft/TypeScript/tsc/internal/execute/tsc"
++	"github.com/microsoft/TypeScript/tsc/internal/locale"
++	"github.com/microsoft/TypeScript/tsc/internal/module"
++	"github.com/microsoft/TypeScript/tsc/internal/pprof"
++	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
++	"github.com/microsoft/TypeScript/tsc/internal/tspath"
++)
++
++// Resolver answers a program's module and type-reference lookups.
++type Resolver = module.Resolver
++
++// UsageResolver is a Resolver that is told, for each module name a program
++// imports, the import it was written in.
++type UsageResolver = module.UsageResolver
++
++// ResolverOptions are what a program gives the resolver it makes.
++type ResolverOptions = module.ResolverOptions
++
++// ResolvedModule is a module lookup's answer.
++type ResolvedModule = module.ResolvedModule
++
++// ResolvedTypeReferenceDirective is a type reference's answer.
++type ResolvedTypeReferenceDirective = module.ResolvedTypeReferenceDirective
++
++// ResolvedProjectReference is the project a lookup is redirected to.
++type ResolvedProjectReference = module.ResolvedProjectReference
++
++// ResolutionData is what a resolver shares with the program about the lookups
++// it has made.
++type ResolutionData = module.ResolutionData
++
++// DiagAndArgs is one line of a resolution's trace.
++type DiagAndArgs = module.DiagAndArgs
++
++// ResolutionMode is the module system an import is resolved for.
++type ResolutionMode = core.ResolutionMode
++
++// The resolution modes: none stated, CommonJS's, ES modules'.
++const (
++	ResolutionModeNone     = core.ResolutionModeNone
++	ResolutionModeCommonJS = core.ResolutionModeCommonJS
++	ResolutionModeESM      = core.ResolutionModeESM
++)
++
++// ModuleKind is the module system a program emits.
++type ModuleKind = core.ModuleKind
++
++// ModuleKindCommonJS is CommonJS.
++const ModuleKindCommonJS = core.ModuleKindCommonJS
++
++// CompilerOptions are a program's options.
++type CompilerOptions = core.CompilerOptions
++
++// RootedFilePath is an absolute file name.
++type RootedFilePath = tspath.RootedFilePath
++
++// RootedDirectoryPath is an absolute directory name.
++type RootedDirectoryPath = tspath.RootedDirectoryPath
++
++// RootedFilePathFromAbsolute returns the absolute file name fileName.
++func RootedFilePathFromAbsolute(fileName string) RootedFilePath {
++	return tspath.RootedFilePathFromAbsolute(fileName)
++}
++
++// RootedDirectoryPathFromAbsolute returns the absolute directory name directory.
++func RootedDirectoryPathFromAbsolute(directory string) RootedDirectoryPath {
++	return tspath.RootedDirectoryPathFromAbsolute(directory)
++}
++
++// NewDefaultResolver returns the resolver a program makes where it is given
++// none.
++func NewDefaultResolver(options ResolverOptions) Resolver {
++	return module.NewResolver(options)
++}
++
++// CompileOptions are how CompileProject's compile differs from the compiler's
++// own. A nil field takes the compiler's behaviour.
++type CompileOptions struct {
++	// CommandLine is options as tsc takes them on its command line, laid over
++	// the project's as `tsc -p` lays them, `--pprofDir` profiling the compile
++	// as tsc's does. It may name no files.
++	CommandLine []string
++	// CreateResolver makes the program's resolver of modules and type
++	// references.
++	CreateResolver func(ResolverOptions) Resolver
++	// FinishDiagnostics is given the compilation's diagnostics before they are
++	// sorted and reported, and returns those to report.
++	FinishDiagnostics func(diagnostics []*Diagnostic) []*Diagnostic
++	// CustomTransformers makes the transforms added to the emit, given the
++	// project's options; an error it returns ends the compile before it starts.
++	CustomTransformers func(options *CompilerOptions) (*CustomTransformers, error)
++	// WriteFile writes each file the emit produces, in place of the program's
++	// file system.
++	WriteFile WriteFile
++	// Run checks and emits the project in place of the compiler's whole-program
++	// check and emit, and returns the diagnostics to report (before
++	// FinishDiagnostics) and whether emit was skipped. An error it returns ends
++	// the compile, reporting nothing.
++	Run func(ctx context.Context, run CompileRun) ([]*Diagnostic, bool, error)
++	// RewritesTsExtensions is true where CustomTransformers rewrite each
++	// relative specifier written with a TypeScript extension to the file the
++	// compile emits, so the project may set `allowImportingTsExtensions` and
++	// still emit JavaScript.
++	RewritesTsExtensions bool
++}
++
++// CompileRun is what CompileOptions.Run is given of the compile it makes.
++type CompileRun struct {
++	// FileNames are the project's root files.
++	FileNames []RootedFilePath
++	// Options are the project's compiler options.
++	Options *CompilerOptions
++	// Build builds the project's program rooted at roots, or at every root file
++	// where roots is nil. The program adds whatever the roots import. Its error
++	// is the first its resolver returned.
++	Build func(roots []RootedFilePath) (*Program, error)
++	// Emit is how the compiler's own run would emit: its custom transforms and
++	// WriteFile. Set TargetSourceFiles to emit some files alone.
++	Emit EmitOptions
++}
++
++// Program is a project's files, parsed, with what the checker and the emit
++// make of them on demand.
++type Program = compiler.Program
++
++// EmitOptions say what a program's emit emits, and how.
++type EmitOptions = compiler.EmitOptions
++
++// WriteFile writes a file a program emits.
++type WriteFile = compiler.WriteFile
++
++// WriteFileData is what an emit says about a file it writes.
++type WriteFileData = compiler.WriteFileData
++
++// ReadProject returns the root files and the options of the project whose
++// tsconfig is configFile, with the command-line arguments commandLine laid
++// over it as CompileProject lays them. Where either has errors it reports them
++// to sys's writer and returns nil and the status to exit with.
++func ReadProject(sys System, configFile string, commandLine []string) ([]string, *CompilerOptions, ExitStatus) {
++	parsed, status := parseProject(sys, configFile, commandLine)
++	if parsed == nil {
++		return nil, nil, status
++	}
++	fileNames := make([]string, len(parsed.project.FileNames()))
++	for i, fileName := range parsed.project.FileNames() {
++		fileNames[i] = fileName.AsString()
++	}
++	return fileNames, parsed.project.CompilerOptions(), tsc.ExitStatusSuccess
++}
++
++// parsedProject is a project's tsconfig as parseProject reads it.
++type parsedProject struct {
++	// project is the tsconfig with the command line laid over it.
++	project *tsoptions.ParsedCommandLine
++	// commandLine is the command line's own options.
++	commandLine *core.CompilerOptions
++	// extended holds the tsconfigs the project extends.
++	extended *tsc.ExtendedConfigCache
++}
++
++// parseProject reads the project whose tsconfig is configFile with the
++// command-line arguments args laid over its `compilerOptions`. Where either
++// has errors it reports them to sys's writer and returns nil and the status to
++// exit with.
++func parseProject(sys System, configFile string, args []string) (*parsedProject, ExitStatus) {
++	commandLine := tsoptions.ParseCommandLine(args, sys.FS(), sys.GetCurrentDirectory())
++	config := commandLine.CompilerOptions()
++	reportDiagnostic := tsc.CreateDiagnosticReporter(sys, sys.Writer(), locale.Default, config)
++	if len(commandLine.FileNames()) != 0 {
++		reportDiagnostic(ast.NewCompilerDiagnostic(diagnostics.Option_project_cannot_be_mixed_with_source_files_on_a_command_line))
++		return nil, tsc.ExitStatusDiagnosticsPresent_OutputsSkipped
++	}
++	if len(commandLine.Errors) != 0 {
++		for _, diagnostic := range commandLine.Errors {
++			reportDiagnostic(diagnostic)
++		}
++		return nil, tsc.ExitStatusDiagnosticsPresent_OutputsSkipped
++	}
++	// Laid over the tsconfig's options as a tsconfig's `compilerOptions`.
++	var raw *collections.OrderedMap[string, any]
++	if options, ok := commandLine.Raw.(*collections.OrderedMap[string, any]); ok {
++		raw = &collections.OrderedMap[string, any]{}
++		raw.Set("compilerOptions", options)
++	}
++	extended := &tsc.ExtendedConfigCache{}
++	configFileName := tspath.ToRootedFilePath(configFile, sys.GetCurrentDirectory())
++	project, errors := tsoptions.GetParsedCommandLineOfConfigFile(configFileName, config, raw, tsoptions.NewDefaultParseConfigHost(sys.FS()), extended)
++	if len(errors) != 0 {
++		for _, diagnostic := range errors {
++			reportDiagnostic(diagnostic)
++		}
++		return nil, tsc.ExitStatusDiagnosticsPresent_OutputsGenerated
++	}
++	return &parsedProject{project: project, commandLine: config, extended: extended}, tsc.ExitStatusSuccess
++}
++
++// CompileProject compiles the project whose tsconfig is configFile, as `tsc -p`
++// does without `--incremental`, `--watch` or `--build`, as options says.
++// Diagnostics are reported to sys's writer. Returns the status to exit with,
++// or the error a callback of options or the program's resolver returned.
++func CompileProject(ctx context.Context, sys System, configFile string, compile CompileOptions) (ExitStatus, error) {
++	parsed, status := parseProject(sys, configFile, compile.CommandLine)
++	if parsed == nil {
++		return status, nil
++	}
++	if parsed.commandLine.PprofDir != "" {
++		profile := pprof.BeginProfiling(parsed.commandLine.PprofDir.AsString(), sys.Writer())
++		defer profile.Stop()
++	}
++	project, extendedConfigCache := parsed.project, parsed.extended
++	projectLocale := project.Locale()
++	reportDiagnostic := tsc.CreateDiagnosticReporter(sys, sys.Writer(), projectLocale, project.CompilerOptions())
++	reportErrorSummary := tsc.CreateReportErrorSummary(sys, projectLocale, project.CompilerOptions())
++	contentMapperHost := tsc.NewContentMapperHost(ctx, sys, project.CompilerOptions())
++	var contentMapperProject contentmapper.Project
++	if contentMapperHost != nil && len(project.ContentMappers()) != 0 {
++		contentMapperProject = contentMapperHost.Project(contentmapper.ProjectSpec{
++			ConfigFileName:  project.ConfigName(),
++			Mappers:         project.ContentMappers(),
++			CompilerOptions: project.CompilerOptions(),
++		})
++		defer contentMapperProject.Close()
++	}
++	host := compiler.NewCachedFSCompilerHost(sys.FS(), sys.DefaultLibraryPath(), extendedConfigCache, nil, contentMapperProject)
++	options := compiler.ProgramOptions{}
++	options.Config = project
++	options.Host = host
++	options.CreateModuleResolver = compile.CreateResolver
++	options.RewritesTsExtensions = compile.RewritesTsExtensions
++	var custom *CustomTransformers
++	if compile.CustomTransformers != nil {
++		var err error
++		if custom, err = compile.CustomTransformers(project.CompilerOptions()); err != nil {
++			return 0, err
++		}
++	}
++	if compile.Run != nil {
++		return runProject(ctx, sys, project, options, custom, compile, reportDiagnostic, reportErrorSummary)
++	}
++	program, err := compiler.NewProgram(ctx, options)
++	if err != nil {
++		return tsc.ExitStatusCancelled, nil
++	}
++	if err := program.ModuleResolutionError(); err != nil {
++		return 0, err
++	}
++	result, _ := tsc.EmitAndReportStatistics(ctx, tsc.EmitInput{
++		Sys:                sys,
++		ProgramLike:        program,
++		Program:            program,
++		Config:             project,
++		ReportDiagnostic:   reportDiagnostic,
++		ReportErrorSummary: reportErrorSummary,
++		Writer:             sys.Writer(),
++		CompileTimes:       &tsc.CompileTimes{},
++		FinishDiagnostics:  compile.FinishDiagnostics,
++		CustomTransformers: custom,
++		WriteFile:          compile.WriteFile,
++	})
++	return result.Status, nil
++}
++
++// runProject compiles project with compile.Run in place of the compiler's
++// check and emit, reporting what it returns as the compiler's own run does.
++func runProject(ctx context.Context, sys System, project *tsoptions.ParsedCommandLine, options compiler.ProgramOptions, custom *CustomTransformers,
++	compile CompileOptions, reportDiagnostic tsc.DiagnosticReporter, reportErrorSummary tsc.DiagnosticsReporter,
++) (ExitStatus, error) {
++	build := func(roots []RootedFilePath) (*Program, error) {
++		rooted := options
++		if roots != nil {
++			rooted.Config = project.WithFileNames(roots)
++		}
++		program, err := compiler.NewProgram(ctx, rooted)
++		if err == nil {
++			err = program.ModuleResolutionError()
++		}
++		return program, err
++	}
++	diagnostics, emitSkipped, err := compile.Run(ctx, CompileRun{
++		FileNames: project.FileNames(),
++		Options:   project.CompilerOptions(),
++		Build:     build,
++		Emit:      EmitOptions{CustomTransformers: custom, WriteFile: compile.WriteFile},
++	})
++	if err != nil {
++		return 0, err
++	}
++	if ctx.Err() != nil {
++		return tsc.ExitStatusCancelled, nil
++	}
++	if compile.FinishDiagnostics != nil {
++		diagnostics = compile.FinishDiagnostics(diagnostics)
++	}
++	diagnostics = compiler.SortAndDeduplicateDiagnostics(diagnostics)
++	for _, diagnostic := range diagnostics {
++		reportDiagnostic(diagnostic)
++	}
++	reportErrorSummary(diagnostics)
++	switch {
++	case len(diagnostics) == 0:
++		return tsc.ExitStatusSuccess, nil
++	case emitSkipped:
++		return tsc.ExitStatusDiagnosticsPresent_OutputsSkipped, nil
++	default:
++		return tsc.ExitStatusDiagnosticsPresent_OutputsGenerated, nil
++	}
++}
+diff --git a/api/system.go b/api/system.go
+new file mode 100644
+index 0000000..17d2476
+--- /dev/null
++++ b/api/system.go
+@@ -0,0 +1,139 @@
++package api
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"time"
++
++	"github.com/microsoft/TypeScript/tsc/internal/bundled"
++	"github.com/microsoft/TypeScript/tsc/internal/tspath"
++	"github.com/microsoft/TypeScript/tsc/internal/vfs"
++	"github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
++	"golang.org/x/term"
++)
++
++type system struct {
++	writer             io.Writer
++	fs                 vfs.FS
++	defaultLibraryPath tspath.RootedDirectoryPath
++	cwd                tspath.RootedDirectoryPath
++	start              time.Time
++}
++
++func (s *system) SinceStart() time.Duration {
++	return time.Since(s.start)
++}
++
++func (s *system) Now() time.Time {
++	return time.Now()
++}
++
++func (s *system) FS() vfs.FS {
++	return s.fs
++}
++
++func (s *system) DefaultLibraryPath() tspath.RootedDirectoryPath {
++	return s.defaultLibraryPath
++}
++
++func (s *system) GetCurrentDirectory() tspath.RootedDirectoryPath {
++	return s.cwd
++}
++
++func (s *system) Writer() io.Writer {
++	return s.writer
++}
++
++func (s *system) ErrorWriter() io.Writer {
++	return os.Stderr
++}
++
++func (s *system) WriteOutputIsTTY() bool {
++	return term.IsTerminal(int(os.Stdout.Fd()))
++}
++
++func (s *system) GetWidthOfTerminal() int {
++	width, _, _ := term.GetSize(int(os.Stdout.Fd()))
++	return width
++}
++
++func (s *system) GetEnvironmentVariable(name string) (string, bool) {
++	return os.LookupEnv(name)
++}
++
++func (s *system) Spawn(command []string, dir string, stderr io.Writer) (io.ReadWriteCloser, error) {
++	return spawnProcess(command, dir, stderr)
++}
++
++// spawnProcess launches a process and adapts its stdio to an io.ReadWriteCloser (Read is its stdout,
++// Write is its stdin).
++func spawnProcess(command []string, dir string, stderr io.Writer) (io.ReadWriteCloser, error) {
++	cmd := exec.Command(command[0], command[1:]...)
++	cmd.Dir = dir
++	cmd.Stderr = stderr
++	cmd.WaitDelay = time.Second
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		return nil, err
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		return nil, err
++	}
++	if err := cmd.Start(); err != nil {
++		return nil, err
++	}
++	return &childProcess{cmd: cmd, stdin: stdin, stdout: stdout}, nil
++}
++
++// childProcess adapts a spawned process's stdout (read) and stdin (write) into one io.ReadWriteCloser.
++// Close kills and reaps the process.
++type childProcess struct {
++	cmd    *exec.Cmd
++	stdin  io.WriteCloser
++	stdout io.Reader
++}
++
++func (p *childProcess) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
++func (p *childProcess) Write(b []byte) (int, error) { return p.stdin.Write(b) }
++
++func (p *childProcess) ExitCode() (int, bool) {
++	if p.cmd.ProcessState == nil {
++		return 0, false
++	}
++	return p.cmd.ProcessState.ExitCode(), true
++}
++
++func (p *childProcess) Close() error {
++	_ = p.stdin.Close()
++	_ = p.cmd.Process.Kill()
++	err := p.cmd.Wait()
++	if _, ok := errors.AsType[*exec.ExitError](err); ok {
++		return nil
++	}
++	if errors.Is(err, exec.ErrWaitDelay) {
++		return nil
++	}
++	return err
++}
++
++// NewSystem returns the System the compiler runs in as `tsc` does: the
++// operating system's file system, with the lib files bundled with the
++// compiler, and the process's working directory, standard output and
++// environment.
++func NewSystem() (System, error) {
++	cwd, err := os.Getwd()
++	if err != nil {
++		return nil, fmt.Errorf("getting the current directory: %w", err)
++	}
++	return &system{
++		cwd:                tspath.RootedDirectoryPathFromAbsolute(cwd),
++		fs:                 bundled.WrapFS(osvfs.FS()),
++		defaultLibraryPath: bundled.LibPath(),
++		writer:             os.Stdout,
++		start:              time.Now(),
++	}, nil
++}

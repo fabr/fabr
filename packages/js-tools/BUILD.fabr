@@ -5,6 +5,9 @@ js_package @fabr-build/js-tools {
   # The entry point, and the plugin an editor loads into its TypeScript server.
   exports = src:index.ts src:tsserverPlugin/TsserverPlugin.ts;
   tests = src:**/*.test.ts;
+  # The cases the Go port of the PnP resolver (packages/pnp-go) runs too.
+  test_resources = ../../test/pnp:package-exports.json -> test/pnp/package-exports.json
+                   ../../test/pnp:virtual-paths.json -> test/pnp/virtual-paths.json;
   # The coverage driver's libraries.
   deps = @pkg:@types/node @pkg:ast-v8-to-istanbul @pkg:acorn @pkg:@bcoe/v8-coverage;
   # The test runners write core's CTRF report, whose types they compile against;

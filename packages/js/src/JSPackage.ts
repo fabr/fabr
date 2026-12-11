@@ -401,7 +401,8 @@ export type JsSourceKind = "ts" | "dts" | "js" | "jsx" | "css" | "json" | "copy"
  * `x.d.cts`, and the arbitrary-extension form `x.d.<ext>.ts` (`logo.d.svg.ts`
  * declares what importing `logo.svg` yields).
  *
- * tsc-driver.ts has its own copy of this pattern; change the two together.
+ * js-tools' tscDriver/Driver.ts and tsfabr's emit package have their own
+ * copies of this pattern; change them together.
  */
 export const DECLARATION_FILE = /\.d\.(?:[cm]?ts|[^./]+\.ts)$/;
 

@@ -420,6 +420,16 @@ describe("PnpResolver, resolving a specifier in full", () => {
     expect(resolver.resolveSpecifier("#state", from())).to.equal(undefined);
   });
 
+  it("reads an imports target naming another #specifier as nothing, as node does", () => {
+    /* node resolves a bare target as a package, never through the map again, so
+     * neither a chain nor a cycle is followed. */
+    pkg("ref-private", { imports: { "#self": "#self", "#chain": "#state", "#state": "./src/state.js" } });
+    const resolver = resolving(["private", "ref-private"]);
+    const inside = path.join(store, "ref-private/src/app.js");
+    expect(resolver.resolveSpecifier("#self", inside)).to.equal(undefined);
+    expect(resolver.resolveSpecifier("#chain", inside)).to.equal(undefined);
+  });
+
   it("answers a #specifier from the nearest package.json, as node does", () => {
     /* A nested `package.json` inside the package scopes the files below it. */
     pkg("ref-private", { imports: { "#x": "./outer.js" } });
@@ -480,6 +490,28 @@ describe("PnpResolver, resolving a specifier in full", () => {
       name: "modern",
       subpath: "dist/internal.d.ts",
     });
+  });
+
+  it("names the first candidate its package publishes a name for that is accepted", () => {
+    pkg("ref-shaped", { exports: { ".": { require: "./dist/index.cjs", import: "./dist/types/index.js" } } });
+    const resolver = resolving(["shaped", "ref-shaped"]);
+    const written = path.join(store, "ref-shaped/dist/types");
+    const candidates = [path.join(store, "ref-shaped/dist/types/index.js"), path.join(store, "ref-shaped/dist/types/index.d.ts")];
+    /* The subpath is published under the conditions asked for, not the
+     * resolver's own; where none is published, or none accepted, the written
+     * path stands. */
+    expect(resolver.packageOf(written, new Set(["import"]), candidates)).to.deep.equal({ name: "shaped", subpath: "" });
+    expect(resolver.packageOf(written, new Set(["require"]), candidates)).to.deep.equal({ name: "shaped", subpath: "dist/types" });
+    const asked: Array<[string, string]> = [];
+    const refusing = (specifier: string, issuer: string): boolean => {
+      asked.push([specifier, issuer]);
+      return false;
+    };
+    expect(resolver.packageOf(written, new Set(["import"]), candidates, refusing)).to.deep.equal({
+      name: "shaped",
+      subpath: "dist/types",
+    });
+    expect(asked).to.deep.equal([["shaped", path.join(store, "ref-shaped/package.json")]]);
   });
 
   it("reports which package an invalid exports map belongs to", () => {

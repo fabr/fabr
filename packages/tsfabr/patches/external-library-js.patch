@@ -1,0 +1,16 @@
+diff --git a/internal/compiler/fileloader.go b/internal/compiler/fileloader.go
+index 44b4d9d..c4a96f7 100644
+--- a/internal/compiler/fileloader.go
++++ b/internal/compiler/fileloader.go
+@@ -928,7 +928,10 @@ func (p *fileLoader) resolveImportsAndModuleAugmentations(ctx context.Context, t
+ 			isFromNodeModulesSearch := resolvedModule.IsExternalLibraryImport
+ 			// Don't treat redirected files as JS files.
+ 			isJsFile := !resolvedModule.ResolvedUsingExtraExtensions && !resolvedFileName.ExtensionIsOneOf(tspath.SupportedTSExtensionsWithJsonFlat) && p.projectReferences.getRedirectParsedCommandLineForResolution(ast.NewHasFileName(resolvedFileName, resolvedModule.ResolvedPath)) == nil
+-			isJsFileFromNodeModules := isFromNodeModulesSearch && isJsFile && resolvedFileName.ContainsLowercaseDirectorySequence("/node_modules/")
++			// A file the resolver found as an external library's is one, unless the
++			// resolution followed a link out of node_modules (a linked workspace
++			// package), whose files are the project's own.
++			isJsFileFromNodeModules := isFromNodeModulesSearch && isJsFile && (resolvedModule.OriginalPath == "" || resolvedFileName.ContainsLowercaseDirectorySequence("/node_modules/"))
+ 
+ 			// add file to program only if:
+ 			// - resolution was successful

@@ -25,7 +25,7 @@ import { Computable } from "../core/Computable";
 import { EMPTY_FILESET, FileSet, FileSource } from "../core/FileSet";
 import { MemoryFile } from "../core/MemoryFS";
 import { SecretFile } from "../core/SecretFile";
-import { ProjectedPackage, Resolved } from "../core/PackageFileSet";
+import { Dependency, ProjectedPackage, Resolved } from "../core/PackageFileSet";
 import {
   PublishMember,
   PublishedVariantSet,
@@ -52,7 +52,7 @@ import { buildOperation, describeOperation, prepareOperation, resolvedName } fro
 import { materializeTargets, TargetRef, TargetSource } from "../core/TargetRef";
 import { PublishableFileSet } from "../core/PublishableFileSet";
 import syncRepository from "../rules/SyncRepository";
-import variantsRepository from "../rules/VariantsRepository";
+import variantsRepository, { variantsNamedBy } from "../rules/VariantsRepository";
 import { expandNamespaces, IExpanded } from "../Fabr";
 import { getResolvedRequirements } from "./ResolvedTarget";
 import files from "../rules/DefaultFilesRule";
@@ -306,16 +306,18 @@ testRules.push(
         .then(descriptionFile),
   })
 );
-/* Holds what its `deps` were materialized as, entry by entry. */
+/* Holds what its `deps` were materialized as, entry by entry, and the edges to the packages among them. */
 let heldDeps: FileSet[] = [];
+let heldEdges: Dependency<PackageFileSet>[] = [];
 testRules.push(
   defineRule({
     type: "test_holds",
     properties: {},
     requirements: context => Computable.resolve({ build: { deps: context.getPackageProperty("deps") } }),
     evaluateResolved: (_context, requirements) =>
-      requirements.materializeAll().then(({ deps }) => {
+      Computable.forAll([requirements.materializeAll(), requirements.packages("deps")] as const, ({ deps }, edges) => {
         heldDeps = deps;
+        heldEdges = edges;
         return EMPTY_FILESET;
       }),
   })
@@ -2378,7 +2380,7 @@ describe("BuildContext", () => {
       "variants native { native-linux = bin<TARGET=x86_64-unknown-linux-gnu>; native-mac = bin<TARGET=aarch64-apple-macosx>; }\n" +
       "variants modes { modes-debug = bin<MODE=debug>; modes-release = bin<MODE=release>; }\n" +
       "RELEASE_MODE = release;\nvariants substituted { substituted-release = bin<MODE=${RELEASE_MODE}>; }\n" +
-      "test_holds user { deps = native; }\ntest_holds moded { deps = modes; }\n" +
+      "test_holds user { deps = native; }\ntest_holds one { deps = native:native-mac; }\ntest_holds moded { deps = modes; }\n" +
       "test_holds renamed { deps = native -> local; }\ntest_holds via { deps = substituted; }\n" +
       "variants guarded {\n" +
       "  guarded-linux<TARGET=x86_64-*-linux*> = bin<TARGET=x86_64-unknown-linux-gnu, MODE=release>;\n" +
@@ -2403,6 +2405,18 @@ describe("BuildContext", () => {
       /* A variant naming no OS version runs on any later one. */
       await variantsConfig({ TARGET: "aarch64-apple-macosx15.0" }).materialize(writtenOnCommandLine("user"));
       expect(heldDeps.map(dep => (dep as PackageFileSet).packageName)).to.deep.equal(["native-mac"]);
+    });
+
+    it("names its variants through the edge to the variant it binds", async () => {
+      await variantsConfig({}).materialize(writtenOnCommandLine("user"));
+      expect(heldEdges.map(edge => [edge.package?.packageName, variantsNamedBy(edge.reference)])).to.deep.equal([
+        ["native-linux", ["native-linux", "native-mac"]],
+      ]);
+      /* A reference to one variant names no set. */
+      await variantsConfig({}).materialize(writtenOnCommandLine("one"));
+      expect(heldEdges.map(edge => [edge.package?.packageName, variantsNamedBy(edge.reference)])).to.deep.equal([
+        ["native-mac", undefined],
+      ]);
     });
 
     it("is the variant whose configuration is the dependent's, in any property", async () => {

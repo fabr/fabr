@@ -34,3 +34,7 @@
  * this repository can use them: one plugin cannot extend another. */
 export { assembleNodeModules } from "./NodeModules";
 export { classifySources, compileJsSources, IJsSources, JSTarget, parseJSTarget, passthroughFiles } from "./JSPackage";
+
+/* The PnP table a rule writes, for the tests comparing resolvers over it
+ * (test/pnp). */
+export { ISelfPackage, pnpManifestOf, treeMountOf } from "./PnPManifest";

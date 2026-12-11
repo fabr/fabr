@@ -1,0 +1,55 @@
+{
+  "about": "Cases for resolving a virtual path to the physical one it names, run by both the TypeScript implementation (js-tools src/pnp/VirtualPath.ts, resolveVirtual) and the Go one (packages/pnp-go, Host.ResolveVirtual). Each case reads `path` as a path of `host` (`posix` or `win32`) and expects `expect`.",
+  "groups": [
+    {
+      "it": "maps the spec's example",
+      "cases": [
+        { "host": "posix", "path": "/path/to/some/folder/__virtual__/a0b1c2d3/0/subpath/to/file.dat", "expect": "/path/to/some/folder/subpath/to/file.dat" }
+      ]
+    },
+    {
+      "it": "steps up n directories",
+      "cases": [
+        { "host": "posix", "path": "/a/b/__virtual__/ff/2/c/d", "expect": "/c/d" },
+        { "host": "posix", "path": "/a/b/c/__virtual__/ff/1/d", "expect": "/a/b/d" }
+      ]
+    },
+    {
+      "it": "accepts a name-prefixed hash and the $$virtual spelling",
+      "cases": [
+        { "host": "posix", "path": "/a/b/__virtual__/pkg-ff00/0/c", "expect": "/a/b/c" },
+        { "host": "posix", "path": "/a/b/$$virtual/ff00/0/c", "expect": "/a/b/c" }
+      ]
+    },
+    {
+      "it": "leaves a plain path, and a malformed virtual one, as written",
+      "cases": [
+        { "host": "posix", "path": "/a/b/c", "expect": "/a/b/c" },
+        { "host": "posix", "path": "/a/b/__virtual__/nothex/0/c", "expect": "/a/b/__virtual__/nothex/0/c" },
+        { "host": "posix", "path": "/a/b/__virtual__/ff/x/c", "expect": "/a/b/__virtual__/ff/x/c" },
+        { "host": "win32", "path": "c:/w/lib/x.js", "expect": "c:/w/lib/x.js" }
+      ]
+    },
+    {
+      "it": "resolves nested virtual segments in turn",
+      "cases": [
+        { "host": "posix", "path": "/a/__virtual__/ff/0/b/__virtual__/ee/0/c", "expect": "/a/b/c" }
+      ]
+    },
+    {
+      "it": "answers a Windows path in the spelling it was written in",
+      "cases": [
+        { "host": "win32", "path": "C:\\w\\.fabr-tree\\__virtual__\\ff\\0\\abc\\lib\\x.js", "expect": "C:\\w\\.fabr-tree\\abc\\lib\\x.js" },
+        { "host": "win32", "path": "C:/w/.fabr-tree/__virtual__/ff/0/abc/lib/x.js", "expect": "C:/w/.fabr-tree/abc/lib/x.js" },
+        { "host": "win32", "path": "\\\\srv\\share\\w\\__virtual__\\ff\\1\\abc", "expect": "\\\\srv\\share\\abc" }
+      ]
+    },
+    {
+      "it": "reads a backslash in a POSIX path as part of a file name",
+      "cases": [
+        { "host": "posix", "path": "/w/pkg/a\\b.js", "expect": "/w/pkg/a\\b.js" },
+        { "host": "posix", "path": "/w/__virtual__/ff/0/abc/a\\b.js", "expect": "/w/abc/a\\b.js" }
+      ]
+    }
+  ]
+}

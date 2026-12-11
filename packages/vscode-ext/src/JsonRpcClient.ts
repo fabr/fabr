@@ -90,7 +90,7 @@ function takeFrame(buffer: Buffer): { rest: Buffer; protocol?: string; json?: un
  * read can be whole.
  */
 export function readMessages(input: NodeJS.ReadableStream, receive: (message: IMessage, protocol?: string) => void): void {
-  let buffer = Buffer.alloc(0);
+  let buffer: Buffer = Buffer.alloc(0);
   let chunks: Buffer[] = [];
   let held = 0;
   let wanted = 0;
